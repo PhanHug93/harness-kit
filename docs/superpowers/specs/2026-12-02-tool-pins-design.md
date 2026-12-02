@@ -96,7 +96,8 @@ agent-tools.sh agentmemory|codegraph [--check | --yes | --offer] [--json]
    refuses before the stop.
 4. Back up the data dir to `~/.agentmemory/backups/<stamp>-<old>/` (mode 700,
    `cp -c` clone on APFS, else `cp -R`; `~/agentmemory-backups/` when the data
-   dir contains the backups dir); `state_store.db` must compare equal. Data
+   dir contains the backups dir); `state_store.db` must compare equal (a file
+   byte for byte, a directory of per-key files with `diff -rq`). Data
    dir unknown: ask for it (TTY), else fail; `--no-backup` skips with a
    warning. Any failure after the stop starts the old server again.
 5. `npm install -g @agentmemory/agentmemory@<pin>`; verify the version from

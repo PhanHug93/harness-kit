@@ -17,6 +17,8 @@ cleanup() {
   [[ -n "${AGENT_TOOLS_TEST_KEEP:-}" ]] || rm -rf "$TMP"
 }
 trap cleanup EXIT
+# The caller's settings must not reach a real data dir or start command.
+unset AGENTMEMORY_DATA_DIR AGENTMEMORY_START_CMD AGENT_TOOLS_ASSUME_TTY AGENT_TOOLS_STOP_WAIT
 fail() {
   printf 'agent-tools-test: FAIL: %s\n' "$*" >&2
   exit 1
@@ -256,6 +258,44 @@ for file in "$TMP/out" "$TMP/err" "$(last_log)"; do
   ! grep -Fq "$SECRET" "$file" || fail "the secret is in $file"
 done
 grep -Fq "AGENTMEMORY_SECRET=***" "$(last_log)" || fail "the log was not redacted where the secret was"
+
+# A store that is a directory of per-key files (agentmemory 0.9.33 has one):
+# found without AGENTMEMORY_DATA_DIR and backed up whole.
+new_home
+rm -f "$TMP/home/data/state_store.db"
+mkdir -p "$TMP/home/data/state_store.db"
+printf 'a' >"$TMP/home/data/state_store.db/mem%3Aactions.bin"
+printf 'b' >"$TMP/home/data/state_store.db/mem%3Alessons.bin"
+"$TMP/mkpkg.sh" "$TMP/am-dir" @agentmemory/agentmemory 0.9.1
+touch "$STATE/am-up"
+rc="$(run_tools "$TMP/am-dir/bin" -- agentmemory --yes --json)"
+[[ "$rc" == 0 ]] || fail "agentmemory --yes with a store directory exited $rc: $(cat "$TMP/out" "$TMP/err")"
+backup="$(find "$TMP/home/.agentmemory/backups" -mindepth 1 -maxdepth 1 -type d)"
+diff -rq "$TMP/home/data/state_store.db" "$backup/state_store.db" >/dev/null ||
+  fail "the store directory was not backed up whole: $backup"
+
+# A copy of a store directory that differs refuses before npm runs and starts
+# the old server again.
+new_home
+rm -f "$TMP/home/data/state_store.db"
+mkdir -p "$TMP/home/data/state_store.db" "$TMP/cp-damage"
+printf 'a' >"$TMP/home/data/state_store.db/mem%3Aactions.bin"
+cat >"$TMP/cp-damage/cp" <<'SH'
+#!/usr/bin/env bash
+# cp, then damage the store's copy when the target holds one.
+/bin/cp "$@" || exit
+for last; do :; done
+shard="${last%/}/state_store.db/mem%3Aactions.bin"
+[[ ! -f "$shard" ]] || printf 'Z' >>"$shard"
+SH
+chmod +x "$TMP/cp-damage/cp"
+"$TMP/mkpkg.sh" "$TMP/am-dmg" @agentmemory/agentmemory 0.9.1
+touch "$STATE/am-up"
+rc="$(run_tools "$TMP/cp-damage" "$TMP/am-dmg/bin" -- agentmemory --yes)"
+[[ "$rc" == 1 ]] || fail "a backup that differs from the store exited $rc"
+not_called "npm install"
+grep -Fq "backup check failed" "$(last_log)" || fail "no backup check failure in the log"
+[[ -f "$STATE/am-up" ]] || fail "the server was not started again after a failed backup"
 
 # --migrate-graph runs the one-way migration after the start; fewer records warn.
 new_home
