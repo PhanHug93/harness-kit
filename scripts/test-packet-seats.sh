@@ -276,4 +276,58 @@ rm -f "$codex_args"
 run env PATH="$stubbin:$PATH" .codex/codex-mode.sh @build --task p10 x
 has "$err" "@build close-out: scripts/agent-guard.sh pre-final --run-verify --task p10" "close-out names the packet"
 
+# 15 --exec runs the seat with codex exec: no -a, no stdin, the last message in the packet.
+execbin="$TMP_ROOT/execbin"
+mkdir -p "$execbin"
+cat >"$execbin/codex" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"$codex_args"
+cat >"$TMP_ROOT/codex.stdin"
+answer=""
+while [[ "\$#" -gt 0 ]]; do
+  [[ "\$1" != -o ]] || answer="\$2"
+  shift
+done
+[[ -z "\$answer" ]] || printf 'verdict: pass\n' >"\$answer"
+exit "\${STUB_RC:-0}"
+STUB
+chmod +x "$execbin/codex"
+printf 'text from the caller\n' >"$TMP_ROOT/stdin.txt"
+exec_launch() {  # exec_launch <launcher args...>: stdin is a file with text
+  rm -f "$codex_args" "$TMP_ROOT/codex.stdin"
+  rc=0
+  (cd "$target" && env -u CODEX_HARNESS_SESSION -u AGENT_WORKSPACE_CONTEXT -u AGENT_HOST_SESSION_ID \
+    STUB_RC="${STUB_RC:-0}" PATH="$execbin:$PATH" .codex/codex-mode.sh "$@") \
+    >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" <"$TMP_ROOT/stdin.txt" || rc=$?
+  out="$(cat "$TMP_ROOT/out")"
+  err="$(cat "$TMP_ROOT/err")"
+}
+exec_answer() { grep -x -A1 -- -o "$codex_args" | tail -n 1; }
+exec_launch @gate --task p10 --exec "review the plan"
+[[ "$rc" -eq 0 && -s "$codex_args" ]] || fail "--exec must launch (rc=$rc): $err"
+[[ "$(head -n 1 "$codex_args")" == exec ]] || fail "--exec must run codex exec: $(head -n 3 "$codex_args")"
+! grep -qx -- -a "$codex_args" || fail "codex exec takes no -a: $(cat "$codex_args")"
+grep -qx workspace-write "$codex_args" || fail "--exec keeps the full-flow sandbox"
+grep -qx "review the plan" "$codex_args" || fail "--exec must pass the prompt"
+grep -qF "SEAT LOCK: @gate · phase technical_review · packet p10 ·" "$codex_args" || fail "--exec keeps the seat seed: $(cat "$codex_args")"
+[[ "$(exec_answer)" == *"/.agents/tasks/p10/codex-exec/"*"-gate.md" ]] || fail "the answer must go to the packet: $(exec_answer)"
+[[ "$(cat "$(exec_answer)")" == "verdict: pass" ]] || fail "the answer file must hold Codex's last message"
+has "$err" "Codex answer: .agents/tasks/p10/codex-exec/" "the launcher names the answer file"
+has "$err" "approval=never" "the summary shows that codex exec never asks"
+[[ -e "$TMP_ROOT/codex.stdin" && ! -s "$TMP_ROOT/codex.stdin" ]] || fail "codex exec must not read the caller's stdin"
+# Codex's exit code comes back; a missing answer is named.
+STUB_RC=3 exec_launch @gate --task p10 --exec --read-only x
+[[ "$rc" -eq 3 ]] || fail "--exec must return Codex's exit code (rc=$rc)"
+grep -qx read-only "$codex_args" || fail "--exec keeps the read-only sandbox"
+! grep -qx -- -a "$codex_args" || fail "a read-only exec takes no -a"
+# A task with no packet yet: the answer goes to .agents/state, no packet folder appears.
+exec_launch @gate --task brand-x --exec x
+[[ "$rc" -eq 0 && "$(exec_answer)" == *"/.agents/state/codex-exec/"*"-brand-x-gate.md" ]] ||
+  fail "a task with no packet must answer into .agents/state (rc=$rc): $(exec_answer)"
+[[ ! -e "$packet/brand-x" ]] || fail "--exec must not create a packet folder"
+# @build still runs its close-out after codex exec.
+exec_launch @build --task p10 --exec x
+has "$err" "Codex answer: .agents/tasks/p10/codex-exec/" "@build --exec names the answer"
+has "$err" "@build close-out: scripts/agent-guard.sh pre-final --run-verify --task p10" "@build --exec runs the close-out"
+
 echo "packet-seats-test: ok"

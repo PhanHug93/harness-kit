@@ -5,7 +5,7 @@ predictable AI-assisted workflow to an existing project. It writes local
 instructions, agent seats, onboarding helpers and checks into your project. It
 does not change your application code.
 
-Current release: [`2026.12.02.2`](agent-bootstrap/VERSION)
+Current release: [`2026.12.03.1`](agent-bootstrap/VERSION)
 
 ## What you get
 
@@ -47,11 +47,11 @@ Both run the same commands.
 ## Set up by hand
 
 **1. Install the kit** from the project root.
-This installs release `2026.12.02.2`:
+This installs release `2026.12.03.1`:
 
 ```bash
 cd /path/to/project
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.02.2/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.03.1/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Options go after `| bash -s --`: `--to latest` installs the newest release,
@@ -227,7 +227,9 @@ scripts/agent-seats.sh set gate --host codex --model gpt-6-astra --effort ultra
 ```
 
 Assignments live in `docs/agent-configs/seats.json`; `set` and `wizard` update
-the roster in `AGENTS.md`. `.codex/codex-mode.sh` launches the Codex seats.
+the roster in `AGENTS.md`. `.codex/codex-mode.sh` launches the Codex seats;
+with `--exec` it runs one without a terminal, which is how Claude hands a
+Codex seat its turn.
 In full flow it lets a seat write its packet (`.agents/tasks/`) and the
 guard's state (`.agents/state/`); Codex keeps the rest of `.agents/`
 read-only.
