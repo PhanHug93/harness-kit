@@ -5,7 +5,7 @@ predictable AI-assisted workflow to an existing project. It writes local
 instructions, agent seats, onboarding helpers and checks into your project. It
 does not change your application code.
 
-Current release: [`2026.11.12.1`](agent-bootstrap/VERSION)
+Current release: [`2026.12.02.1`](agent-bootstrap/VERSION)
 
 ## What you get
 
@@ -38,21 +38,34 @@ lock: no script stops `@build` from starting early.
 - The project is a Git work tree.
 - Claude Code and Codex are the supported hosts (see
   [Supported hosts](#supported-hosts)).
+- For agentmemory and CodeGraph: Node.js 20 or newer with npm.
 
-## Install
+There are two ways to set up: [by hand](#set-up-by-hand), or
+[with an agent](#set-up-with-an-agent) that reads this file and runs the steps.
+Both run the same commands.
 
-From the project root. This installs release `2026.11.12.1`:
+## Set up by hand
+
+**1. Install the kit** from the project root.
+This installs release `2026.12.02.1`:
 
 ```bash
 cd /path/to/project
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.11.12.1/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.02.1/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Options go after `| bash -s --`: `--to latest` installs the newest release,
 `--workflow infra` the smaller preset (agent files and checks without the seat
-workflow; the default is `full`).
+workflow; the default is `full`). The install fetches the release into
+`.harness-kit/v<version>/` and adds `scripts/harness-kit.sh`, so later runs
+need no curl. Offline, point it at a local checkout:
+`bash /path/to/harness-kit/agent-bootstrap/harness-kit-one-shot.sh --source-dir /path/to/harness-kit`.
 
-Then finish onboarding, which fills the project brief from your code:
+You should see a summary that ends with `RESULT: done`. `RESULT: needs review`
+lists what to look at, each with its command (see
+[Read the result](#read-the-result-and-undo)).
+
+**2. Finish onboarding**, which fills the project brief from your code:
 
 ```bash
 scripts/agent-onboarding.sh next     # what is still missing
@@ -60,18 +73,107 @@ scripts/agent-onboarding.sh next     # what is still missing
 scripts/agent-onboarding.sh check    # passes when onboarding is complete
 ```
 
-The install fetches the release into `.harness-kit/v<version>/` and adds
-`scripts/harness-kit.sh`, so later runs need no curl. Offline, point it at a
-local checkout:
-`bash /path/to/harness-kit/agent-bootstrap/harness-kit-one-shot.sh --source-dir /path/to/harness-kit`.
-
-## Update, read the result, undo
+**3. Install or upgrade agentmemory and CodeGraph** to the versions this kit
+release was tested with:
 
 ```bash
-scripts/harness-kit.sh              # reinstall the installed version
+scripts/harness-kit.sh --tool agentmemory   # shows the plan, asks, then acts
+scripts/harness-kit.sh --tool codegraph
+```
+
+Each command shows what is installed, the tested version and the plan, then
+asks `[y/N]`. Nothing changes until you answer `y`, and nothing is ever
+downgraded. The agentmemory upgrade stops the server, backs up its data to
+`~/.agentmemory/backups/`, installs the tested version, reconnects the hooks
+that were connected, starts the server and compares the record counts. If you
+start the server with your own script, say so:
+`AGENTMEMORY_START_CMD="/path/to/start.sh" scripts/harness-kit.sh --tool agentmemory`.
+It then offers the graph migration, which is one way and takes about 20
+minutes on a 1 GB store; say no and run it later with
+`agentmemory graph-index migrate --allow-legacy-scan`. The CodeGraph upgrade
+stops CodeGraph's running processes (open sessions lose it until they
+restart), installs the tested version, adds missing MCP entries and rebuilds
+the project's index.
+
+It ends with `done`, or `done with warnings` and the warnings. On a failure it
+prints the error, the log path and the command to go back. Restart Claude Code
+and Codex afterwards; Codex asks once to trust the agentmemory hooks.
+
+**4. Later, update the kit:**
+
+```bash
 scripts/harness-kit.sh --to latest  # update to the newest release
+scripts/harness-kit.sh              # reinstall the installed version
 scripts/harness-kit.sh --plan       # preview; writes only local kit state
 ```
+
+In a terminal, the update ends by offering the agentmemory and CodeGraph
+versions of the new release, with the same question as step 3. A project on
+kit `2026.11.12.1` or older can also run
+`scripts/harness-kit.sh --to latest --tool codegraph`: the old entry script
+fetches the new kit and hands it the tool.
+
+With the optional shell helpers, `agent-memory-update` and
+`agent-codegraph-update` do the same from any folder, and `agent-upgrade`,
+`agent-init` and `agent-update --check` manage a kit copy on your machine; see
+the
+[reference](docs/agent-configs/bootstrap-multi-agent-project/README.md#home-install-and-shell-helpers).
+
+## Set up with an agent
+
+Paste this to Claude Code or Codex in the project:
+
+> Read the "Set up with an agent" section of
+> https://github.com/PhanHug93/harness-kit/blob/main/README.md and follow it
+> in this project.
+
+Agent, follow these steps in order. Run each command from the project root,
+read its exit code, and report to the user in short sentences.
+
+1. **Check the basics.** `git rev-parse --is-inside-work-tree` prints `true`,
+   and `python3 --version` works. For step 4, `node --version` is 20 or newer
+   and `npm --version` works. If one fails, stop and tell the user what to
+   install.
+2. **Install or update the kit.** No `scripts/harness-kit.sh` yet: run the
+   install line of [Set up by hand](#set-up-by-hand), step 1. Otherwise run
+   `scripts/harness-kit.sh --to latest --json`. Exit `0`: done. Exit `3`:
+   needs review; show the user the open items and their commands from the
+   report, and do not choose for them. Exit `1` or `2`: show the error and
+   stop.
+3. **Onboarding.** Run `scripts/agent-onboarding.sh next`. If something is
+   missing, follow `/project-onboarding` (Claude Code) or the
+   `project-onboarding` skill (Codex), then run
+   `scripts/agent-onboarding.sh check`.
+4. **agentmemory and CodeGraph.** For each tool, first check:
+   `scripts/harness-kit.sh --tool agentmemory --check --json` (then
+   `--tool codegraph`). Read `action`:
+   - `none` or `newer-than-pin`: nothing to do.
+   - `install` or `upgrade`: tell the user the plan and ask before you go on.
+     Always say what `needs_consent` means: `stop-server` stops the agentmemory
+     server for a few minutes; `stop-processes` stops every running CodeGraph,
+     your own CodeGraph tools included, until the session restarts, so finish
+     your code lookups first. `optional_steps` holds `migrate-graph`: one way,
+     about 20 minutes; offer it, do not assume it.
+   - Only after the user agrees, run
+     `scripts/harness-kit.sh --tool <tool> --yes --json`, plus
+     `--migrate-graph` when the user wants the migration. If the user starts
+     agentmemory with their own script, set `AGENTMEMORY_START_CMD` to it.
+   - Exit `0` (`result` `done`): tell the user to restart the sessions.
+     Exit `3` (`done-with-warnings`): show `warnings` and `log`. Exit `1`
+     (`failed`): show the error lines and `log`, and stop; do not retry with
+     other options on your own.
+5. **Never** run `codegraph install`, `codegraph upgrade` or `npm install -g`
+   for these tools yourself, never edit MCP entries in the host settings by
+   hand, never pass `--yes` without the user's agreement, and never print
+   `~/.agentmemory/secret`.
+
+The `--json` report of `--tool` has these keys: `schema` (`agent-tools-v1`),
+`tool`, `installed` (`null` when missing), `pin`, `action`, `needs_consent`,
+`optional_steps`, `result` (`checked`, `done`, `done-with-warnings`,
+`failed`), `warnings` and `log`. Exit codes: `0` nothing to do or done, `3`
+work pending or done with warnings, `1` refused or failed, `2` usage error.
+
+## Read the result and undo
 
 The run picks its mode from the installed version: install, reinstall or
 update. A downgrade is refused. It creates no branch unless you pass
@@ -104,10 +206,6 @@ scripts/harness-kit.sh --rollback <STAMP>   # undo the run recorded as STAMP
 Other options: `--reset` (the kit's version wins for every kit file, with
 backups), `--knowledge` (what the kit knows about the project),
 `--project-verify` (also run the project's fast tests), `--skip-verify`.
-
-Optional shell helpers keep a kit copy on your machine (`agent-upgrade`,
-`agent-init`, `agent-update --check`); see the
-[reference](docs/agent-configs/bootstrap-multi-agent-project/README.md#home-install-and-shell-helpers).
 
 ## Seats
 
@@ -240,13 +338,14 @@ The collaboration records are not security controls:
 [agentmemory](https://github.com/rohitg00/agentmemory) gives agents memory
 that outlives one session. The kit supports it for Claude Code and Codex
 only, for now. Each kit release names the agentmemory version it was tested
-with (this one: `0.9.31`); `scripts/harness-kit.sh` and `/doctor` print the
-upgrade steps when yours is older.
+with (this one: `0.9.34`); `scripts/harness-kit.sh --tool agentmemory`
+installs or upgrades to it ([step 3](#set-up-by-hand)), and
+`scripts/harness-kit.sh` and `/doctor` say when yours is older.
 
-Set it up once per machine:
+Without the kit's command, once per machine:
 
 ```bash
-npm install -g @agentmemory/agentmemory@0.9.31
+npm install -g @agentmemory/agentmemory@0.9.34
 agentmemory                                    # start the server
 agentmemory connect claude-code --with-hooks
 agentmemory connect codex --with-hooks         # then open codex once and trust the hooks
@@ -268,6 +367,29 @@ What the seats do with it:
 
 The task packet in `.agents/tasks/` still owns the current task; memory is
 advisory and never holds secrets.
+
+## CodeGraph (Claude Code and Codex)
+
+[CodeGraph](https://github.com/colbymchenry/codegraph) indexes the code into a
+local graph that agents query through MCP instead of reading files one by one.
+This release was tested with `1.6.7`. `scripts/harness-kit.sh --tool codegraph`:
+
+- installs `@colbymchenry/codegraph@1.6.7` with the npm of the Node.js that
+  already owns CodeGraph, after it stops CodeGraph's running processes;
+- turns telemetry off (`codegraph telemetry off`, and `DO_NOT_TRACK=1` in the
+  MCP entry);
+- adds the MCP server to Claude Code and Codex when they have none, with eight
+  tools (`explore`, `search`, `node`, `callers`, `callees`, `impact`,
+  `status`, `files`) and `CODEGRAPH_EXPLORE_MAX_CHARS=8000`; an entry you
+  already have is kept, and the kit prints its own for comparison;
+- rebuilds the project's `.codegraph/` index and warns when a source language
+  has fewer indexed files than before.
+
+It never runs `codegraph install` or `codegraph upgrade`: the kit, not
+CodeGraph, picks the version and the MCP entry. Why `1.6.7`: on two mobile
+projects a full index took 6 s instead of 19–32 s with the same files per
+language, and an edit was searchable in about 2 s; `0.9.7` also indexed
+Git-ignored copies under `.agents/`.
 
 ## Supported hosts
 

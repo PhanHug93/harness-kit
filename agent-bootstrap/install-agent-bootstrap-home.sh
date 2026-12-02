@@ -5,6 +5,7 @@ BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 DEST_DIR="${AGENT_BOOTSTRAP_HOME:-${HOME}/dev/agent-bootstrap}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 WRITE_ZSHRC=false
+REFRESH_ZSHRC=false
 DRY_RUN=false
 INIT_HISTORY=true
 ZSHRC_PATH="${ZSHRC:-${HOME}/.zshrc}"
@@ -24,6 +25,8 @@ Options:
   --home DIR       Canonical agent bootstrap directory.
   --write-zshrc   Install/update the managed shell functions in ~/.zshrc.
   --zshrc FILE    Shell rc file to update with --write-zshrc.
+  --refresh-zshrc Rewrite the managed block only when the rc file has one for
+                  this same directory (the updater's --self-update passes it).
   --no-git        Do not initialize local history in the canonical directory.
   --repo URL      Source Git repository URL/path for update metadata.
   --ref REF       Source Git ref/tag for update metadata.
@@ -138,6 +141,10 @@ while [[ $# -gt 0 ]]; do
       ZSHRC_PATH="${2:?missing value for --zshrc}"
       shift 2
       ;;
+    --refresh-zshrc)
+      REFRESH_ZSHRC=true
+      shift
+      ;;
     --no-git)
       INIT_HISTORY=false
       shift
@@ -219,10 +226,39 @@ retire_rtk_copies() {
   [[ "$DRY_RUN" == true ]] || rmdir "$DEST_DIR/provenance" 2>/dev/null || true
 }
 
-write_shell_functions() {
-  local tmp
+# The managed shell block, printed by --write-zshrc and the install hint.
+zshrc_block() {
   local export_path
   export_path="$(shell_quote "$DEST_DIR")"
+  cat <<EOF_ZSHRC
+# >>> agent-bootstrap >>>
+export AGENT_BOOTSTRAP_HOME=$export_path
+agent-init()    { local v; v="\$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' docs/agent-configs/agent-bootstrap.lock.json 2>/dev/null | head -n 1)"; if [ -n "\$v" ] && [ -f ".harness-kit/v\$v/agent-bootstrap/bootstrap-multi-agent-project.sh" ]; then bash ".harness-kit/v\$v/agent-bootstrap/bootstrap-multi-agent-project.sh" --target "\$PWD" "\$@"; else bash "\$AGENT_BOOTSTRAP_HOME/bootstrap-multi-agent-project.sh" --target "\$PWD" "\$@"; fi; }
+agent-next()    { agent-init --first-10; }
+agent-doctor()  { ./scripts/agent-hook.sh doctor; }
+agent-refresh() { agent-init --refresh-lock; }
+agent-update()  { bash "\$AGENT_BOOTSTRAP_HOME/agent-bootstrap-update.sh" --home "\$AGENT_BOOTSTRAP_HOME" "\$@"; }
+agent-upgrade() { if [ -x scripts/harness-kit.sh ]; then scripts/harness-kit.sh --to latest "\$@"; else bash "\$AGENT_BOOTSTRAP_HOME/harness-kit-one-shot.sh" --to latest "\$@"; fi; }
+agent-memory-update()    { bash "\$AGENT_BOOTSTRAP_HOME/agent-tools.sh" agentmemory "\$@"; }
+agent-codegraph-update() { bash "\$AGENT_BOOTSTRAP_HOME/agent-tools.sh" codegraph "\$@"; }
+# <<< agent-bootstrap <<<
+EOF_ZSHRC
+}
+
+# --refresh-zshrc: true when the rc file has a managed block for DEST_DIR.
+zshrc_has_own_block() {
+  local line
+  [[ -f "$ZSHRC_PATH" ]] || return 1
+  line="$(awk '
+    $0 == "# >>> agent-bootstrap >>>" { inside = 1; next }
+    $0 == "# <<< agent-bootstrap <<<" { inside = 0 }
+    inside == 1 && /^export AGENT_BOOTSTRAP_HOME=/ { print; exit }
+  ' "$ZSHRC_PATH")"
+  [[ "$line" == "export AGENT_BOOTSTRAP_HOME=$(shell_quote "$DEST_DIR")" ]]
+}
+
+write_shell_functions() {
+  local tmp
   tmp="$(mktemp)"
 
   if [[ "$DRY_RUN" == true ]]; then
@@ -243,18 +279,8 @@ write_shell_functions() {
     : > "$tmp"
   fi
 
-  cat >> "$tmp" <<EOF_ZSHRC
-
-# >>> agent-bootstrap >>>
-export AGENT_BOOTSTRAP_HOME=$export_path
-agent-init()    { local v; v="\$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' docs/agent-configs/agent-bootstrap.lock.json 2>/dev/null | head -n 1)"; if [ -n "\$v" ] && [ -f ".harness-kit/v\$v/agent-bootstrap/bootstrap-multi-agent-project.sh" ]; then bash ".harness-kit/v\$v/agent-bootstrap/bootstrap-multi-agent-project.sh" --target "\$PWD" "\$@"; else bash "\$AGENT_BOOTSTRAP_HOME/bootstrap-multi-agent-project.sh" --target "\$PWD" "\$@"; fi; }
-agent-next()    { agent-init --first-10; }
-agent-doctor()  { ./scripts/agent-hook.sh doctor; }
-agent-refresh() { agent-init --refresh-lock; }
-agent-update()  { bash "\$AGENT_BOOTSTRAP_HOME/agent-bootstrap-update.sh" --home "\$AGENT_BOOTSTRAP_HOME" "\$@"; }
-agent-upgrade() { if [ -x scripts/harness-kit.sh ]; then scripts/harness-kit.sh --to latest "\$@"; else bash "\$AGENT_BOOTSTRAP_HOME/harness-kit-one-shot.sh" --to latest "\$@"; fi; }
-# <<< agent-bootstrap <<<
-EOF_ZSHRC
+  printf '\n' >>"$tmp"
+  zshrc_block >>"$tmp"
 
   mv "$tmp" "$ZSHRC_PATH"
   log "updated $ZSHRC_PATH"
@@ -342,6 +368,7 @@ main() {
   copy_file "githooks/pre-push" "githooks/pre-push"
   copy_file "install-git-hooks.sh" "install-git-hooks.sh"
   copy_file "verify-ai-deps.sh" "verify-ai-deps.sh"
+  copy_file "agent-tools.sh" "agent-tools.sh"
   copy_file "model-profiles/codex-model-profiles.json" "model-profiles/codex-model-profiles.json"
   copy_file "policies/agent-context-policy.json" "policies/agent-context-policy.json"
   copy_file "policies/retired-artifacts-v1.json" "policies/retired-artifacts-v1.json"
@@ -403,25 +430,20 @@ main() {
 
   if [[ "$WRITE_ZSHRC" == true ]]; then
     write_shell_functions
+  elif [[ "$REFRESH_ZSHRC" == true ]] && zshrc_has_own_block; then
+    write_shell_functions
+    log "refreshed the managed block; run: source \"$ZSHRC_PATH\""
   else
-    local export_path
-    export_path="$(shell_quote "$DEST_DIR")"
-    cat <<EOF_NEXT
+    printf '\nAdd this managed block manually, or rerun with --write-zshrc:\n\n'
+    zshrc_block
+    printf '\nThen run: source "%s"\n' "$ZSHRC_PATH"
+  fi
 
-Add this managed block manually, or rerun with --write-zshrc:
-
-# >>> agent-bootstrap >>>
-export AGENT_BOOTSTRAP_HOME=$export_path
-agent-init()    { local v; v="\$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' docs/agent-configs/agent-bootstrap.lock.json 2>/dev/null | head -n 1)"; if [ -n "\$v" ] && [ -f ".harness-kit/v\$v/agent-bootstrap/bootstrap-multi-agent-project.sh" ]; then bash ".harness-kit/v\$v/agent-bootstrap/bootstrap-multi-agent-project.sh" --target "\$PWD" "\$@"; else bash "\$AGENT_BOOTSTRAP_HOME/bootstrap-multi-agent-project.sh" --target "\$PWD" "\$@"; fi; }
-agent-next()    { agent-init --first-10; }
-agent-doctor()  { ./scripts/agent-hook.sh doctor; }
-agent-refresh() { agent-init --refresh-lock; }
-agent-update()  { bash "\$AGENT_BOOTSTRAP_HOME/agent-bootstrap-update.sh" --home "\$AGENT_BOOTSTRAP_HOME" "\$@"; }
-agent-upgrade() { if [ -x scripts/harness-kit.sh ]; then scripts/harness-kit.sh --to latest "\$@"; else bash "\$AGENT_BOOTSTRAP_HOME/harness-kit-one-shot.sh" --to latest "\$@"; fi; }
-# <<< agent-bootstrap <<<
-
-Then run: source "$ZSHRC_PATH"
-EOF_NEXT
+  # Offer the agentmemory and CodeGraph versions this kit was tested with:
+  # a question in a terminal, one note line otherwise; never fails the install.
+  if [[ "$DRY_RUN" != true ]]; then
+    AGENT_BOOTSTRAP_HOME="$DEST_DIR" bash "$DEST_DIR/agent-tools.sh" agentmemory --offer || true
+    AGENT_BOOTSTRAP_HOME="$DEST_DIR" bash "$DEST_DIR/agent-tools.sh" codegraph --offer || true
   fi
 }
 

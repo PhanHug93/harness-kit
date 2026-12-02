@@ -10,15 +10,19 @@ WARN=0
 OUTPUT_JSON=false
 BUDGET_ONLY=false
 AGENTMEMORY_ONLY=false
+CODEGRAPH_ONLY=false
 CHECKS=()
 CONTEXT_BUDGET_JSON=""
-# The agentmemory version this kit was tested with (CONTRIBUTING.md, "Agentmemory version pin").
-AGENTMEMORY_TESTED="0.9.31"
+# The agentmemory and CodeGraph versions this kit was tested with
+# (CONTRIBUTING.md, "Tool version pins"); agent-tools.sh installs them.
+AGENTMEMORY_TESTED="0.9.34"
+CODEGRAPH_TESTED="1.6.7"
 
 usage() {
-  printf '%s\n' "Usage: scripts/verify-ai-deps.sh [--json] [--context-budget | --agentmemory]" \
+  printf '%s\n' "Usage: scripts/verify-ai-deps.sh [--json] [--context-budget | --agentmemory | --codegraph]" \
     "  --context-budget  run only the context budget check (core startup and on-demand)" \
-    "  --agentmemory     print one line when the local agentmemory is older than the tested version"
+    "  --agentmemory     print one line when the local agentmemory is older than the tested version" \
+    "  --codegraph       print one line when the local CodeGraph is older than the tested version"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -35,6 +39,10 @@ while [[ $# -gt 0 ]]; do
       AGENTMEMORY_ONLY=true
       shift
       ;;
+    --codegraph)
+      CODEGRAPH_ONLY=true
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -47,16 +55,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Reads package.json and never runs agentmemory: before 0.9.24,
+# Reads package.json and never runs the tool: before 0.9.24,
 # `agentmemory --version` is not a version flag and may start the server.
-agentmemory_note() {
+# tool_note COMMAND PACKAGE TESTED STEPS
+tool_note() {
   local bin
-  bin="$(command -v agentmemory 2>/dev/null)" || return 0
+  bin="$(command -v "$1" 2>/dev/null)" || return 0
   command -v python3 >/dev/null 2>&1 || return 0
-  python3 -I -B - "$bin" "$AGENTMEMORY_TESTED" <<'PY'
+  python3 -I -B - "$bin" "$1" "$2" "$3" "$4" <<'PY'
 import json, os, sys
 
-binary, tested = sys.argv[1], sys.argv[2]
+binary, label, package, tested, steps = sys.argv[1:6]
 
 
 def parse(text):
@@ -79,24 +88,36 @@ while found is None:
                 data = json.load(handle)
         except (OSError, ValueError):
             data = None
-        if isinstance(data, dict) and data.get("name") == "@agentmemory/agentmemory":
+        if isinstance(data, dict) and data.get("name") == package:
             found = str(data.get("version", ""))
     parent = os.path.dirname(path)
     if parent == path:
         break
     path = parent
-steps = (f"stop it, npm install -g @agentmemory/agentmemory@{tested}, start it, then re-run "
-         "agentmemory connect claude-code --with-hooks and agentmemory connect codex --with-hooks.")
 have = parse(found) if found else None
 if have is None:
-    print(f"agentmemory: could not read its version; this kit was tested with {tested}: {steps}")
+    print(f"{label}: could not read its version; this kit was tested with {tested}: {steps}")
 elif have < parse(tested):
-    print(f"agentmemory {found} is older than the version this kit was tested with ({tested}): {steps}")
+    print(f"{label} {found} is older than the version this kit was tested with ({tested}): {steps}")
 PY
+}
+
+agentmemory_note() {
+  tool_note agentmemory @agentmemory/agentmemory "$AGENTMEMORY_TESTED" \
+    "run scripts/harness-kit.sh --tool agentmemory (or agent-memory-update); it stops the server, backs up its data, installs @agentmemory/agentmemory@$AGENTMEMORY_TESTED and reconnects the hooks."
+}
+
+codegraph_note() {
+  tool_note codegraph @colbymchenry/codegraph "$CODEGRAPH_TESTED" \
+    "run scripts/harness-kit.sh --tool codegraph (or agent-codegraph-update); it stops CodeGraph, installs @colbymchenry/codegraph@$CODEGRAPH_TESTED and re-indexes."
 }
 
 if [[ "$AGENTMEMORY_ONLY" == "true" ]]; then
   agentmemory_note || true
+  exit 0
+fi
+if [[ "$CODEGRAPH_ONLY" == "true" ]]; then
+  codegraph_note || true
   exit 0
 fi
 

@@ -46,6 +46,8 @@ KEEP_LOCAL=()
 ACCEPT=()
 DECLINE=()
 RETRY_ARGS=()
+TOOL_NAME=""
+TOOL_ARGS=()
 NOTES=()
 
 # Run state.
@@ -58,6 +60,7 @@ WOULD_REFUSE=""
 RESULT=""
 ROLLBACK_REF=""
 AGENTMEMORY_NOTE=""
+CODEGRAPH_NOTE=""
 MIG_META=""
 KEEPS=()
 RUN_STARTED=false
@@ -111,6 +114,9 @@ Other:
   --skip-verify            skip the harness checks
   --json                   print report.json (or the rollback result) instead of the summary
   --kit-version VERSION    expected kit version (set by the entry script)
+  --tool agentmemory|codegraph [options]
+                           check, install or upgrade that tool to the version this kit
+                           was tested with (agent-tools.sh; see its --help); no kit run
   -h, --help               show this help
 Old options --no-branch, --allow-dirty, --apply-candidates, --apply-retirements,
 --dry-run, --cache-dir, --home and --retirement-scope are accepted with a note.
@@ -581,6 +587,8 @@ def cmd_report(run_dir):
                           "their backups are in %s/journal/migrations/" % rel_run, []))
     if env.get("R_AGENTMEMORY_NOTE"):
         items.append((env["R_AGENTMEMORY_NOTE"], []))
+    if env.get("R_CODEGRAPH_NOTE"):
+        items.append((env["R_CODEGRAPH_NOTE"], []))
     if plan_only and not failed and not would_refuse:
         items.append(("apply: %s" % cmd, [cmd]))
     nexts = []
@@ -770,6 +778,13 @@ parse_args() {
         case "$2" in local-only | all-matching) ;; *) usage_error "--retirement-scope must be local-only or all-matching" ;; esac
         note "--retirement-scope is no longer used: the retire-files decision removes local-only files"
         shift 2
+        ;;
+      --tool)
+        need_value "$@"
+        TOOL_NAME="$2"
+        shift 2
+        TOOL_ARGS=("$@")
+        break
         ;;
       -h | --help) usage; exit 0 ;;
       *) usage_error "unknown option: $1" ;;
@@ -1667,7 +1682,7 @@ write_report() {
     R_TO="$KIT_VERSION" R_PLAN_ONLY="$PLAN_ONLY" R_SKIP_VERIFY="$SKIP_VERIFY" R_REASON="$REASON" \
     R_WOULD_REFUSE="$WOULD_REFUSE" R_APPLIED="$APPLY_STARTED" \
     R_BRANCH_IDS="$(branch_ids)" R_PROTECTED="$protected" R_WORK_BRANCH="$WORK_BRANCH_HINT" \
-    R_ROLLBACK_ID="$ROLLBACK_REF" R_AGENTMEMORY_NOTE="$AGENTMEMORY_NOTE" py report "$RUN_DIR")"
+    R_ROLLBACK_ID="$ROLLBACK_REF" R_AGENTMEMORY_NOTE="$AGENTMEMORY_NOTE" R_CODEGRAPH_NOTE="$CODEGRAPH_NOTE" py report "$RUN_DIR")"
 }
 
 show_summary() {
@@ -1678,12 +1693,27 @@ show_summary() {
   fi
 }
 
+# In a terminal, after a real run that did not fail, offer the tool versions
+# this kit was tested with; each offer asks first and never changes the result.
+offer_tools() {
+  local tool
+  [ "$PLAN_ONLY" = false ] && [ "$JSON_OUT" = false ] && [ "$RESULT" != failed ] || return 0
+  [ -t 1 ] && { : </dev/tty; } 2>/dev/null || return 0
+  for tool in agentmemory codegraph; do
+    (cd "$TARGET" && bash "$KIT_DIR/agent-tools.sh" "$tool" --offer --project "$TARGET") || true
+  done
+}
+
 finish() {
   local rc
-  # One line when the local agentmemory is older than the version this kit was
-  # tested with: a report note and a console item; it never changes the result.
+  # One line each when the local agentmemory or CodeGraph is older than the
+  # version this kit was tested with: a report note and a console item; it
+  # never changes the result. In a terminal, the tools are offered after the
+  # summary.
   AGENTMEMORY_NOTE="$(bash "$KIT_DIR/verify-ai-deps.sh" --agentmemory 2>/dev/null || true)"
   [ -z "$AGENTMEMORY_NOTE" ] || printf '%s\n' "$AGENTMEMORY_NOTE" >>"$RUN_DIR/notes.txt"
+  CODEGRAPH_NOTE="$(bash "$KIT_DIR/verify-ai-deps.sh" --codegraph 2>/dev/null || true)"
+  [ -z "$CODEGRAPH_NOTE" ] || printf '%s\n' "$CODEGRAPH_NOTE" >>"$RUN_DIR/notes.txt"
   if ! write_report; then
     FINISHED=true
     err "could not write the report in ${RUN_DIR#"$TARGET"/}"
@@ -1691,6 +1721,7 @@ finish() {
   fi
   FINISHED=true
   show_summary
+  offer_tools
   if [ "$APPLY_STARTED" = true ]; then
     know record-run --stamp "$STAMP" --mode "$MODE" --from "$FROM" --to "$KIT_VERSION" --result "$RESULT" \
       >>"$RUN_DIR/report.log" 2>&1 || err "could not record the run in project knowledge (see ${RUN_DIR#"$TARGET"/}/report.log)"
@@ -1787,6 +1818,10 @@ do_rollback() {
 main() {
   parse_args "$@"
   resolve_target
+  if [ -n "$TOOL_NAME" ]; then
+    [ "$JSON_OUT" = false ] || TOOL_ARGS+=(--json)
+    exec bash "$KIT_DIR/agent-tools.sh" "$TOOL_NAME" --project "$TARGET" ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"}
+  fi
   trap on_exit EXIT
   trap 'INTERRUPTED=INT; exit 130' INT
   trap 'INTERRUPTED=TERM; exit 1' TERM

@@ -1,6 +1,6 @@
 # Agent Bootstrap Manifest
 
-Version: `2026.11.12.1`
+Version: `2026.12.02.1`
 Channel: `stable`
 
 This manifest defines the portable `agent-bootstrap/` bundle layout. Keep this
@@ -28,6 +28,7 @@ tag or source branch to complete a feature PR.
 | `harness-kit-one-shot-upgrade.sh` | Old name of the one-shot entry, kept for existing links. | Must be byte-identical to `harness-kit-one-shot.sh` (`scripts/release.sh --check`). |
 | `harness-kit-run.sh` | One-shot orchestrator: install, reinstall or update one project in phases (preflight, stage, apply, migrate, verify, report). | Must match canonical home export; never emitted into targets. |
 | `agent-bootstrap-update.sh` | Git-backed updater for canonical home and target upgrade planning. | Must match canonical home export. |
+| `agent-tools.sh` | Checks, installs or upgrades agentmemory and CodeGraph to the versions this kit was tested with (pins in `verify-ai-deps.sh`); run by `agent-memory-update`, `agent-codegraph-update`, `scripts/harness-kit.sh --tool NAME` and the install/update offers. | Must match canonical home export; never emitted into targets. |
 | `install-agent-bootstrap-home.sh` | Exports this bundle into `$AGENT_BOOTSTRAP_HOME`. | Must copy every other file listed in this manifest; it does not copy itself. |
 | `README.md` | Short guide for the copyable bundle: contents, install line, links. | Must match canonical home export. |
 | `VERSION` | Bundle version stamp. | Must match `bootstrap-multi-agent-project.sh --version`. |

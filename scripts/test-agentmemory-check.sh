@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The agentmemory version check reads package.json and never runs agentmemory;
-# it prints one line only when the installed copy is older than the tested
-# version or unreadable, and never changes an exit status. The Codex doctor
-# relays the line; the docs name the same version.
+# The agentmemory and CodeGraph version checks read package.json and never run
+# the tool; each prints one line only when the installed copy is older than its
+# tested version or unreadable, and never changes an exit status. The Codex
+# doctor relays the lines; the docs name the same versions.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 VERIFY="$ROOT_DIR/agent-bootstrap/verify-ai-deps.sh"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agentmemory-check.XXXXXX")"
@@ -38,9 +38,9 @@ check() { # BIN-DIR, or "" for no agentmemory on PATH
 
 fake_install old 0.9.21
 line="$(check "$TMP_ROOT/old/bin")"
-want="agentmemory 0.9.21 is older than the version this kit was tested with ($tested): stop it,"
-want+=" npm install -g @agentmemory/agentmemory@$tested, start it, then re-run agentmemory connect claude-code"
-want+=" --with-hooks and agentmemory connect codex --with-hooks."
+want="agentmemory 0.9.21 is older than the version this kit was tested with ($tested): run scripts/harness-kit.sh"
+want+=" --tool agentmemory (or agent-memory-update); it stops the server, backs up its data, installs"
+want+=" @agentmemory/agentmemory@$tested and reconnects the hooks."
 [[ "$line" == "$want" ]] || fail "old version line: $line"
 fake_install same "$tested"
 [[ -z "$(check "$TMP_ROOT/same/bin")" ]] || fail "the tested version printed a line"
@@ -56,6 +56,40 @@ fake_install other 9.9.9 some-other-package
 [[ "$(check "$TMP_ROOT/other/bin")" == "agentmemory: could not read its version; this kit was tested with $tested:"* ]] ||
   fail "an unreadable version printed no line"
 [[ ! -e "$TMP_ROOT/ran" ]] || fail "the check ran agentmemory"
+
+# CodeGraph: the same check under --codegraph, with its own pin.
+cg_tested="$(sed -n 's/^CODEGRAPH_TESTED="\(.*\)"$/\1/p' "$VERIFY")"
+[[ -n "$cg_tested" ]] || fail "CODEGRAPH_TESTED missing in the verifier"
+fake_cg() {
+  local dir="$TMP_ROOT/cg-$1" pkg="$TMP_ROOT/cg-$1/lib/node_modules/@colbymchenry/codegraph"
+  mkdir -p "$pkg/dist/bin" "$dir/bin"
+  printf '{"name": "%s", "version": "%s"}\n' "${3:-@colbymchenry/codegraph}" "$2" >"$pkg/package.json"
+  printf '#!/bin/sh\ntouch "%s/ran"\n' "$TMP_ROOT" >"$pkg/dist/bin/codegraph.js"
+  chmod +x "$pkg/dist/bin/codegraph.js"
+  ln -s ../lib/node_modules/@colbymchenry/codegraph/dist/bin/codegraph.js "$dir/bin/codegraph"
+}
+cg_check() {
+  local out rc=0
+  out="$(PATH="${1:+$1:}$TMP_ROOT/py:/usr/bin:/bin" bash "$VERIFY" --codegraph)" || rc=$?
+  [[ "$rc" -eq 0 ]] || fail "--codegraph exited $rc"
+  printf '%s' "$out"
+}
+fake_cg old 0.9.7
+line="$(cg_check "$TMP_ROOT/cg-old/bin")"
+want="codegraph 0.9.7 is older than the version this kit was tested with ($cg_tested): run scripts/harness-kit.sh"
+want+=" --tool codegraph (or agent-codegraph-update); it stops CodeGraph, installs @colbymchenry/codegraph@$cg_tested"
+want+=" and re-indexes."
+[[ "$line" == "$want" ]] || fail "old codegraph line: $line"
+fake_cg same "$cg_tested"
+[[ -z "$(cg_check "$TMP_ROOT/cg-same/bin")" ]] || fail "the tested codegraph printed a line"
+fake_cg newer 9.0.0
+[[ -z "$(cg_check "$TMP_ROOT/cg-newer/bin")" ]] || fail "a newer codegraph printed a line"
+[[ -z "$(cg_check "")" ]] || fail "no codegraph printed a line"
+fake_cg other 9.9.9 some-other-package
+[[ "$(cg_check "$TMP_ROOT/cg-other/bin")" == "codegraph: could not read its version;"* ]] ||
+  fail "an unreadable codegraph version printed no line"
+[[ ! -e "$TMP_ROOT/ran" ]] || fail "the check ran codegraph"
+grep -Fq "@colbymchenry/codegraph@$cg_tested" "$ROOT_DIR/README.md" || fail "README installs another CodeGraph version"
 
 # The docs name the same version.
 grep -Fq "@agentmemory/agentmemory@$tested" "$ROOT_DIR/README.md" || fail "README installs another version"
@@ -74,6 +108,10 @@ rc_old=0
 (cd "$target" && PATH="$TMP_ROOT/old/bin:$PATH" bash .codex/codex-mode.sh doctor) >"$TMP_ROOT/doctor-old.out" 2>&1 || rc_old=$?
 [[ "$rc_same" -eq "$rc_old" ]] || fail "doctor exit changed: $rc_same with the tested version, $rc_old with an old one"
 grep -Fq "WARN  agentmemory 0.9.21 is older" "$TMP_ROOT/doctor-old.out" || fail "doctor did not relay the line"
+rc_cg=0
+(cd "$target" && PATH="$TMP_ROOT/cg-old/bin:$TMP_ROOT/same/bin:$PATH" bash .codex/codex-mode.sh doctor) >"$TMP_ROOT/doctor-cg.out" 2>&1 || rc_cg=$?
+[[ "$rc_cg" -eq "$rc_same" ]] || fail "doctor exit changed with an old CodeGraph: $rc_cg"
+grep -Fq "WARN  codegraph 0.9.7 is older" "$TMP_ROOT/doctor-cg.out" || fail "doctor did not relay the CodeGraph line"
 if grep -Fq "is older than the version this kit was tested with" "$TMP_ROOT/doctor-same.out"; then
   fail "doctor warned for the tested version"
 fi

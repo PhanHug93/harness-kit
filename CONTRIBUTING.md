@@ -277,13 +277,22 @@ was committed and that the visual companion stopped.
 A `v5.1.0` match was reported from a separate environment comparison, not from
 this repository; reverify it before any update.
 
-## Agentmemory version pin
+## Tool version pins
 
-Each release names the agentmemory version it was tested with:
-`AGENTMEMORY_TESTED` in the verifier heredoc (`lib/writers-runtime.sh`, synced
-to `agent-bootstrap/verify-ai-deps.sh`), the setup line of the
-`agentmemory-mcp` skill and README's agentmemory section;
-`scripts/test-agentmemory-check.sh` fails when they differ. `release.sh` never
-moves it. Move the pin only after running the kit's seat flow against the new
-version on Claude Code and Codex: save, search, a lesson, an action, and the
-profile.
+Each release names the agentmemory and CodeGraph versions it was tested with:
+`AGENTMEMORY_TESTED` and `CODEGRAPH_TESTED` in the verifier
+(`agent-bootstrap/verify-ai-deps.sh`, copied into generated projects).
+`agent-bootstrap/agent-tools.sh` installs exactly these versions and never
+downgrades. The agentmemory version also appears in the setup line of the
+`agentmemory-mcp` skill and in README's agentmemory section, the CodeGraph
+version in README's CodeGraph section; `scripts/test-agentmemory-check.sh`
+fails when they differ. `release.sh` never moves a pin.
+
+Move a pin only after:
+
+- agentmemory: the kit's seat flow against the new version on Claude Code and
+  Codex (save, search, a lesson, an action, and the profile), on a copy of a
+  real store, plus `agent-tools.sh agentmemory --yes` from the old version.
+- CodeGraph: `agent-tools.sh codegraph --yes --prefix <private prefix>` from
+  the old version on a copy of an indexed project (same files per language,
+  MCP `tools/list` shows the eight tools), plus `scripts/test-agent-tools.sh`.

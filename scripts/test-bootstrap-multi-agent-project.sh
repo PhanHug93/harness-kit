@@ -1711,8 +1711,8 @@ assert doc["latest_tag"] == f"v{latest_version}", doc
 assert doc["update_available"] is True, doc
 PY
 
-  bash "$old_home/agent-bootstrap-update.sh" --home "$old_home" --repo "$update_repo" --self-update \
-    >"$TMP_DIR/out/git-update-self-update.out"
+  ZSHRC="$TMP_DIR/out/zshrc-self-update" bash "$old_home/agent-bootstrap-update.sh" --home "$old_home" \
+    --repo "$update_repo" --self-update >"$TMP_DIR/out/git-update-self-update.out"
   [[ "$(sed -n '1p' "$old_home/VERSION")" == "$latest_version" ]] || fail "self-update did not refresh canonical home VERSION"
   need_contains "$(cat "$old_home/SOURCE.json")" "\"repo_url\": \"$update_repo\"" "canonical source metadata repo"
   need_contains "$(cat "$old_home/SOURCE.json")" "\"installed_version\": \"$latest_version\"" "canonical source metadata version"
@@ -1726,8 +1726,8 @@ assert doc["installed_commit"] == expected_commit, doc
 PY
 
   printf '%s\n' "9999.01.01.1" > "$old_home/VERSION"
-  bash "$old_home/agent-bootstrap-update.sh" --home "$old_home" --repo "$update_repo" --self-update \
-    >"$TMP_DIR/out/git-update-self-update-no-downgrade.out"
+  ZSHRC="$TMP_DIR/out/zshrc-self-update" bash "$old_home/agent-bootstrap-update.sh" --home "$old_home" \
+    --repo "$update_repo" --self-update >"$TMP_DIR/out/git-update-self-update-no-downgrade.out"
   [[ "$(sed -n '1p' "$old_home/VERSION")" == "9999.01.01.1" ]] ||
     fail "self-update downgraded a canonical home that was newer than the latest remote tag"
   need_contains "$(cat "$TMP_DIR/out/git-update-self-update-no-downgrade.out")" "already at or ahead of" "self-update no-downgrade output"
@@ -1913,6 +1913,7 @@ rm -rf "$CANONICAL_DIR/install-rtk.sh" "$CANONICAL_DIR"/rtk.bak.* "$CANONICAL_DI
 [[ -x "$CANONICAL_DIR/agent-onboarding.sh" ]] || fail "canonical installer did not export agent onboarding snapshot"
 [[ -x "$CANONICAL_DIR/agent-local-only-check.sh" ]] || fail "canonical installer did not export local-only checker snapshot"
 [[ -x "$CANONICAL_DIR/verify-ai-deps.sh" ]] || fail "canonical installer did not export verifier snapshot"
+[[ -x "$CANONICAL_DIR/agent-tools.sh" ]] || fail "canonical installer did not export agent-tools.sh"
 [[ -f "$CANONICAL_DIR/VERSION" ]] || fail "canonical installer did not export VERSION"
 [[ -f "$CANONICAL_DIR/MANIFEST.md" ]] || fail "canonical installer did not export MANIFEST.md"
 for canonical_file in \
@@ -1935,6 +1936,7 @@ for canonical_file in \
   githooks/pre-push \
   install-git-hooks.sh \
   verify-ai-deps.sh \
+  agent-tools.sh \
   model-profiles/codex-model-profiles.json \
   policies/agent-context-policy.json \
   policies/retired-artifacts-v1.json \

@@ -6,7 +6,7 @@ This folder is the whole Harness Kit as one copyable bundle. The version is in
 Install, reinstall or update a project from its root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.11.12.1/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.02.1/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Offline, from a copy of this folder (`--source-dir` is the folder that holds
@@ -17,8 +17,13 @@ cd /path/to/project
 bash /path/to/agent-bootstrap/harness-kit-one-shot.sh --source-dir /path/to
 ```
 
-To keep a home copy and the shell helpers (`agent-upgrade`, `agent-init`, …),
-run `bash install-agent-bootstrap-home.sh --write-zshrc` from this folder.
+To keep a home copy and the shell helpers (`agent-upgrade`, `agent-init`,
+`agent-memory-update`, `agent-codegraph-update`, …), run
+`bash install-agent-bootstrap-home.sh --write-zshrc` from this folder.
+
+Setup has two tracks in the
+[README](https://github.com/PhanHug93/harness-kit/blob/main/README.md): "Set up
+by hand" and "Set up with an agent", which an agent reads and follows.
 
 ## Contents
 
@@ -33,6 +38,8 @@ run `bash install-agent-bootstrap-home.sh --write-zshrc` from this folder.
   `lib/knowledge.py` stay in the bundle.
 - `agent-bootstrap-update.sh` and `install-agent-bootstrap-home.sh`: the home
   install and its Git-backed updater.
+- `agent-tools.sh`: installs or upgrades agentmemory and CodeGraph to the
+  versions this kit was tested with (`scripts/harness-kit.sh --tool NAME`).
 - `agent-*.sh`, `agent-tier.py`, `detect-agent-tech-stack.sh`,
   `verify-ai-deps.sh`, `install-git-hooks.sh`, `githooks/`: the runtime
   scripts a project receives under `scripts/` (the writers copy them). Run

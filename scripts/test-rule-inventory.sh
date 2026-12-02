@@ -13,7 +13,10 @@ INVENTORY="$ROOT_DIR/scripts/rule-inventory.tsv"
 # words, run by scripts/test-agent-retirement.py) stays verbatim. 7,900 until
 # the 2026-11 skill text fixes (evidence principle, doubt-driven findings,
 # agentmemory search layer, plan header rule: +43 words, owner decision).
-WORD_CEILING=7942
+# 7,942 until the agentmemory `project` rule and the missing-tools fallback
+# (+45 words after cutting the optional-skills sentence, owner decision
+# 2026-11-23: 29 of 43 actions had a project value no session used).
+WORD_CEILING=7987
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/rule-inventory.XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 

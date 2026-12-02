@@ -178,7 +178,8 @@ codex-readme.codex-readme-qualifies-claude-default-seats	full	.codex/README.md	n
 memory.task-state-in-packet	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	The task packet owns the current task's state (`.agents/tasks/*/state.json` is authoritative
 memory.advisory	both	.agents/skills/agentmemory-mcp/SKILL.md	no	Memory is advisory: current files, tests, docs and user instructions win.
 memory.hosts	both	.agents/skills/agentmemory-mcp/SKILL.md	no	Supported hosts: Claude Code and Codex only, for now.
-memory.project-param	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	Always pass `project` = the repository folder name.
+memory.project-param	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	Pass `project` on every call that takes it, saves included
+memory.project-not-path	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	Never a path, even where a tool says "Project path"
 memory.agentid-not-on-search	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	Never pass `agentId` to a search
 memory.start-profile	both	.agents/skills/agentmemory-mcp/SKILL.md	no	`memory_profile`: the files and topics the project touches most. Only when new to the project.
 memory.start-lessons	both	.agents/skills/agentmemory-mcp/SKILL.md	no	`memory_lesson_recall` with the task type
@@ -192,9 +193,10 @@ memory.action-create	both	.agents/skills/agentmemory-mcp/SKILL.md	no	Out-of-scop
 memory.action-update	both	.agents/skills/agentmemory-mcp/SKILL.md	no	A finished follow-up: `memory_action_update`
 memory.ask-first	both	.agents/skills/agentmemory-mcp/SKILL.md	no	Deleting memories or lessons, export, heal, reflect, consolidate and crystallize.
 memory.no-secrets	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	Secrets, keys, tokens, cookies, credentials, private keys, sensitive personal data
-memory.tested-version	both	.agents/skills/agentmemory-mcp/SKILL.md	no	This kit was tested with agentmemory 0.9.31
+memory.tested-version	both	.agents/skills/agentmemory-mcp/SKILL.md	no	This kit was tested with agentmemory 0.9.34
 memory.connect-hooks	both	.agents/skills/agentmemory-mcp/SKILL.md	no	agentmemory connect codex --with-hooks
 memory.missing-tools	both	.agents/skills/agentmemory-mcp/SKILL.md	no	If `memory_action_create` or `memory_profile` is missing
+memory.fallback-packet	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	keep lessons and actions in the packet, not in plain memories
 claude.cowork-read-agents	both	CLAUDE.md	yes	anywhere else (Cowork), read `AGENTS.md` first
 guard.no-cwd-swap	both	docs/agent-configs/bootstrap-multi-agent-project/templates/base/README.md	yes	Never replace the original workspace with cwd after cd/workdir.
 guard.shared-remote-not-enough	both	docs/agent-configs/bootstrap-multi-agent-project/templates/base/README.md	yes	a shared remote URL or history is not enough
