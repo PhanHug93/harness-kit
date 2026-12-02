@@ -152,7 +152,11 @@ Supported hosts: Claude Code and Codex only, for now.
 
 ## Parameters
 
-- Always pass `project` = the repository folder name.
+- Pass `project` on every call that takes it, saves included: the
+  repository's top folder name (in a worktree, the main repository's), or
+  `AGENTMEMORY_PROJECT_NAME` when set. Never a path, even where a tool says
+  "Project path": `/Users/me/shop-ios` is `shop-ios`. Another spelling finds
+  nothing.
 - Saves may add `agentId` = your seat (`spec`, `gate`, `build`, `verify`,
   `audit`). Never pass `agentId` to a search: it hides other seats' records.
 
@@ -205,13 +209,14 @@ proves wrong, trust current evidence and save a corrective memory.
 ## Setup
 
 Use the global agentmemory server, bound to localhost; never configure a
-project-local memory MCP server. This kit was tested with agentmemory 0.9.31; `scripts/harness-kit.sh` and the
+project-local memory MCP server. This kit was tested with agentmemory 0.9.34; `scripts/harness-kit.sh` and the
 doctor print the upgrade steps when yours is older. Run
 `agentmemory connect claude-code --with-hooks` and
 `agentmemory connect codex --with-hooks` after each upgrade: the hooks feed the
-profile. Optional user skills from the package: `lesson`, `remember`, `recall`,
-`forget`. If `memory_action_create` or `memory_profile` is missing, the MCP
-shim did not reach the server: update the server, start it, then reconnect.
+profile. If `memory_action_create` or `memory_profile` is missing, the MCP
+shim did not reach the server: update the server, start it, then reconnect
+(`/mcp` in Claude Code, a new Codex session). Until then, keep lessons and
+actions in the packet, not in plain memories.
 EOF
 
   write_file "$TARGET_DIR/.agents/skills/agentmemory-mcp/agents/openai.yaml" <<'EOF'
@@ -2562,12 +2567,15 @@ for check in report["checks"]:
   done <<<"$budget_lines"
 }
 
-# The verifier owns the agentmemory version check; the doctor relays its line.
+# The verifier owns the agentmemory and CodeGraph version checks; the doctor
+# relays their lines.
 doctor_agentmemory() {
-  local line
+  local line tool
   [[ -x "$VERIFY_AI_DEPS" ]] || return 0
-  line="$("$VERIFY_AI_DEPS" --agentmemory 2>/dev/null || true)"
-  [[ -z "$line" ]] || doctor_warn "$line"
+  for tool in --agentmemory --codegraph; do
+    line="$("$VERIFY_AI_DEPS" "$tool" 2>/dev/null || true)"
+    [[ -z "$line" ]] || doctor_warn "$line"
+  done
 }
 
 run_status() {

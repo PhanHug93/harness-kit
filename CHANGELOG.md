@@ -1,5 +1,78 @@
 # Changelog
 
+## 2026.12.02.1 — agentmemory and CodeGraph pinned by the kit, setup in two tracks
+
+- **agentmemory skill: the exact `project` name.** The skill now says what
+  `project` must be: the repository's top folder name (in a worktree, the
+  main repository's), or `AGENTMEMORY_PROJECT_NAME` when set. Never a path,
+  even where a tool calls the field "Project path": `/Users/me/shop-ios` is
+  `shop-ios`.
+  - Why: in one store, 29 of 43 actions and 5 of 15 lessons had a project
+    value that no session used, such as full paths and `challenge-iOS`. A
+    search by the real name missed them. Several agentmemory tools describe
+    the field as "Project path" (`memory_action_create`, `memory_profile`),
+    and a subagent sees only that description, not the skill.
+- **agentmemory skill: missing tools.** When `memory_action_create` or
+  `memory_profile` is missing, the MCP shim did not reach the server. The
+  skill says to keep lessons and actions in the packet until the tools are
+  back, instead of saving them as plain memories.
+- **agentmemory and CodeGraph, installed and pinned by the kit.** A new
+  `agent-bootstrap/agent-tools.sh` installs or upgrades agentmemory `0.9.34`
+  and CodeGraph `1.6.7`, the versions this release was tested with
+  (`AGENTMEMORY_TESTED` and the new `CODEGRAPH_TESTED` in the verifier). It
+  shows the status and the plan, asks before it changes anything, and never
+  downgrades.
+  - Commands: `scripts/harness-kit.sh --tool agentmemory|codegraph` in a
+    project, `agent-memory-update` and `agent-codegraph-update` from the shell
+    block. `--check` only reports, `--yes` acts without asking, `--json` prints
+    one report for agents (`agent-tools-v1`).
+  - agentmemory: stops the server, backs up its data to
+    `~/.agentmemory/backups/` and checks the copy, installs with the npm of the
+    Node.js that owns the install, reconnects only the hooks that were
+    connected, starts the server (`AGENTMEMORY_START_CMD` for your own start
+    script), and compares the record counts. The graph migration is one way
+    and runs only on its own `[y/N]` or `--migrate-graph`. On a new machine it
+    installs, runs `agentmemory init`, starts the server and connects Claude
+    Code and Codex.
+  - CodeGraph: stops only the processes of that install, installs, turns
+    telemetry off, adds the MCP server to Claude Code and Codex when missing
+    (eight tools, explore capped at 8,000 characters), keeps an entry you
+    already have, and rebuilds the project's index. It warns when a source
+    language has fewer indexed files than before; Git-ignored copies do not
+    count. It never runs `codegraph install` or `codegraph upgrade`.
+  - Offers: a kit update in a terminal ends by offering both tools; the home
+    installer offers them too. Without a terminal, each offer is one note
+    line. `scripts/harness-kit.sh`, `/doctor` and the run report name an old
+    CodeGraph as they do an old agentmemory, and the agentmemory note now
+    points to the new command instead of a bare `npm install`.
+  - `agent-update --self-update` refreshes the managed `~/.zshrc` block when
+    it already holds one for that home (new installer flag `--refresh-zshrc`).
+  - Why: agentmemory `0.9.34` keeps the store's data (637 memories, 27
+    lessons and 74 actions on a copy, ids identical) and recovers dead-lettered
+    observations. CodeGraph `1.6.7` built a full index of two mobile projects
+    in 6 s instead of 19–32 s, with the same files per language, made edits
+    searchable in about 2 s, and does not index Git-ignored copies under
+    `.agents/`, which `0.9.7` added back on each session.
+  - Tested: Claude Code and Codex ran the seat flow in a worktree against
+    an unpatched `0.9.34` server on a copy of a real store; both passed the
+    main repository's folder name as `project`, with `agentId` `spec` on the
+    save and the action. `agent-tools.sh codegraph --yes` upgraded a real
+    `0.9.7` install to `1.6.7` on a copy of an indexed project (same counts
+    per language, eight MCP tools). New `scripts/test-agent-tools.sh` covers
+    both tools with stubs.
+  - Still open: a Claude Code subagent that saves a lesson may leave
+    `project` out. Saving the same lesson again does not add the project:
+    a lesson's id comes from its text, so the second save only strengthens
+    the first.
+- **README: setup in two tracks.** "Set up by hand" walks through the kit
+  install, onboarding, the two tools and later updates, with the expected
+  result of each step. "Set up with an agent" is written for an agent to
+  follow: check first, ask the user before any step that stops a server or
+  CodeGraph, then act, and never run the tools' own installers.
+- **Budgets.** The agent docs hold 7,987 words; the ceiling moves from 7,942
+  to 7,987 for the text above. To pay for part of it, the skill no longer
+  repeats README's sentence about the optional upstream user skills.
+
 ## 2026.11.12.1 — Mobile skill as design with a review mode, evidence principle
 
 - **Mobile optimization skill: design instead of recipes.** The catalog and

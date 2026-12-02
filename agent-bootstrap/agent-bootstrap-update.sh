@@ -253,11 +253,15 @@ self_update() {
   installer="$clone_dir/agent-bootstrap/install-agent-bootstrap-home.sh"
   [[ -x "$installer" ]] || fail "cloned release is missing executable home installer"
 
+  # A release that knows --refresh-zshrc rewrites the managed shell block
+  # only when the rc file already has one for this home.
+  local refresh=()
+  if grep -q -- '--refresh-zshrc' "$installer"; then refresh=(--refresh-zshrc); fi
   AGENT_BOOTSTRAP_HOME="$HOME_DIR" "$installer" \
     --repo "$repo" \
     --ref "$latest_tag" \
     --commit "$cloned_commit" \
-    --no-git
+    --no-git ${refresh[@]+"${refresh[@]}"}
 }
 
 target_workflow() {

@@ -53,7 +53,13 @@ The block exports `AGENT_BOOTSTRAP_HOME` and defines:
 - `agent-doctor`: `scripts/agent-hook.sh doctor`;
 - `agent-refresh`: `agent-init --refresh-lock` after stack or module changes;
 - `agent-update`: the home's Git-backed updater (`--check` compares the home
-  with the latest `vYYYY.MM.DD.N` tag, `--self-update` refreshes it).
+  with the latest `vYYYY.MM.DD.N` tag, `--self-update` refreshes it and, when
+  `~/.zshrc` has this home's block, the block too);
+- `agent-memory-update` and `agent-codegraph-update`: the home's
+  `agent-tools.sh agentmemory|codegraph`, which shows the plan and asks before
+  it installs or upgrades the tool to the version this kit was tested with
+  (`--check`, `--yes`, `--json`; see README, "Set up by hand", step 3). In a
+  project, `scripts/harness-kit.sh --tool agentmemory|codegraph` does the same.
 
 `scripts/install-agent-bootstrap-home.sh` and
 `scripts/bootstrap-multi-agent-project.sh` in the repository are compatibility

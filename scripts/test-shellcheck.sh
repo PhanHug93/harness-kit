@@ -23,6 +23,8 @@ shellcheck --external-sources --exclude="$exclude" \
   scripts/test-one-shot-upgrade.sh \
   scripts/test-verification-evidence.sh \
   scripts/test-harness-kit-entry.sh \
+  scripts/test-agent-tools.sh \
+  agent-bootstrap/agent-tools.sh \
   scripts/test-harness-migrations.sh \
   scripts/test-harness-kit-staging.sh \
   scripts/test-harness-kit-oneshot.sh \
