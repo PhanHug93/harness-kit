@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026.12.02.2 — agentmemory upgrade backs up a store that is a directory
+
+- **agentmemory upgrade: a store that is a directory.** The backup check
+  compared `state_store.db` with `cmp`, which reads one file. With
+  agentmemory `0.9.33` the store can be a directory of per-key files: the
+  upgrade then stopped the server, copied the data, failed with "backup
+  check failed" and installed nothing. The check now compares a directory
+  with `diff -rq` and a file with `cmp`, as before. Finding the data dir
+  without a running engine, and the data dir prompt, accept a directory
+  store too.
+  - Why: with a directory store, every upgrade to `0.9.34` stopped the
+    server and failed, leaving agentmemory at `0.9.33`.
+
 ## 2026.12.02.1 — agentmemory and CodeGraph pinned by the kit, setup in two tracks
 
 - **agentmemory skill: the exact `project` name.** The skill now says what

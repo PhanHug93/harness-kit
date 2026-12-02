@@ -5,7 +5,7 @@ predictable AI-assisted workflow to an existing project. It writes local
 instructions, agent seats, onboarding helpers and checks into your project. It
 does not change your application code.
 
-Current release: [`2026.12.02.1`](agent-bootstrap/VERSION)
+Current release: [`2026.12.02.2`](agent-bootstrap/VERSION)
 
 ## What you get
 
@@ -47,11 +47,11 @@ Both run the same commands.
 ## Set up by hand
 
 **1. Install the kit** from the project root.
-This installs release `2026.12.02.1`:
+This installs release `2026.12.02.2`:
 
 ```bash
 cd /path/to/project
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.02.1/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.02.2/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Options go after `| bash -s --`: `--to latest` installs the newest release,

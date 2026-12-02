@@ -657,7 +657,7 @@ am_data_dir() {
   dir=""
   for candidate in "$HOME/data" "$HOME/Library/Application Support/agentmemory" \
     "${XDG_DATA_HOME:-$HOME/.local/share}/agentmemory"; do
-    [ -f "$candidate/state_store.db" ] || continue
+    [ -e "$candidate/state_store.db" ] || continue
     [ -z "$dir" ] || return 0
     dir="$candidate"
   done
@@ -782,8 +782,14 @@ am_backup() { # prints the backup dir
     cp -Rp "$AM_DATA/." "$dest/" >>"$LOG" 2>&1 || return 1
   fi
   chmod 700 "$dest" || return 1
-  # The copy holds the store, byte for byte.
-  cmp -s "$AM_DATA/state_store.db" "$dest/state_store.db" || {
+  # The copy holds the store, byte for byte. state_store.db can be one file
+  # or a directory of per-key files (seen with agentmemory 0.9.33).
+  if [ -d "$AM_DATA/state_store.db" ]; then
+    [ -d "$dest/state_store.db" ] &&
+      diff -rq "$AM_DATA/state_store.db" "$dest/state_store.db" >>"$LOG" 2>&1
+  else
+    cmp -s "$AM_DATA/state_store.db" "$dest/state_store.db"
+  fi || {
     log_line "backup check failed: state_store.db differs or is missing"
     return 1
   }
@@ -821,7 +827,7 @@ am_apply_upgrade() {
       printf 'agentmemory data directory (holds state_store.db): ' >/dev/tty
       IFS= read -r AM_DATA </dev/tty || true
     fi
-    [ -n "$AM_DATA" ] && [ -f "$AM_DATA/state_store.db" ] ||
+    [ -n "$AM_DATA" ] && [ -e "$AM_DATA/state_store.db" ] ||
       fail "could not find the agentmemory data directory; set AGENTMEMORY_DATA_DIR or pass --no-backup"
   fi
   # Stop when the server answers or its engine still runs (a hung server
