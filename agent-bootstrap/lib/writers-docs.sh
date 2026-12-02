@@ -1350,6 +1350,9 @@ first. This file adds only what is specific to Claude.
 - Commands in `.claude/commands/`: `/spec`, `/gate`, `/build`, `/verify`,
   `/audit` (one per seat), `/codex:setup`, `/codex:rescue`, `/codex:status`,
   `/doctor`.
+- A Codex seat's turn in the packet: name the seat and why, run
+  `.codex/codex-mode.sh @<seat> --task <task-id> --exec "<handoff>"` in the
+  background, then report the answer file it prints.
 EOF
 
   write_file "$TARGET_DIR/.claude/settings.json" <<'EOF'
@@ -1680,6 +1683,7 @@ Open a seat that `docs/agent-configs/seats.json` gives to Codex with
 - Two checking seats on one primary model: the seed records
   `model_overlap=<seats>` for `@audit`, never an authorization.
 - `--task <id>` follows that packet's seats (default: the only open packet).
+- `--exec` runs the seat without a terminal (`codex exec`); see `--help`.
 - `.codex/hooks.json` guards `apply_patch` once trusted (`/hooks` in Codex).
 - Approval flags (`--supervised`, `--read-only`, `--propose`, `--standard`)
   follow the AGENTS.md approval policy.
@@ -1749,6 +1753,8 @@ PACKET_TASK=""
 LOCK_TASK=""
 LAUNCH_FLOW=""
 LAUNCH_REST=()
+# --exec: run the seat with `codex exec` (no terminal, no questions mid-run).
+LAUNCH_EXEC=false
 CODEX_CHILD_PID=""
 CODEX_SIGNAL_PENDING=""
 
@@ -1781,6 +1787,12 @@ usage() {
     "Flow options:" \
     "  --full-flow | --full_flow | -full_flow" \
     "  --supervised | --read-only | --propose | --approval-gate | --standard" \
+    "" \
+    "Without a terminal:" \
+    "  --exec       run the seat with codex exec: same seat, model, effort and sandbox; Codex never" \
+    "               asks mid-run and reads no stdin. Its last message goes to" \
+    "               .agents/tasks/<id>/codex-exec/<UTC time>-<seat>.md (no packet yet:" \
+    "               .agents/state/codex-exec/); the launcher prints the path and exits with Codex's code." \
     "" \
     "Environment:" \
     "  CODEX_MODEL_OVERRIDE=<model> overrides the selected seat for one launch." \
@@ -1917,7 +1929,10 @@ parse_launch_options() {
   LAUNCH_FLOW=""
   LAUNCH_REST=()
   while [[ "$#" -gt 0 ]]; do
-    if [[ "$1" == "--task" ]]; then
+    if [[ "$1" == "--exec" ]]; then
+      LAUNCH_EXEC=true
+      shift
+    elif [[ "$1" == "--task" ]]; then
       if [[ "$#" -lt 2 || -z "$2" ]]; then
         echo "ERROR: --task requires a task id." >&2
         return 2
@@ -2662,7 +2677,7 @@ run_launch() {
   local flow="$3"
   local persist="$4"
   shift 4 || true
-  local sandbox approval seed codex_bin prompt resolve_rc codex_rc reaped_rc
+  local sandbox approval seed codex_bin prompt resolve_rc codex_rc reaped_rc exec_answer="" closeout=false
   local -a codex_argv sandbox_argv
   reject_nested_launch || return 1
   local workspace_report workspace_rc=0 workspace_context_override workspace_session_override
@@ -2704,6 +2719,8 @@ run_launch() {
     sandbox="read-only"
     approval="$STANDARD_APPROVAL"
   fi
+  # codex exec cannot ask: whatever the sandbox refuses stays refused.
+  [[ "$LAUNCH_EXEC" != true ]] || approval="never"
   seed="$(seat_prompt "$flow" "$requested_seat" "$EFFECTIVE_MODEL" "$MODEL_SOURCE")"
   seed="$seed"$'\n\n'"Workspace–Repository Guard: $workspace_report"$'\n'"Preserve AGENT_WORKSPACE_CONTEXT and AGENT_HOST_SESSION_ID in every subagent handoff. Validate the actual repository before writing; packet paths never grant permission."
   if [[ "$workspace_rc" -eq 3 ]]; then
@@ -2724,10 +2741,24 @@ run_launch() {
   if [[ "$#" -gt 0 ]]; then
     prompt="$seed"$'\n\n'"USER PROMPT:"$'\n'"$*"
   fi
-  codex_argv=(-C "$PROJECT_ROOT" --model "$EFFECTIVE_MODEL" -c "$workspace_context_override" -c "$workspace_session_override" -c "model_reasoning_effort=\"$EFFECTIVE_EFFORT\"" ${sandbox_argv[@]+"${sandbox_argv[@]}"} -s "$sandbox" -a "$approval" "$prompt")
+  codex_argv=(-C "$PROJECT_ROOT" --model "$EFFECTIVE_MODEL" -c "$workspace_context_override" -c "$workspace_session_override" -c "model_reasoning_effort=\"$EFFECTIVE_EFFORT\"" ${sandbox_argv[@]+"${sandbox_argv[@]}"} -s "$sandbox")
+  if [[ "$LAUNCH_EXEC" == true ]]; then
+    # codex exec takes no -a (it never asks) and writes its last message to
+    # -o. Its stdin is closed: a caller's pipe never joins the prompt, and a
+    # pipe that stays open never stalls the run.
+    exec_answer="$(exec_answer_path "$requested_seat")" || return 1
+    codex_argv=(exec "${codex_argv[@]}" -o "$exec_answer" "$prompt")
+    exec </dev/null
+  else
+    codex_argv+=(-a "$approval" "$prompt")
+  fi
   export CODEX_HARNESS_SESSION=1
   if [[ "$requested_seat" == "build" ]] && ! truthy "${CODEX_SKIP_CLOSEOUT:-}"; then
+    closeout=true
+  fi
+  if [[ "$closeout" == true || "$LAUNCH_EXEC" == true ]]; then
     # Codex has no Stop hook: @build runs it as a child, then verifies once.
+    # --exec runs it as a child too, to name the answer file afterwards.
     # The child keeps the terminal's stdin; TERM/HUP are forwarded to it (also
     # when they arrive before the fork), and INT is left to Codex while the
     # launcher waits. An async child starts with INT/QUIT ignored, which Codex's
@@ -2769,6 +2800,10 @@ except OSError as exc:
     fi
     trap - TERM HUP INT
     unset CODEX_HARNESS_SESSION
+    [[ "$LAUNCH_EXEC" != true ]] || report_exec_answer "$exec_answer"
+    if [[ "$closeout" != true ]]; then
+      return "$codex_rc"
+    fi
     if [[ -n "$CODEX_SIGNAL_PENDING" ]]; then
       echo "@build close-out skipped: Codex exited $codex_rc after SIG$CODEX_SIGNAL_PENDING; run scripts/agent-guard.sh pre-final --run-verify" >&2
       return "$codex_rc"
@@ -2783,6 +2818,31 @@ except OSError as exc:
   cleanup
   trap - EXIT
   exec "$codex_bin" "${codex_argv[@]}"
+}
+
+# --exec: the file for Codex's last message. In the packet when it exists;
+# else in .agents/state, so a run never creates a packet folder by itself.
+exec_answer_path() {
+  local dir name
+  name="$(date -u +%Y%m%dT%H%M%SZ)"
+  if [[ -n "$PACKET_TASK" && -d "$PROJECT_ROOT/.agents/tasks/$PACKET_TASK" ]]; then
+    dir="$PROJECT_ROOT/.agents/tasks/$PACKET_TASK/codex-exec"
+    name="$name-$1"
+  else
+    dir="$PROJECT_ROOT/.agents/state/codex-exec"
+    name="$name${PACKET_TASK:+-$PACKET_TASK}-$1"
+  fi
+  mkdir -p "$dir" || return 1
+  [[ ! -e "$dir/$name.md" ]] || name="$name-$$"
+  printf '%s\n' "$dir/$name.md"
+}
+
+report_exec_answer() {
+  if [[ -s "$1" ]]; then
+    echo "Codex answer: ${1#"$PROJECT_ROOT"/}" >&2
+  else
+    echo "WARN: Codex left no answer in ${1#"$PROJECT_ROOT"/}" >&2
+  fi
 }
 
 # TERM/HUP trap for the @build child: remember the signal and forward it once

@@ -16,7 +16,9 @@ INVENTORY="$ROOT_DIR/scripts/rule-inventory.tsv"
 # 7,942 until the agentmemory `project` rule and the missing-tools fallback
 # (+45 words after cutting the optional-skills sentence, owner decision
 # 2026-11-23: 29 of 43 actions had a project value no session used).
-WORD_CEILING=7987
+# 7,987 until Claude runs a Codex seat's turn itself with `--exec` (+42 words
+# in CLAUDE.md and .codex/README.md, owner decision 2026-12-03).
+WORD_CEILING=8029
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/rule-inventory.XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 

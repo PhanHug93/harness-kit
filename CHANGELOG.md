@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026.12.03.1 — Claude runs a Codex seat's turn with --exec
+
+- **Claude runs a Codex seat's turn: `.codex/codex-mode.sh --exec`.** The
+  launcher keeps the seat lock, model, effort, sandbox, `--add-dir` folders,
+  seed and workspace envelope, and runs `codex exec` instead of the
+  interactive Codex. Codex cannot ask mid-run (no `-a`; the summary shows
+  `approval=never`) and its stdin is closed. Its last message goes to
+  `.agents/tasks/<task-id>/codex-exec/<UTC time>-<seat>.md`, or to
+  `.agents/state/codex-exec/` when the packet does not exist yet, so a run
+  never creates a packet folder. The launcher prints the path and exits with
+  Codex's exit code; `@build` still runs its close-out afterwards.
+  `CLAUDE.md` tells Claude to name the seat and the reason, run the command
+  in the background and report the answer file.
+  - Why: Claude could only print the launch command; the user had to run
+    each Codex seat by hand and relay the result.
+- **Research: `CLAUDE.md` stays.** Claude Code 2.1.334 loads `AGENTS.md`
+  by itself only when a project has no `CLAUDE.md` (its `instructionFiles`
+  default, checked by a run with each layout). The kit's `CLAUDE.md` starts
+  with `@AGENTS.md` and adds the Claude-only lines, so it stays as it is.
+- Agent docs word ceiling 7,987 → 8,029 (owner decision, 2026-12-03).
+
 ## 2026.12.02.2 — agentmemory upgrade backs up a store that is a directory
 
 - **agentmemory upgrade: a store that is a directory.** The backup check

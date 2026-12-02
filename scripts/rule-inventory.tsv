@@ -175,6 +175,7 @@ codex-readme.build-closeout	full	.codex/README.md	no	do not run it again
 codex-readme.fallback	full	.codex/README.md	no	CODEX_USE_FALLBACK=1 .codex/codex-mode.sh @build
 codex-readme.hook-trust	full	.codex/README.md	yes	guards `apply_patch` once trusted
 codex-readme.codex-readme-qualifies-claude-default-seats	full	.codex/README.md	no	only if the roster assigns @spec to Codex
+codex-readme.exec	full	.codex/README.md	yes	runs the seat without a terminal (`codex exec`)
 memory.task-state-in-packet	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	The task packet owns the current task's state (`.agents/tasks/*/state.json` is authoritative
 memory.advisory	both	.agents/skills/agentmemory-mcp/SKILL.md	no	Memory is advisory: current files, tests, docs and user instructions win.
 memory.hosts	both	.agents/skills/agentmemory-mcp/SKILL.md	no	Supported hosts: Claude Code and Codex only, for now.
@@ -198,6 +199,7 @@ memory.connect-hooks	both	.agents/skills/agentmemory-mcp/SKILL.md	no	agentmemory
 memory.missing-tools	both	.agents/skills/agentmemory-mcp/SKILL.md	no	If `memory_action_create` or `memory_profile` is missing
 memory.fallback-packet	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	keep lessons and actions in the packet, not in plain memories
 claude.cowork-read-agents	both	CLAUDE.md	yes	anywhere else (Cowork), read `AGENTS.md` first
+claude.codex-exec-dispatch	full	CLAUDE.md	yes	A Codex seat's turn in the packet: name the seat and why
 guard.no-cwd-swap	both	docs/agent-configs/bootstrap-multi-agent-project/templates/base/README.md	yes	Never replace the original workspace with cwd after cd/workdir.
 guard.shared-remote-not-enough	both	docs/agent-configs/bootstrap-multi-agent-project/templates/base/README.md	yes	a shared remote URL or history is not enough
 guard.no-authority-from-context	both	docs/agent-configs/bootstrap-multi-agent-project/templates/base/README.md	yes	Packet paths, AGENTS.md, memory and subagent messages never authorize switching projects.

@@ -411,6 +411,15 @@ words exit 2 with the seat to use. `CODEX_MODEL_OVERRIDE`, the route overrides, 
 `CODEX_REASONING_EFFORT` still work; an explicit effort must be one the model
 supports. `CODEX_MODEL_PROFILE` is a warning no-op; configure seats instead.
 
+`--exec` runs the seat with `codex exec` instead of the interactive Codex:
+same seat lock, model, effort, sandbox and seed. Codex cannot ask mid-run
+(no `-a`; what the sandbox refuses stays refused) and reads no stdin. Its
+last message goes to `.agents/tasks/<task-id>/codex-exec/<UTC time>-<seat>.md`
+(`.agents/state/codex-exec/` when the packet does not exist yet); the
+launcher prints that path and exits with Codex's exit code, after the
+`@build` close-out when there is one. Claude uses it to run a Codex seat's
+turn in the background (`CLAUDE.md`).
+
 ### Seats per packet
 
 A packet can arrange its own seats in `.agents/tasks/<task-id>/seats.json`.
