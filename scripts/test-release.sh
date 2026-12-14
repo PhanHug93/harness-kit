@@ -156,4 +156,49 @@ need_contains "$(cat "$copy/CHANGELOG.md")" "## $current" "changelog keeps older
   fail "historical mentions must not be rewritten"
 expect_fail "repeat bump" "is not newer" bash "$copy/scripts/release.sh" 2099.01.01.1
 
+# Resolve releases from the kit checkout, even when invoked from another repo.
+tags="$(fresh_copy tags)"
+if ! grep -q '^## Unreleased' "$tags/CHANGELOG.md"; then
+  printf '# Changelog\n\n## Unreleased\n\n- Test note.\n\n%s\n' "$(sed '1d' "$tags/CHANGELOG.md")" >"$tags/CHANGELOG.md"
+fi
+fixture_git() {
+  git -C "$tags" -c user.name=Test -c user.email=test@example.invalid \
+    -c commit.gpgSign=false -c tag.gpgSign=false "$@"
+}
+fixture_git init -q
+fixture_git add -A
+fixture_git commit -qm initial
+initial="$(fixture_git rev-parse HEAD)"
+expect_fail "no tags" "no release tag" bash "$tags/scripts/release.sh" --latest-tag
+fixture_git tag v2099.01.02.2
+fixture_git tag -a v2099.01.02.10 -m release
+fixture_git tag v2099.01.02.99-rc1
+fixture_git tag v2099.02.30.1
+fixture_git tag v2099.1.03.1
+fixture_git tag v2099.01.02.1000000
+fixture_git checkout -qb unrelated
+fixture_git commit -qm unrelated --allow-empty
+fixture_git tag v2099.03.01.1
+fixture_git checkout -q --detach "$initial"
+[[ "$(bash "$tags/scripts/release.sh" --latest-tag)" == v2099.01.02.10 ]] ||
+  fail "expected the highest numeric release tag reachable from this checkout"
+[[ -z "$(fixture_git status --porcelain)" ]] || fail "looking up a release changed the checkout"
+
+# The proposed tag is the input. No tag or commit is created by preparation.
+prepare() { bash "$tags/scripts/release.sh" --prepare-tag "$@"; }
+expect_fail "missing prefix" "vYYYY.MM.DD.N" prepare 2099.01.02.11
+expect_fail "impossible date" "vYYYY.MM.DD.N" prepare v2099.02.29.1
+expect_fail "oversized counter" "vYYYY.MM.DD.N" prepare v2099.01.02.1000000
+expect_fail "older release" "v2099.01.02.10" prepare v2099.01.02.9
+expect_fail "existing tag on another branch" "already exists" prepare v2099.03.01.1
+[[ -z "$(fixture_git status --porcelain)" ]] || fail "invalid tag changed files"
+before_tags="$(fixture_git tag --list)"
+prepare v2099.01.02.11 --title "From a proposed tag" >/dev/null || fail "prepare-tag failed"
+[[ "$(fixture_git rev-parse HEAD)" == "$initial" && "$(fixture_git tag --list)" == "$before_tags" ]] ||
+  fail "preparation must leave commits and tags alone"
+bash "$tags/scripts/release.sh" --check-tag v2099.01.02.11 >/dev/null || fail "prepared release failed its gate"
+need_contains "$(cat "$tags/CHANGELOG.md")" '## 2099.01.02.11 — From a proposed tag' "release title"
+need_contains "$(cat "$tags/agent-bootstrap/harness-kit-one-shot.sh")" 'DEFAULT_REF="v2099.01.02.11"' "prepared entry"
+expect_fail "wrong proposed tag" "does not match" bash "$tags/scripts/release.sh" --check-tag v2099.01.02.12
+
 printf 'release-test: ok\n'

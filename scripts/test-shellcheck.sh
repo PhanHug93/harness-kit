@@ -37,6 +37,8 @@ shellcheck --external-sources --exclude="$exclude" \
   scripts/test-edit-guard-hosts.sh \
   scripts/test-host-codex.sh \
   scripts/release-smoke.sh \
+  scripts/release.sh \
+  scripts/test-release.sh \
   scripts/test-seat-contracts.sh \
   scripts/test-packet-seats.sh \
   scripts/test-historical-fixtures.sh \

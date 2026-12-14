@@ -1,6 +1,6 @@
 # Agent Bootstrap Manifest
 
-Version: `2026.12.03.1`
+Version: `2026.12.14.1`
 Channel: `stable`
 
 This manifest defines the portable `agent-bootstrap/` bundle layout. Keep this
@@ -13,8 +13,9 @@ This bundle carries two independent version stamps. Bump
 `lib/detect.sh` emitter) only when detector logic changes. Bump
 `AGENT_BOOTSTRAP_VERSION` (entrypoint) together with `VERSION` when preparing a
 user-authorized release of any bundle change, including doc, generator, or
-runtime-script edits; `scripts/release.sh <version>` bumps every pin from
-`VERSION` and `scripts/release.sh --check` reports drift. Runtime scripts are
+runtime-script edits. `scripts/release.sh --prepare-tag vYYYY.MM.DD.N` sets
+`VERSION` and every pin from the planned tag before merge.
+`scripts/release.sh --check` reports drift. Runtime scripts are
 edited in place; the writers copy them into targets.
 Unreleased feature branches retain the published pins; do not invent a release
 tag or source branch to complete a feature PR.

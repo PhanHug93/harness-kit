@@ -26,6 +26,11 @@ jobs:
       tree: ${{ steps.gate.outputs.tree }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify proposed release tag before merge
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feature/release-v')
+        env:
+          RELEASE_BRANCH: ${{ github.head_ref }}
+        run: bash scripts/release.sh --check-tag "${RELEASE_BRANCH#feature/release-}"
       - name: Verify release tag matches VERSION
         if: github.ref_type == 'tag'
         run: bash scripts/release.sh --check-tag "$GITHUB_REF_NAME"

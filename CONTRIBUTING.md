@@ -120,18 +120,34 @@ keep each of those on one line.
 
 ## Release
 
-Write the notes under `## Unreleased` in `CHANGELOG.md`, then run:
+Start from the intended release base. Put the planned tag in the PR branch
+name, for example `feature/release-v2026.12.14.1`. Write the notes under
+`## Unreleased` in `CHANGELOG.md`. Fetch tags before preparing the PR.
 
 ```bash
-bash scripts/release.sh <YYYY.MM.DD.N> --title "<summary>"
+git fetch origin --tags
+bash scripts/release.sh --latest-tag
+tag=v2026.12.14.1
+bash scripts/release.sh --prepare-tag "$tag" --title "Packet orchestration and verification"
+bash scripts/release.sh --check-tag "$tag"
 ```
 
-`agent-bootstrap/VERSION` is the single source: the script updates every
-version pin, turns `## Unreleased` into the release heading, renames
-`next-*` migrations, syncs the template mirror, and
-verifies the result. It never commits, tags or pushes. Before an authorized
-tag, run `bash scripts/release.sh --check-tag v<version>`; CI repeats this
-check on every tag push.
+Replace the example tag and summary for each release. `--latest-tag` prints
+the highest valid release reachable from this checkout. It compares dates and
+counters numerically. `--prepare-tag` accepts a new `vYYYY.MM.DD.N` above both
+that tag and the current version. It rejects an existing local tag even on a
+different branch. Neither command contacts a remote or changes Git refs.
+
+Preparation writes the proposed version without `v` to `agent-bootstrap/VERSION`,
+updates every pin, promotes the release notes, renames `next-*` migrations,
+syncs the template mirror and verifies the result. The numeric form
+`bash scripts/release.sh <YYYY.MM.DD.N>` remains available for offline copies.
+
+CI checks the planned tag on `feature/release-v*` PRs. After merge, verify the
+approved source commit again with `bash scripts/release.sh --check-tag "$tag"`.
+Only create and push the tag with explicit authorization naming the source
+branch. CI repeats the check on tag push. Existing installers can read the
+matching version directly from the tagged files, including offline copies.
 
 Before the release is merged, try it on the real hosts once:
 

@@ -4,12 +4,11 @@ Use this multi-agent harness kit to coordinate Claude Code and Codex in
 an existing Git project. It adds local instructions, task records and
 verification commands and leaves your application code unchanged.
 
-Current release: [`2026.12.03.1`](agent-bootstrap/VERSION)
+Current release: [`2026.12.14.1`](agent-bootstrap/VERSION)
 
-> This README describes the source checkout. The [unreleased changes](CHANGELOG.md#unreleased)
-> include packet modes, mid-turn controls and new seat defaults. The pinned
-> installer below installs the published release. To try this checkout, use
-> [a fresh test project](#try-this-checkout) with the `full` preset.
+> The installer below works once the matching tag is published. See the
+> [release notes](CHANGELOG.md) for changes. To try a checkout before tagging,
+> use [a fresh test project](#try-this-checkout) with the `full` preset.
 
 ## What you get
 
@@ -48,11 +47,11 @@ Both run the same commands.
 ## Set up by hand
 
 **1. Install the kit** from the project root.
-This installs release `2026.12.03.1`:
+This installs release `2026.12.14.1`:
 
 ```bash
 cd /path/to/project
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.03.1/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.14.1/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Options go after `| bash -s --`: `--to latest` installs the newest release,

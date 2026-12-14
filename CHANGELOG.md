@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 2026.12.14.1 — Packet orchestration, resource budgets and reusable verification across seats
+
+- Prepare the release from its proposed tag with `scripts/release.sh --prepare-tag`.
+  Release PRs check the tag against the bundle version, installer defaults and
+  documentation before merge. Existing installers keep their version checks.
 
 - Add the project-local `harness-verification` skill to both presets. Claude
   Code and Codex distinguish fresh checks, prior evidence and pending work.
