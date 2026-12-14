@@ -7,6 +7,9 @@ usage() {
   printf '%s\n' \
     "Usage:" \
     "  scripts/release.sh --check                 verify version pins, changelog, mirrors" \
+    "  scripts/release.sh --latest-tag            print the highest release tag reachable from HEAD" \
+    "  scripts/release.sh --prepare-tag vYYYY.MM.DD.N [--title TEXT]" \
+    "                                             prepare all release files before tagging" \
     "  scripts/release.sh --check-tag vX.Y.Z.N    also require the tag to equal v<VERSION>" \
     "  scripts/release.sh <YYYY.MM.DD.N> [--title TEXT]" \
     "                                             bump VERSION and every pin, release" \
@@ -16,8 +19,59 @@ usage() {
     "rewrites their MIGRATION_SINCE and MIGRATION_ID (and the ids named in the" \
     "release notes). --check verifies the migrations; --check-tag rejects next-*." \
     "" \
-    "agent-bootstrap/VERSION is the single source. This script never commits," \
-    "tags or pushes; tags need the owner's authorization and source branch."
+    "A proposed tag sets agent-bootstrap/VERSION. Preparation leaves Git refs unchanged." \
+    "Tagging requires the owner's authorization and source branch."
+}
+
+# Compare the date and counter numerically. Creation time and tag type do not
+# determine the release order. A checkout of an older release stays on it.
+release_tag() {
+  python3 -I -S - "$ROOT_DIR" "$@" <<'PY'
+import datetime
+import pathlib
+import re
+import subprocess
+import sys
+
+root = pathlib.Path(sys.argv[1])
+proposed = sys.argv[2] if len(sys.argv) == 3 else None
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+def version(tag):
+    if not re.fullmatch(r"v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{1,6}", tag):
+        return None
+    parts = tuple(map(int, tag[1:].split(".")))
+    try:
+        datetime.date(*parts[:3])
+    except ValueError:
+        return None
+    return parts
+
+try:
+    if pathlib.Path(git("rev-parse", "--show-toplevel")).resolve() != root.resolve():
+        sys.exit("ERROR: run tag preparation in a kit checkout")
+    tags = git("for-each-ref", "--merged=HEAD", "--format=%(refname:strip=2)", "refs/tags/v*")
+    releases = ((version(t), t) for t in tags.splitlines())
+    latest = max((item for item in releases if item[0]), default=None)
+    if proposed is not None:
+        candidate = version(proposed)
+        if not candidate:
+            sys.exit("ERROR: expected vYYYY.MM.DD.N with a valid date and a 1-6 digit counter")
+        if git("tag", "--list", proposed):
+            sys.exit(f"ERROR: tag {proposed} already exists")
+except subprocess.CalledProcessError:
+    sys.exit("ERROR: could not read kit release tags")
+if latest is None:
+    sys.exit("ERROR: no release tag reachable from HEAD. Fetch the release history and tags first.")
+if proposed is None:
+    print(latest[1])
+elif candidate <= latest[0]:
+    sys.exit(f"ERROR: {proposed} must be newer than {latest[1]}")
+else:
+    print(proposed[1:])
+PY
 }
 
 # Pinned sites: file, then a pattern whose group "v" is the bundle version.
@@ -200,7 +254,18 @@ check() {
   return "$status"
 }
 
+if [[ "${1:-}" == --prepare-tag ]]; then
+  [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+  proposed_version="$(release_tag "$2")"
+  shift 2
+  set -- "$proposed_version" "$@"
+fi
+
 case "${1:-}" in
+  --latest-tag)
+    [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+    release_tag
+    ;;
   --check)
     [[ $# -eq 1 ]] || { usage >&2; exit 2; }
     check
@@ -238,7 +303,8 @@ case "${1:-}" in
       esac
     done
     pins bump "$new_version" "$title"
-    bash "$ROOT_DIR/scripts/sync-template-catalog.sh"
+    bash "$ROOT_DIR/scripts/sync-template-catalog.sh" --check >/dev/null ||
+      bash "$ROOT_DIR/scripts/sync-template-catalog.sh"
     check
     printf '%s\n' \
       "Next: review the diff, commit on the release branch and open a PR to the" \
