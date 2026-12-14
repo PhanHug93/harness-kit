@@ -361,6 +361,7 @@ main() {
   copy_file "agent-hook.sh" "agent-hook.sh"
   copy_file "agent-guard.sh" "agent-guard.sh"
   copy_file "agent-tier.py" "agent-tier.py"
+  copy_file "agent-resources.py" "agent-resources.py"
   copy_file "agent-seats.sh" "agent-seats.sh"
   copy_file "agent-onboarding.sh" "agent-onboarding.sh"
   copy_file "agent-local-only-check.sh" "agent-local-only-check.sh"

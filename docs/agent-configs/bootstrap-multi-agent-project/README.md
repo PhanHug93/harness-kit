@@ -168,8 +168,8 @@ Both presets (`infra` is the generator default; the one-shot entry installs
 - `docs/agent-configs/bootstrap-multi-agent-project/`: the templates and
   `schemas/*.schema.json`.
 - `.claude/settings.json` (hooks) and `.claude/README.md`.
-- `.agents/skills/agentmemory-mcp/`.
-- `scripts/`: `agent-guard.sh`, `agent-tier.py`, `agent-hook.sh`,
+- `.agents/skills/agentmemory-mcp/` and `.agents/skills/harness-verification/`.
+- `scripts/`: `agent-guard.sh`, `agent-tier.py`, `agent-resources.py`, `agent-hook.sh`,
   `agent-tech-stack-lib.sh`, `detect-agent-tech-stack.sh`,
   `verify-ai-deps.sh`, `agent-local-only-check.sh`, `install-git-hooks.sh`,
   `githooks/pre-push`, `harness-kit.sh`.
@@ -401,6 +401,7 @@ default roster is in
 
 | Model | Allowed efforts | Default effort |
 |---|---|---|
+| `gpt-6.3-astra` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent` | `xhigh` |
 | `gpt-6-astra` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` | `ultra` |
 | `gpt-5.6-luna` | `low`, `medium`, `high`, `xhigh`, `max` | `xhigh` |
 | `gpt-5.6-terra` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` | `xhigh` |
@@ -411,14 +412,353 @@ words exit 2 with the seat to use. `CODEX_MODEL_OVERRIDE`, the route overrides, 
 `CODEX_REASONING_EFFORT` still work; an explicit effort must be one the model
 supports. `CODEX_MODEL_PROFILE` is a warning no-op; configure seats instead.
 
+New Codex seats for `@gate`, `@build` and `@verify` use `gpt-6.3-astra`
+at `xhigh`. Their shared primary model triggers the existing overlap notice.
+For Claude, `seats.json` selects the host. The five `.claude/commands/` files
+request `claude-opus-5-5` at `xhigh` for an explicitly invoked command turn,
+except `/build` at `medium`. These are project-wide command defaults, including
+when a packet assigns Claude a seat. Plain chat and separately launched agents
+use their own settings. Host restrictions and `CLAUDE_CODE_EFFORT_LEVEL`
+can override the [command settings](https://code.claude.com/docs/en/skills).
+
 `--exec` runs the seat with `codex exec` instead of the interactive Codex:
 same seat lock, model, effort, sandbox and seed. Codex cannot ask mid-run
 (no `-a`; what the sandbox refuses stays refused) and reads no stdin. Its
 last message goes to `.agents/tasks/<task-id>/codex-exec/<UTC time>-<seat>.md`
 (`.agents/state/codex-exec/` when the packet does not exist yet); the
 launcher prints that path and exits with Codex's exit code, after the
-`@build` close-out when there is one. Claude uses it to run a Codex seat's
-turn in the background (`CLAUDE.md`).
+`@build` close-out when there is one. This describes standalone launches.
+
+### Packet coordination
+
+In the full preset, confirm the tier first. On a new medium or large packet
+`tier set` prints `mode: pending`. Ask the user **standalone or orchestrator?**
+Wait for a decision. Run `scripts/agent-guard.sh tier mode <choice> --task <id>`.
+Small tasks stay standalone. A missing mode in older records means standalone.
+Repeating a tier preserves the choice. A change to a different medium or large
+tier asks again. Mode history is local to that packet.
+
+Select orchestrator inside one Claude Code or direct Codex conversation.
+It binds the packet to that host session. To transfer it, finish active work,
+select standalone, then select orchestrator from the new conversation with
+the user's approval. Keep the seat roster intact. Follow a Claude-owned seat
+locally when appropriate. Give independent reviews to a fresh session.
+
+For a Codex-owned seat use exactly
+`.codex/codex-mode.sh @<seat> --task <id> --exec`. The launcher reads the
+packet and supplies the seat contract and evidence pointers. Send no additional
+prompt. It checks the tier, open phase, owner, roster, conversation, model,
+effort and large-build gate. It refuses a running seat, stale context,
+overrides and repeated attempts in the same revision. A Codex worker cannot
+dispatch more workers. Only the current seat updates its phase and evidence.
+The coordinator waits for that result, reads the updated state and stops at
+owner decisions, errors or missing evidence.
+
+`scripts/agent-guard.sh tier report --task <id>` summarizes local
+`orchestration.json` entries. Each run records a seat, model, effort, elapsed
+time, exit status, answer under `codex-exec/<run-id>.md` and any close-out
+report. Report new checks, reused evidence, unresolved findings and the next
+decision separately. An exit code alone cannot establish independent review.
+For `@gate`, `@verify` and `@audit`, append a fresh attempt with a verdict.
+A negative verdict completes the review and leaves findings to resolve.
+[Codex JSONL](https://learn.chatgpt.com/docs/non-interactive-mode) supplies
+completed-turn token counts when available. Cached inputs are included in
+inputs. The total covers observed Codex worker usage only. Missing counts
+stay unknown. The launcher discards worker event output after reading counters.
+
+After a failure or interruption, inspect the recorded run, process and
+worktree. Only after the user approves another attempt, record
+`scripts/agent-guard.sh tier retry --task <id> --run <run-id> --reason "<decision>"`.
+This permits one new attempt of the same seat. It never starts one.
+Confirm the packet is still at the intended phase. Never repeat a running
+command. If the launcher died, check that its worker has stopped first.
+
+A coordinated build runs close-out once. Claude Stop checks the worker report
+digest and the working tree against the verification snapshot, including
+local verification settings. It reuses matching results, including failures,
+and runs its usual checks when inputs change or evidence is unavailable.
+Independent review, required full verification and unobserved dependencies
+still need their own evidence.
+
+#### Mid-turn input
+
+On both hosts a second `UserPromptSubmit` before the previous turn ends
+pauses the session. The hook blocks that message without retaining its text.
+While paused, covered tool calls and further dispatches stop. Resend the new
+message with one of these prefixes. A worker ending while paused or after
+the decision records `context=paused` or `context=changed` in `tier report`.
+Its run stays blocked even if the process returns zero.
+
+| Choice | Action |
+| --- | --- |
+| `MERGE:` or `GỘP:` | Combine requests and reassess changed inputs and tier. |
+| `REPLACE:` or `NẠP CHỒNG:` | Stop prior scope at a safe point. Preserve work and evidence. Confirm new scope and tier, then explicitly select mode before dispatch. |
+
+The marker under `.agents/state/turns/` stores turn state under a hashed
+session key. An already running command can finish. A replacement cannot
+remove previous messages from the model context or roll back files.
+When a client delivers in-flight steering without a hook, follow the same
+pause and ask rule in `AGENTS.md`. Host events vary. An interrupted session
+without a stop event can prompt again on the next input. A host may also
+emit prompt events for non-interactive notifications. See
+[Claude Code hooks](https://code.claude.com/docs/en/hooks) and
+[Codex hooks](https://learn.chatgpt.com/docs/hooks).
+
+Long inputs (4,096 characters or more) retain only four recent session-bound
+digests for duplicate warnings. Long packets (over 128 KiB of Markdown) prompt
+the seat to read current sections and offer a fresh session. These signals
+do not remove earlier messages or discard a repeated user instruction.
+
+### Packet budgets
+
+`tier report` shows worker coverage, then a shared budget line. Use
+`scripts/agent-guard.sh tier budget --task ID --reason TEXT` with positive
+`--tokens`, `--requests`, `--dispatches`, `--checks`, `--retries` or `--seconds`
+limits. Only set or change limits at the user's direction. Default limits
+are unset. Link a related task before work with
+`tier budget --task CHILD --share-with PARENT --reason TEXT`. Linking carries
+forward recorded costs. A child with its own limits cannot join another pool.
+Records live under `.agents/state/resources.json` in this checkout.
+
+For a direct session or the coordinator, supply each observed request once
+with the provider's unique request ID and counters. For example:
+
+```bash
+scripts/agent-guard.sh tier usage --task timer-sync --host claude --request req-example --input 40 --cached 500 --created 100 --output 20
+scripts/agent-guard.sh tier report --task timer-sync
+```
+
+The example adds 660 tokens. Claude input excludes cache reads and writes.
+Codex input includes cached tokens. Repeating an ID with different counters
+fails. IDs are hashed. Never import the launcher's Codex turns again.
+Worker requests count reported completed turns. A check is a fresh
+verification batch. Seconds include workers and separate verification time.
+Counters cover observed activity only. Unreported direct usage, internal
+provider retries and unrelated shells are outside the meter.
+
+At a cap, stop and ask the user. Managed launches and new packet checks wait
+for an increase. An already running turn can finish and exceed its limit.
+Missing worker usage pauses a token or request cap. After an explicit user
+decision, `tier budget --task ID --ack-unknown --reason TEXT` accepts only
+existing gaps. They remain visible. Direct sessions follow these rules by
+instruction. Budget commands record the user's decision without authenticating it.
+
+### Reusing evidence
+
+Before handoff, commit, push or PR, read the project’s `harness-verification`
+skill. Compare each claim with the revision and actual output. Keep the
+original runner and report when citing another seat’s results. Check the
+diff yourself. For a bug fix, show the regression test failing before
+the fix and passing afterwards. Flag any missing evidence.
+
+The guard and Codex build launcher show command counts in one line.
+
+```text
+agent-guard: evidence status=pass scope=fast passed_now=0 reused=1 failed=0 errors=0 skipped=0
+```
+
+Here the fast check used a prior pass. No new command ran. Read the original
+log before reporting the result. The orchestrator’s `tier report` records
+these counts for managed builds. Older runs may show `coverage=unknown`.
+Plain `pre-final` reports `verification=not_run`. With `--advisory`, inspect the
+verification status even when the process exits zero.
+
+For managed fast checks, supply a stable non-secret environment identifier
+and update it when ignored dependencies, SDKs, devices or services change.
+
+```bash
+export AGENT_VERIFY_ENVIRONMENT=node22-linux-lock-v3
+scripts/agent-guard.sh pre-final --task fix-logout --run-verify
+```
+
+The runner serializes packet checks in a checkout. It compares the packet
+base, task, owner decisions, verification contract, Git index, changed and
+untracked files, environment and log digests. A pass needs matching inputs
+before and after the check. Reused entries carry `reused: true` and the
+original log. A full run, `--refresh`, missing label, changed input or
+missing log requires a fresh run. Stop can infer the only open packet.
+Use explicit task IDs with several open packets. The local registry is
+`.agents/state/evidence/<task>.json`. A handoff points to prior evidence.
+Confirm coverage and treat the registry as local, mutable evidence.
+
+In `project-tech-stack.json`, use `scope: targeted` with a nonempty
+`paths` array of project-relative glob patterns for checks with known
+dependencies. Include shared code, fixtures and build settings. Fast runs
+include affected checks. Unknown scope runs conservatively. Full runs
+include all three classes. Keep broad module tests in `full` when a smaller
+check already covers the fast path. Existing contracts keep their choices.
+
+On a handoff or retry, run `scripts/agent-seats.sh handoff audit --task fix-logout`.
+Claude's successful host check and Codex's packet prompt already include
+the same read-only pointers. They select relevant sections, including old
+combined reviews, without quoting packet prose. Check the current state,
+owner decisions and scope before following them.
+
+| Seat | Start from | Add only what the seat owns |
+| --- | --- | --- |
+| `@spec` | Request, decisions and returned gaps | Criteria or a focused spec revision |
+| `@gate` | Latest revision, earlier verdict and plan | Adequacy, changed plan steps and test map |
+| `@build` | Approved plan and open findings | Patch, actual verification and gaps |
+| `@verify` | Full diff, criteria and build report | Independent technical findings and targeted rechecks |
+| `@audit` | Decisions, diff, earlier reviews and gaps | Independent coverage, contradictions and residual risk |
+
+For example, record a repeatable check in the existing implementation or
+review attempt with its criterion, input list, digest, exact recipe,
+environment identifier, result, exit code and report. A reviewer can
+compare the same inputs without executing the recipe.
+
+```bash
+scripts/agent-seats.sh basis --task fix-logout --recipe 'npm test -- logout' \
+  --environment node22-linux-lock-v3 -- src/logout.js test/logout.js package-lock.json
+scripts/agent-seats.sh basis --task fix-logout --recipe 'npm test -- logout' \
+  --environment node22-linux-lock-v3 --against "$recorded_digest" -- \
+  src/logout.js test/logout.js package-lock.json
+```
+
+Use real non-secret inputs. Capture them at the run and check stability
+afterwards. `basis` hashes the task, full base commit from state, `task.md`,
+owner decisions, recipe, environment label, and each named root-relative
+file's path, contents, mode and Git index entry. Include new files,
+fixtures, relevant configuration and dependencies explicitly. Keep this
+digest outside the inputs. This manual comparison alone never skips a test. A commit-message change alone keeps the digest stable.
+Changing a shared decision conservatively invalidates the comparison.
+
+Exit zero on comparison means the declared inputs match. Inspect the actual
+scope, diff, environment and report independently. The digest cannot detect
+omitted dependencies or verify a claimed environment. If anything is
+missing, stale, ambiguous or changed, reassess affected criteria and
+consumers. For legacy reports without a digest, establish provenance
+manually or leave the claim unverified. Cite earlier results as read and
+record new runs separately. Preserve mandatory checks and review gates.
+
+### Council preview
+
+Only a user's explicit request for this question starts a council. Never
+infer a request from risk, tier, mode, a previous decision or another agent.
+Without a request, continue the current seat's workflow and escalate
+blockers to the owner. In Claude Code, the generated `/council` command
+[disables automatic model invocation](https://code.claude.com/docs/en/skills).
+
+Users can open a blank wizard directly in a terminal with
+`scripts/agent-seats.sh council` or `scripts/agent-seats.sh council --wizard`.
+All other invocations require `--user-requested`, including piped answers.
+The CLI checks the declaration before reading packet context. Without it,
+the command exits 1 and `--json` returns `user_request_required`.
+The declaration is local to this invocation. It cannot authenticate who
+issued a shell command or authorize delegation. After the user asks, use
+`--menu` for missing choices or `--json` for a read-only plan.
+Never execute user input as shell code.
+
+```bash
+scripts/agent-seats.sh council --user-requested --task timer-sync --json \
+  --question "Can a reconnect save a workout twice?" \
+  --profile technical --domain "Kotlin Coroutines" --risk cross \
+  --level normal --rounds 2 --format shared
+```
+
+The equivalent short answer is `--answer "1 | Kotlin Coroutines | 2 | 2 | 1"`.
+Use `2 | - | heavy | 3 | independent` to preview four separate functional
+reviews. The chair keeps ownership with the active seat. The CLI cannot
+authorize or launch reviewers. Each contribution is one seat in one round.
+
+Facts come from the caller. Supply `--risk local|cross|irreversible` or
+`--disputed`. The level suggestion is independent of the packet tier.
+Confirm the level explicitly. Lowering it needs `--reason`. A missing value
+returns `needs_input`. A smaller round limit is allowed. With `--task`, inspect `packet.read` for current or closed packet evidence.
+Reuse earlier checks only while their inputs hold. Council rounds never
+increment implementation revision counts.
+
+To exercise the proposed stop rules, append `--event` values in order.
+For example, `--event conflict --event next:offline --event agree` stops in
+round two. A third round requires another conflict and a new evidence ID
+such as `--event next:test-44`. The simulator checks labels only. It cannot
+verify evidence or infer agreement. Missing evidence (`gap`), a credible
+P0/P1 objection (`critical`) or a final disagreement goes to the owner.
+`pause` waits for `merge` or `replace`. Both end this preview for reassessment.
+A preview starts fresh on each invocation.
+
+### Council journal
+
+Only after the user requests a Council, add `--start` to a complete
+configuration. Save its printed ID. The example uses one shared discussion.
+
+```bash
+scripts/agent-seats.sh council --user-requested --start --question "Remove the fallback reader?" --answer "1 | Swift | normal | 2 | shared"
+# Substitute the printed ID below.
+scripts/agent-seats.sh council --user-requested --id ID --submit A --finding "Old stores still need migration" --evidence Store.swift:18
+# Collect B and C the same way before recording agreement or conflict.
+scripts/agent-seats.sh council --user-requested --id ID --event agree
+scripts/agent-seats.sh council --user-requested --id ID --conclude "Keep the reader" --confidence medium --dissent "B prefers immediate migration" --rejected "Deletion breaks upgrades"
+```
+
+Use `--id ID --json` with the same request flag to inspect the journal.
+One scheduled contribution per reviewer per round is allowed. Optional
+`--tokens N` tracks reported contribution costs separately from packet
+accounting. Omitted counts remain unknown. Independent panels require
+a distinct `--reviewer REF` per seat from approved separate sessions.
+References cannot establish reviewer identity. A shared panel is one
+conversation. The chair records the conclusion once. Events enforce the
+preview limits and stop conditions. Each journal is a separate local
+`.agents/state/councils/<id>.json` file. No phase, gate or packet is changed.
+
+### Delegation
+
+By default work in one session. Hand off when a seat changes. Only act
+within explicit user authorization for the task, scope and number of
+agents. Stop after denial or failure. Do not switch hosts to retry.
+The [Claude PreToolUse hook](https://code.claude.com/docs/en/hooks)
+matches `Agent` and its [legacy alias](https://code.claude.com/docs/en/sub-agents)
+`Task`. It asks on each direct foreground request in default, plan or
+acceptEdits mode. It refuses nested calls carrying `agent_id`, background
+requests, resume, missing context and other permission modes. No approval
+is persisted. Task tracking remains available. Check the effective hooks
+after upgrade, especially with local settings edits.
+
+For Codex, the full preset sets [`agents.enabled = false`](https://learn.chatgpt.com/docs/agent-configuration/subagents)
+in the project. Both presets install a synchronous
+[PreToolUse hook](https://learn.chatgpt.com/docs/hooks) that denies
+`spawn_agent`, `Agent`, `resume_agent`, `spawn_agents_on_csv` and
+`followup_task` when exposed under these names. Codex does not support
+asking for approval in this hook. Open the next seat manually.
+The kit launcher also disables native agents for each launch. It declines
+nested worker launches. Only the explicitly selected coordinating session
+may dispatch its current Codex seat. Other shells, plugins and external tools can operate
+outside these controls.
+
+### Direct sessions and trust
+
+Open the installed checkout in the local [Claude Code desktop Code tab](https://code.claude.com/docs/en/desktop),
+Codex app or either CLI. The full preset uses `SessionStart` on both hosts.
+It checks the workspace, runs preflight and supplies brief packet guidance.
+When exactly one packet is open, the assigned host gets the seat and latest
+attempt pointers. A different host gets a stop and handoff instruction.
+Choose explicitly among multiple packets. Resolve invalid state or pending
+owner decisions before continuing. Startup leaves packets untouched.
+The Codex launcher already supplies its selected packet and skips duplicate startup.
+
+1. Install or upgrade the kit in each checkout you use. Inspect any
+   `.generated.*` candidates alongside local settings, hooks and project
+   configuration. Preserve project overrides.
+2. Review the project and each hook before trusting it. In Codex Settings >
+   Hooks or CLI `/hooks`, check edit, delegation, context pause, startup,
+   prompt submission, stop and interruption separately. Recheck changed
+   entries. Inspect Claude Code `/hooks` for `Agent|Task`, context pause,
+   `SessionStart`, `UserPromptSubmit`, `Stop` and `StopFailure`. Reopen the session.
+3. Run `scripts/verify-ai-deps.sh` for installed files and
+   `.codex/codex-mode.sh doctor` for trust records. A saved record alone
+   cannot verify the current hook hash. Confirm active hooks in the client.
+4. For packet work, check the live assignment with
+   `scripts/agent-seats.sh check <seat> --host <claude|codex> --task <id>`.
+   Follow the seat contract. In a direct Codex build, run the required
+   close-out once yourself. If the client cannot write a required packet
+   file, report the blocked handoff. Open a manual launcher session for
+   its packet write permissions. Keep the rest of `.agents/` protected.
+
+Startup guidance and project instructions depend on the agent following
+them. They cannot lock the app's selected model, effort or seat. Disabled
+hooks, untrusted projects, chat outside Code, and remote sessions without
+these project files do not provide the same protection. The infra preset
+omits packet routing and Codex project model settings.
 
 ### Seats per packet
 

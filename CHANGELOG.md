@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+- Add the project-local `harness-verification` skill to both presets. Claude
+  Code and Codex distinguish fresh checks, prior evidence and pending work.
+  The guard, build launcher and orchestrator show command counts. Failed or
+  unverified advisory runs no longer print `pre-final ok`.
+
+- Only the user can request a council. Claude Code disables automatic
+  invocation of `/council`. Noninteractive previews require `--user-requested`.
+  Preview with `scripts/agent-seats.sh council`. Use `--start` for a separate
+  journal, including reviews of closed packets. Record contributions, round
+  decisions, evidence, gaps and the chair's report without changing a seat.
+  Choose a panel, specialty, level, round limit and session format by
+  number or name. Both hosts can use the same menu and packet references.
+
+- Share labelled fast verification across seats with `AGENT_VERIFY_ENVIRONMENT`.
+  Target checks by project paths. Read the original logs or force a fresh run
+  with `--refresh`. Full verification stays fresh.
+- `tier budget` pools resource limits across related tasks. `tier usage`
+  records direct session counters. Managed dispatch and verification pause
+  at the configured limits. Handoffs point to current evidence and warn
+  about large packets. Both hosts flag repeated large prompts.
+- Full installations ask for standalone or orchestrator after a medium or
+  large tier. One Claude Code or direct Codex conversation can dispatch a
+  packet's current Codex seat and report its usage and results. Claude Stop
+  reuses unchanged build verification. Mid-turn prompts request a merge or
+  replacement decision. Review the new hooks in each client.
+- Direct local Claude Code and Codex sessions get packet guidance at startup
+  in full installations. Codex disables native subagents in the full preset.
+  Both presets include a Codex delegation guard. Review each hook in the
+  client after upgrading.
+- Seat handoffs point to relevant packet attempts. Compare a check's
+  declared inputs with `agent-seats.sh basis` before citing previous results.
+- Skills stop at seat boundaries. Claude asks before direct foreground
+  delegation and blocks nested or unattended requests through Agent/Task.
+  In standalone mode Claude hands Codex work to the user.
+- New Codex seats use `gpt-6.3-astra` at `xhigh` for gate, build and verify.
+  Existing project rosters and packet assignments stay in place.
+- Claude Code seat commands request Opus 5.5 at `xhigh` for spec, gate,
+  verify and audit, and `medium` for build.
+
 ## 2026.12.03.1 — Claude runs a Codex seat's turn with --exec
 
 - **Claude runs a Codex seat's turn: `.codex/codex-mode.sh --exec`.** The

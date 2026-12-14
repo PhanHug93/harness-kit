@@ -137,7 +137,7 @@ write_agentmemory_skill() {
   write_file "$TARGET_DIR/.agents/skills/agentmemory-mcp/SKILL.md" <<'EOF'
 ---
 name: agentmemory-mcp
-description: Shared long-term memory through the agentmemory MCP tools - memories (decisions and facts), lessons (do-not-repeat rules), actions (follow-up work) and the project profile. Use when you start or continue non-trivial work, settle a decision, get corrected by the user, find or finish an out-of-scope follow-up, or touch architecture, config, auth, build, release or migration files. Skip for typo fixes, formatting-only changes and quick questions the current files answer.
+description: Use agentmemory for durable decisions, lessons and follow-ups on non-trivial tasks. On resume, check packet references first. Skip trivial edits and quick questions.
 ---
 
 # Agentmemory
@@ -160,9 +160,10 @@ Supported hosts: Claude Code and Codex only, for now.
 - Saves may add `agentId` = your seat (`spec`, `gate`, `build`, `verify`,
   `audit`). Never pass `agentId` to a search: it hides other seats' records.
 
-## Start of a task (every seat)
+## Start or resume
 
-One call each, no near-identical repeats in a session:
+Reuse prior lookups cited in the packet. Query only gaps or changed facts.
+Keep required project checks and file history before sensitive edits.
 
 - `memory_profile`: the files and topics the project touches most. Only when
   new to the project.
@@ -247,44 +248,46 @@ project_agent_context_generated_at() {
   printf '%s' "${existing_stamp:-$STAMP}"
 }
 
+write_verification_skill() {
+  write_file "$TARGET_DIR/.agents/skills/harness-verification/SKILL.md" <<'EOF'
+---
+name: harness-verification
+description: Use when claiming success or preparing handoff, commit, push, PR or closure.
+---
+# Verify before completion
+
+1. Match each acceptance criterion to a check. Inspect the actual diff, including delegated changes.
+2. Only the owner runs the complete check. Claim a fresh pass only after running it this turn and reading the full output, exit status, failures and skips. Mark unfinished hooks pending.
+3. Cite revision, command, report and limits. Recheck inputs before citing prior results as read. Use `--refresh` only when required and authorized. Report gaps without spawning helpers.
+
+Reproduce the bug. Show the regression test failing then passing. Lint cannot prove a build. Advisory exit zero can hide failure.
+
+“Read 12 prior passes. Device test pending.”
+
+Inspired by [obra/superpowers](https://github.com/obra/superpowers/blob/main/skills/verification-before-completion/SKILL.md) (MIT).
+EOF
+}
+
 write_doubt_driven_skill() {
   write_file "$TARGET_DIR/.agents/skills/doubt-driven/SKILL.md" <<'EOF'
 ---
 name: doubt-driven
-description: Use before finalizing any non-trivial decision (branching logic, module/contract boundaries, schema/migration, security/privacy claims, irreversible operations). Subjects the decision to a fresh-context adversarial review before it stands.
+description: Challenge a new or changed high-impact decision about logic, boundaries, migrations, privacy or irreversible operations. Skip routine edits and settled concerns.
 ---
 
 # Doubt-Driven Decision Review
 
-Confidence and correctness are decoupled. This skill forces a non-trivial
-decision through an adversarial review BEFORE it stands, while course-correction
-is still cheap.
+Work in this session. Reuse the last check if its assumptions and inputs hold.
 
-## When to use
-Only for the decisions the description names. Not for trivial edits, copy
-changes or mechanical work.
+1. CLAIM — name the decision, contract and remaining doubt.
+2. DOUBT — seek one counterexample in the artifact. Give file:line, trigger,
+   evidence, effect and fix. Check the contract before accepting objections.
+3. STOP — record only new findings in the current artifact. If none, stop.
+   Reopen only after a material change. Leave unresolved risks explicit.
 
-## Procedure (bounded to 3 cycles)
-1. CLAIM — state the decision in one sentence.
-2. EXTRACT — hand the artifact (code/proposal) and its contract to a fresh
-   reviewer WITHOUT your reasoning. If you hand over conclusions, you get back
-   validation of your conclusions.
-3. DOUBT — the reviewer's prompt is: "Find what is wrong with this artifact.
-   Assume the author is overconfident." Each finding gives where (file:line),
-   trigger, evidence, effect and fix.
-4. RECONCILE — re-read the artifact yourself against each finding. Classify by
-   precedence: contract-misread (the artifact answers a different contract
-   than the one given) > actionable > trade-off > noise. Do not rubber-stamp
-   the reviewer.
-5. STOP — resolve substantive findings or revise the decision. No substantive
-   finding is a valid result: say so and stop. Unresolved substantive findings
-   after 3 cycles mean the artifact is not ready.
-
-## Notes
-- The reviewer lacks your context — disagreement is information, not a verdict.
-- The fresh reviewer can be a separate agent/model; offer cross-model review
-  rather than silently skipping it. With no fresh reviewer, say the result is
-  a self-review, not an independent one.
+Label your own work a self-review. A required independent review stays
+pending for another session. Hand off the artifact, contract and question
+without suggesting a verdict. This skill never starts agents.
 
 Adapted from addyosmani/agent-skills (MIT).
 EOF
@@ -314,6 +317,7 @@ write_infra_agent_docs() {
 # Agent Infrastructure - $PROJECT_NAME
 
 This repository has only the portable multi-agent infrastructure installed.
+Do not launch subagents. Give the user a manual handoff.
 Workflow philosophy is opt-in. Re-run bootstrap with \`--workflow full\` if the
 project wants the Karpathy/council/seat contracts.
 
@@ -348,7 +352,8 @@ scripts/agent-guard.sh preflight
 scripts/detect-agent-tech-stack.sh --markdown
 \`\`\`
 
-Before claiming ordinary completion:
+Before success claims, handoff, commit, push or PR read \`.agents/skills/harness-verification/SKILL.md\`.
+For ordinary completion:
 
 \`\`\`bash
 scripts/agent-guard.sh pre-final --run-verify
@@ -492,14 +497,14 @@ tool_surface_write() {
 }
 
 write_infra_tool_entrypoints() {
+  write_codex_hooks
   tool_surface_write "$TARGET_DIR/CLAUDE.md" <<'EOF'
 # Claude Instructions
 
 @AGENTS.md
 
 Claude Code imports `AGENTS.md` above; anywhere else (Cowork), read `AGENTS.md`
-first. This project has the agent infrastructure only; seats and mode
-contracts come with `--workflow full`.
+first. Seats require `--workflow full`. Never start agents automatically.
 EOF
 
   write_file "$TARGET_DIR/.claude/settings.json" <<'EOF'
@@ -516,6 +521,12 @@ EOF
 	        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
 	        "hooks": [
 	          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-pretool" }
+	        ]
+	      },
+	      {
+	        "matcher": "^(Agent|Task)$",
+	        "hooks": [
+	          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-delegate", "onFailure": "block" }
 	        ]
 	      }
 	    ],
@@ -589,37 +600,37 @@ Always read at startup:
 - \`docs/agent-configs/project-agent-context.md\`.
 - \`docs/agent-configs/project-brief.md\`; if \`<!-- UNFILLED -->\`, run
   \`docs/agent-configs/project-onboarding.md\` before substantive work.
-- Available preflight and stack-detector output (commands below).
+- Preflight and detector output.
 
 Read on demand:
 
-- \`.agents/tasks/<task-id>/\`: selected local collaboration packet.
+- Selected \`.agents/tasks/<task-id>/\`.
 - \`docs/agent-configs/karpathy-llm-coding-agent-config.md\` before substantial
   edits or production-risk refactors.
-- \`docs/agent-configs/llm-council-agent-workflow.md\` for councils/high-risk
-  architecture/security/release tradeoffs.
-- \`.agents/skills/\` only for task-matching skill descriptions.
+- Only when the user explicitly requests Council for this question, read
+  \`docs/agent-configs/llm-council-agent-workflow.md\`. Never auto-start or repeat it.
+- Before success claims, handoff, commit, push or PR read \`.agents/skills/harness-verification/SKILL.md\`.
 $mobile_skill_read_on_demand_bullet
 - Medium tier: also \`docs/agent-configs/tier-medium.md\`.
 
-Large tier, or any \`@seat\` session (such as medium \`@verify\`):
+Large or any \`@seat\` session:
 
 - \`docs/agent-configs/agent-mode-contracts.md\` for your seat's rules.
 - \`docs/agent-configs/agent-handoff-schema.md\` for packets, resume and ownership.
 
-Budget: roughly 4k estimated tokens; excludes tool-specific wrappers.
-\`scripts/verify-ai-deps.sh\` reports it: kit text above the gate fails; project
+Budget roughly 4k estimated tokens, excludes tool-specific wrappers.
+\`scripts/verify-ai-deps.sh\` enforces kit limits. Project
 content (brief, project context, USER and detected blocks) only warns.
 
 Start: run \`scripts/agent-guard.sh preflight\` and
 \`scripts/detect-agent-tech-stack.sh --markdown\`. The seat that changed code
-runs \`scripts/agent-guard.sh pre-final --run-verify\` before hand-off (on Codex
-the launcher runs it when the \`@build\` session ends; do not run it again);
-review seats check its report.
+runs \`scripts/agent-guard.sh pre-final --run-verify\` before hand-off (the Codex
+launcher runs it once when its \`@build\` session ends).
+Leave hook-covered checks to the hook. Review seats read the report.
 
-Before a release or a risky PR, run
-\`scripts/agent-guard.sh pre-final --run-verify --verify-scope full\` and say in
-the hand-off why any check could not run (\`--advisory\` only on request). Git
+Before releases or risky PRs run
+\`scripts/agent-guard.sh pre-final --run-verify --verify-scope full\`. Explain
+skips (\`--advisory\` only on request). Git
 hooks: \`scripts/install-git-hooks.sh\`.
 
 After stack or module changes, refresh the detector lock
@@ -641,19 +652,18 @@ large (all seats).
 3. Ask the user in one line (\`Enter = keep <tier> · l = large · m = medium · s = small · + = add scope\`),
    then \`tier set <tier> --task <id>\`; a seat adds \`--by <seat>\` to both and
    \`--answer keep|switch|scope\` ("not recorded" when read-only).
+   Small stays standalone. For medium/large when pending, ask separately:
+   standalone or orchestrator? Wait, then \`tier mode <choice> --task <id>\`.
 4. Pre-final checks the real change; new scope mid-task: suggest again.
    When the user says done: \`tier close --task <id>\`. Before pushing: \`tier list\`.
 
 ## Agentmemory
 
-Long-term memory across sessions and seats: follow
-\`.agents/skills/agentmemory-mcp/SKILL.md\`.
+For shared memory follow \`.agents/skills/agentmemory-mcp/SKILL.md\`.
 
 ## Collaboration
 
-Seat contracts (\`docs/agent-configs/agent-mode-contracts.md\`) give each seat
-its duty, gates and exits. No concurrent same-file edits. For a fresh-context
-adversarial check, use \`.agents/skills/doubt-driven/SKILL.md\`.
+No concurrent same-file edits. New risks use \`.agents/skills/doubt-driven/SKILL.md\`.
 
 ## Workspace–Repository Guard
 
@@ -666,17 +676,23 @@ Contract, read on demand:
 
 ## Working Economy
 
-- Resume: after compaction or a handoff, trust the summary; re-read only files
-  changed since then and open questions.
-- Handoffs cite paths, commits and evidence files instead of pasting content;
-  record each decision once (in the design when one exists, otherwise
-  \`task.md\`) and link to it elsewhere.
-- Reports keep one role each (implementation, review, verification, state);
-  verification records only new evidence: command, exit code, key excerpt.
-- Seat output: short, plain words, and an example instead of jargon ("one
-  change was lost", not "write conflict").
-- Batch related checks; report progress only when state changes; avoid short
-  polling loops.
+- App and CLI: check each seat before work with
+  \`scripts/agent-seats.sh check <seat> --host <claude|codex> --task <id>\`.
+  Obey STOP. Clarify ambiguous packets.
+- Do not launch subagents in Codex or orchestrator mode. Direct Codex \`@build\` runs its own close-out.
+- Orchestrator only: dispatch the current Codex seat once via
+  \`.codex/codex-mode.sh @<seat> --task <id> --exec\`. Summarize \`tier report --task <id>\`.
+  No retries or self-audit. Hand off independent Claude reviews.
+- Mid-turn input, even without a hook? Every coordinator and seat must pause
+  at a safe point. Ask MERGE (combine) or REPLACE (retire old scope).
+  Preserve evidence. Wait before tools or dispatch. Recheck scope and tier.
+- Resume from packet state and latest attempts. Check scope, changes and gaps.
+- Observe the shared packet budget. User approves increases and gaps.
+  Record direct counts via \`tier usage\`. Link tasks via \`tier budget --share-with\`.
+- Cite paths, commits and reports. In design or \`task.md\`, record each decision once and link it.
+- One role per report. Log only new evidence with command, exit and key excerpt.
+- Seat output: short, plain words, and an example instead of jargon.
+- Batch checks and report progress only when state changes. Avoid short polling.
 
 ## Development Records
 
@@ -710,15 +726,15 @@ scripts/agent-hook.sh no-scan-paths
 scripts/agent-hook.sh guard-local-state
 \`\`\`
 
-The first lists the no-scan paths, sensitive project files included: run it
-before broad search. The second fails when agent runtime state is tracked.
+The first lists the no-scan paths, sensitive project files included: run it before broad search.
+The second detects tracked runtime state.
 
 ## Seat Roster
 
 $seat_roster_block
 
-Occupants change with \`scripts/agent-seats.sh\` (per packet: \`--task <id>\`); data
-lives in \`docs/agent-configs/seats.json\`.
+Use \`scripts/agent-seats.sh\` (per packet: \`--task <id>\`).
+Defaults live in \`docs/agent-configs/seats.json\`.
 
 ## Detected Project Stack
 
@@ -840,7 +856,7 @@ Seat, transition, and gate policy lives in
 `docs/agent-configs/agent-mode-contracts.md`. Allowed values, task relations,
 the closing `## Outcome`, artifact formats and review checklists live in
 `docs/agent-configs/agent-handoff-reference.md`; read its State values and the
-section your seat writes or checks.
+section your seat writes or checks. On handoff read Reuse across seats.
 
 ## Select a packet
 
@@ -931,13 +947,13 @@ Per-seat detail for `docs/agent-configs/agent-handoff-schema.md`.
 - `verification.runner`: `none | claude | codex | agent`
 - `closed_by`: `user` (set with `closed`)
 - `verification.status`: `not_run | pass | fail | blocked`; from a guard report:
-  `pass → pass; fail, error → fail; unverified → not_run`
+  `pass → pass; fail, error → fail; unverified → not_run`.
+  Preserve the original runner for reused evidence.
 
-`seat` is an optional protocol tag; when absent, derive it from `phase` as in
-each seat's Starts when (`closed` → `@owner`). `owner` names the
-occupant's host class: host `human` uses `owner: user`; hosts other than claude
-and codex use `owner: agent` with `"occupant": {"host": "<host>"}`, and an
-agent runner records `"verification": {"runner": "agent", "runner_host": "<host>"}`.
+Derive a missing `seat` from `phase` (`closed` → `@owner`).
+Use `owner: user` for humans, `owner: claude` or `owner: codex` for those hosts,
+otherwise `owner: agent` with `"occupant": {"host": "<host>"}`.
+Agent runners use `"verification": {"runner": "agent", "runner_host": "<host>"}`.
 
 ## Task relations
 
@@ -959,6 +975,20 @@ child task only for a distinct finding with independently closable scope,
 recording the split rationale in `task.md`; per exact `source_task` value, at
 most one active child may block a target; no task sources from or blocks
 itself; active blocking edges are acyclic.
+
+## Reuse across seats
+
+Read state, decisions, latest attempts and findings. Check the full diff
+and criteria first, then deltas and affected consumers. Never inherit a verdict.
+Cite prior evidence by attempt, report and criterion. Separate reruns and gaps.
+
+For stable fast checks set `AGENT_VERIFY_ENVIRONMENT` to a toolchain/dependency
+fingerprint. Use `pre-final --run-verify --task ID` or add `--refresh`.
+For manual checks record the command, inputs, environment, result and digest:
+`scripts/agent-seats.sh basis --task ID --recipe COMMAND --environment ID -- FILES`.
+Compare with `--against DIGEST` before `--`. Include fixtures and dependencies.
+Check base, decisions, new files, coverage and original result. Recheck
+uncertain inputs. Keep mandatory checks. Metadata alone needs no repeat.
 
 ## Artifact formats
 
@@ -1110,16 +1140,20 @@ Other active combinations use `open` and the phase's seat.
   Skipped or unavailable checks never pass.
 - The seat that changed code runs focused tests while editing, then the
   declared mutations and full suite once.
-- Seats do not spawn reviewers beyond the doubt-driven skill or a council the
-  user asked for.
+- Follow only the current seat's skill steps. Skip automatic transitions,
+  helper reviews and execution offers. Standalone hands off manually.
+  Only the user can authorize delegation on Claude.
+  Respect the requested scope and count. No nested agents, automatic retries
+  or host switching. Hand off an open question and evidence when independent
+  review is pending. Never count self-review as independent.
 - Memory: `@verify` and `@audit` save a lesson for a defect worth not
   repeating; the seat recording closure turns the packet's out-of-scope
   follow-ups into agentmemory actions.
 
 ### Tier checkpoint
 
-AGENTS.md `## Pick a tier` steps 2–3 as the seat (Claude Code: the option
-list, keep first). Add scope: revise, then suggest again.
+Reuse the confirmed tier for unchanged scope, files and risk. Otherwise run
+AGENTS.md `## Pick a tier` steps 2–3 as the seat.
 
 ### Report style
 
@@ -1132,7 +1166,7 @@ preamble, recap, pleasantry, alarm words or empty hedges.
 - Starts when: phase `analysis`: a new task, or a spec gap comes back.
 - Writes: `task.md` and the design; new behaviour opens with
   `superpowers:brainstorming` (its steps when absent), a bug with systematic
-  debugging; a return revises the design.
+  debugging. Revise gaps only. Stop before planning.
 - Never: the plan or code.
 - Exits: `technical_review` (large) or `implementation`.
 - By tier: small and medium: request and criteria only.
@@ -1161,7 +1195,7 @@ preamble, recap, pleasantry, alarm words or empty hedges.
 - Starts when: phase `implementation`: the latest `@gate` approval (large: a
   missing or inconsistent verdict blocks coding), or
   a confirmed small or medium tier.
-  Default Claude behavior is handoff, not direct implementation.
+  Reuse the plan and test map.
 - Writes: focused root-cause patches with fresh verification;
   `implementation.md` (large); updates the plan's spec path when the spec moves.
 - Never: change the spec (gaps go to `@spec`) or, at large, the plan (gaps
@@ -1176,7 +1210,8 @@ preamble, recap, pleasantry, alarm words or empty hedges.
 
 - Duty: verification review.
 - Starts when: phase `verification`; medium: a fresh session.
-- Writes: `verify-review.md`.
+- Writes: `verify-review.md` against the diff and build evidence.
+  Use earlier runs as evidence. Follow the handoff reference for reruns.
 - Never: fix beyond the exact scope asked.
 - Exits: `implementation`, `cross_review` or `resolution`.
 - By tier: medium and large.
@@ -1186,7 +1221,7 @@ preamble, recap, pleasantry, alarm words or empty hedges.
 
 - Duty: independent cross-review.
 - Starts when: phase `cross_review` (large).
-- Writes: `audit-review.md`.
+- Writes: `audit-review.md` on coverage, decisions and gaps. Avoid repeating `@verify`.
 - Never: fix beyond the exact scope asked.
 - Exits: `implementation` or `resolution`.
 - By tier: large only.
@@ -1212,52 +1247,26 @@ EOF
   write_file "$TARGET_DIR/docs/agent-configs/karpathy-llm-coding-agent-config.md" <<'EOF'
 # LLM Coding Workflow
 
-Natural language is a control plane, not engineering understanding.
-Production changes require this procedure.
-
-## Procedure
-
-1. Before edits, read relevant files, nearby tests, project rules, and current
-   diffs. State what you read.
-2. State explicit assumptions and risks before editing.
-3. Make one small coherent patch; no unrelated refactors.
-4. Verify with tests or a justified substitute; review the final diff.
-5. Hand off with `docs/agent-configs/agent-handoff-schema.md` when ownership
-   changes.
-
-## Stop conditions
-
-- Identify the root cause or stop; never prompt-code until symptoms disappear.
-  Record unknowns in the handoff.
+For production changes, check the approved plan, relevant source, tests,
+rules and diff. Name assumptions and risks. Isolate the root cause or
+stop and record unknowns. Make one focused patch. Test it or justify a
+substitute, review the diff and hand off via
+`docs/agent-configs/agent-handoff-schema.md`.
 EOF
 
   write_file "$TARGET_DIR/docs/agent-configs/llm-council-agent-workflow.md" <<'EOF'
 # Hybrid Council Workflow
 
-Council advises on user-requested high-risk/disputed architecture, migration,
-data loss, security/privacy, billing, release, performance, concurrency or
-unclear root causes; ordinary review needs none. A council
-never changes the phase owner; its executor is the seat that owns the current phase.
+User request per question. Council never changes the phase owner.
+One session unless approved separately. Choices via
+`scripts/agent-seats.sh council --user-requested --menu`.
 
-Planner/BA: scope; Dev Lead: architecture; QC: regressions; Tester: evidence;
-Chair (the coordinator): synthesis. The chair overrides only with evidence,
-user instruction, or a safer stop and preserves high-impact minority
-objections. Before non-trivial verdicts, optionally apply `doubt-driven`.
-
-## Procedure
-
-1. State the question and council rationale.
-2. Each role gives its position, file:line evidence, and confidence.
-3. Cross-review assumptions and missing evidence.
-4. Chair synthesizes approach, rejected alternatives, minority objections,
-   verification commands, and stop-conditions.
-5. Record the verdict in the current packet for the phase owner.
-
-## Stop conditions
-
-- Stop and ask the user if repo evidence cannot support a verifiable position.
-- Escalate credible P0/P1 security, privacy, data-loss, billing, release, or
-  compliance risk even when the majority disagrees.
+Reuse evidence. Apply `doubt-driven`.
+Light/normal/heavy allow 1/2/3 rounds. Stop on agreement.
+Round 2 needs a counterexample, round 3 new evidence.
+Use `--start` for a separate journal even on closed packets.
+Use `--id` with `--submit`, `--event` or `--conclude`. Cite evidence,
+confidence, dissent and rejected options. Escalate P0/P1, gaps or deadlock.
 EOF
 
   write_file "$TARGET_DIR/docs/agent-configs/tier-medium.md" <<'EOF'
@@ -1333,6 +1342,28 @@ Keep prior decisions; exclude secrets, credentials, permission state and large l
 EOF
 }
 
+# Claude Code reads model and effort from the invoked command, even when
+# the packet assigns the seat to a different host than the project default.
+write_claude_seat_command() {
+  local seat="$1" description="$2" effort=xhigh
+  [[ "$seat" != build ]] || effort=medium
+  write_file "$TARGET_DIR/.claude/commands/$seat.md" <<EOF
+---
+description: Seat @$seat, $description.
+argument-hint: <task-id>
+model: claude-opus-5-5
+effort: $effort
+allowed-tools: Bash(scripts/agent-seats.sh check:*)
+---
+
+!\`scripts/agent-seats.sh check $seat --host claude --task "\$ARGUMENTS"\`
+
+Obey STOP. For \`.agents/tasks/\$ARGUMENTS/\`, follow section \`@$seat\` of
+\`docs/agent-configs/agent-mode-contracts.md\` and
+\`docs/agent-configs/agent-handoff-schema.md\`.
+EOF
+}
+
 write_tool_entrypoints() {
   tool_surface_write "$TARGET_DIR/CLAUDE.md" <<'EOF'
 # Claude Instructions
@@ -1340,19 +1371,18 @@ write_tool_entrypoints() {
 @AGENTS.md
 
 Claude Code imports `AGENTS.md` above; anywhere else (Cowork), read `AGENTS.md`
-first. This file adds only what is specific to Claude.
+first.
 
-- Claude holds `@spec` (analysis/specification) and `@audit` (independent
-  cross-review) by default; see the seat roster. Who implements: the
-  packet's `@build` (the user picks its host).
+- Follow the roster for `@spec` (analysis/specification), `@audit` (independent
+  cross-review) and the packet's `@build` (the user picks its host).
+- Seat commands request Opus 5.5 at `xhigh`, except `/build` at `medium`.
 - Seats and gates: `docs/agent-configs/agent-mode-contracts.md`; packets:
   `docs/agent-configs/agent-handoff-schema.md`, under `.agents/tasks/<task-id>/`.
 - Commands in `.claude/commands/`: `/spec`, `/gate`, `/build`, `/verify`,
   `/audit` (one per seat), `/codex:setup`, `/codex:rescue`, `/codex:status`,
   `/doctor`.
-- A Codex seat's turn in the packet: name the seat and why, run
-  `.codex/codex-mode.sh @<seat> --task <task-id> --exec "<handoff>"` in the
-  background, then report the answer file it prints.
+- Standalone only. Hand off Codex work to the user.
+  Orchestrators follow AGENTS.md.
 EOF
 
   write_file "$TARGET_DIR/.claude/settings.json" <<'EOF'
@@ -1370,8 +1400,17 @@ EOF
 	        "hooks": [
 	          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-pretool" }
 	        ]
-	      }
-	    ],
+	      },
+	      {
+	        "matcher": "^(Agent|Task)$",
+	        "hooks": [
+	          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-delegate", "onFailure": "block" }
+	        ]
+	      },
+      {"matcher": ".*", "hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-context", "onFailure": "block"}]}
+    ],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-context", "onFailure": "block"}]}],
+    "StopFailure": [{"hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-context", "onFailure": "block"}]}],
     "SessionStart": [
 	      {
 	        "hooks": [
@@ -1416,86 +1455,21 @@ Edit/Write/MultiEdit/NotebookEdit paths with exit 2 unless
 boundary for Bash.
 EOF
 
-  write_file "$TARGET_DIR/.claude/commands/spec.md" <<'EOF'
----
-description: Seat @spec, analysis and specification.
-argument-hint: <task-id>
-allowed-tools: Bash(scripts/agent-seats.sh check:*)
----
-
-!`scripts/agent-seats.sh check spec --host claude --task "$ARGUMENTS"`
-
-Obey its STOP. Act as `@spec` for `.agents/tasks/$ARGUMENTS/`: follow section `@spec` of
-`docs/agent-configs/agent-mode-contracts.md` and
-`docs/agent-configs/agent-handoff-schema.md`.
-EOF
-
-  write_file "$TARGET_DIR/.claude/commands/gate.md" <<'EOF'
----
-description: Seat @gate, technical gate and plan.
-argument-hint: <task-id>
-allowed-tools: Bash(scripts/agent-seats.sh check:*)
----
-
-!`scripts/agent-seats.sh check gate --host claude --task "$ARGUMENTS"`
-
-Obey its STOP. Act as `@gate` for `.agents/tasks/$ARGUMENTS/`: follow section `@gate` of
-`docs/agent-configs/agent-mode-contracts.md` and
-`docs/agent-configs/agent-handoff-schema.md`.
-EOF
-
-  write_file "$TARGET_DIR/.claude/commands/build.md" <<'EOF'
----
-description: Seat @build, build from the plan.
-argument-hint: <task-id>
-allowed-tools: Bash(scripts/agent-seats.sh check:*)
----
-
-!`scripts/agent-seats.sh check build --host claude --task "$ARGUMENTS"`
-
-Obey its STOP. Act as `@build` for `.agents/tasks/$ARGUMENTS/`: follow section `@build` of
-`docs/agent-configs/agent-mode-contracts.md` and
-`docs/agent-configs/agent-handoff-schema.md`.
-EOF
-
-  write_file "$TARGET_DIR/.claude/commands/verify.md" <<'EOF'
----
-description: Seat @verify, verification review.
-argument-hint: <task-id>
-allowed-tools: Bash(scripts/agent-seats.sh check:*)
----
-
-!`scripts/agent-seats.sh check verify --host claude --task "$ARGUMENTS"`
-
-Obey its STOP. Act as `@verify` for `.agents/tasks/$ARGUMENTS/`: follow section `@verify` of
-`docs/agent-configs/agent-mode-contracts.md` and
-`docs/agent-configs/agent-handoff-schema.md`.
-EOF
-
-  write_file "$TARGET_DIR/.claude/commands/audit.md" <<'EOF'
----
-description: Seat @audit, independent cross-review.
-argument-hint: <task-id>
-allowed-tools: Bash(scripts/agent-seats.sh check:*)
----
-
-!`scripts/agent-seats.sh check audit --host claude --task "$ARGUMENTS"`
-
-Obey its STOP. Act as `@audit` for `.agents/tasks/$ARGUMENTS/`: follow section `@audit` of
-`docs/agent-configs/agent-mode-contracts.md` and
-`docs/agent-configs/agent-handoff-schema.md`.
-EOF
+  write_claude_seat_command spec "analysis and specification"
+  write_claude_seat_command gate "technical gate and plan"
+  write_claude_seat_command build "build from the plan"
+  write_claude_seat_command verify "verification review"
+  write_claude_seat_command audit "independent cross-review"
 
   write_file "$TARGET_DIR/.claude/commands/council.md" <<'EOF'
 ---
-description: Run the on-demand hybrid council methodology.
+description: Request a separate review of one question.
+disable-model-invocation: true
 ---
 
 # Council
 
-Follow `docs/agent-configs/llm-council-agent-workflow.md`. Council is advisory
-until verified; the Chair preserves minority objections and the seat that owns
-the current phase executes any patch.
+Follow `docs/agent-configs/llm-council-agent-workflow.md`. Preserve minority objections. Leave patches to `@build`.
 EOF
 
   write_file "$TARGET_DIR/.claude/commands/karpathy.md" <<'EOF'
@@ -1623,6 +1597,54 @@ for remediation after seeing the doctor result.
 EOF
 }
 
+# Keep the edit guard at index 0 in full installations. The deny command
+# runs even outside the Git root and needs neither the packet nor Python.
+write_codex_hooks() {
+  local edit="" start="" before=""
+  if workflow_enabled; then
+    IFS= read -r -d '' edit <<'JSON' || true
+      {
+        "matcher": "^(apply_patch|Edit|Write)$",
+        "hooks": [
+          { "type": "command", "command": "sh -c 'exec \"$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\" codex-pretool'", "timeout": 30 }
+        ]
+      },
+JSON
+    IFS= read -r -d '' before <<'JSON' || true
+,
+      {"matcher": ".*", "hooks": [{"type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-context'", "timeout": 10}]}
+JSON
+    IFS= read -r -d '' start <<'JSON' || true
+,
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-context'", "timeout": 10}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-context'", "timeout": 10}]}],
+    "Interrupt": [{"hooks": [{"type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-context'", "timeout": 3}]}],
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-session-start'", "timeout": 30 }
+        ]
+      }
+    ]
+JSON
+  fi
+  write_file "$TARGET_DIR/.codex/hooks.json" <<EOF
+{
+  "hooks": {
+    "PreToolUse": [
+$edit
+      {
+        "matcher": "^(spawn_agent|Agent|resume_agent|spawn_agents_on_csv|followup_task)$",
+        "hooks": [
+          { "type": "command", "command": "sh -c 'echo \"Codex subagents disabled. Use a manual handoff. Do not retry.\" >&2; exit 2'", "timeout": 5 }
+        ]
+      }$before
+    ]$start
+  }
+}
+EOF
+}
+
 write_codex_files() {
   write_file "$TARGET_DIR/.codex/config.toml" <<'EOF'
 approval_policy = "never"
@@ -1630,6 +1652,9 @@ sandbox_mode = "workspace-write"
 approvals_reviewer = "user"
 allow_login_shell = false
 web_search = "disabled"
+
+[agents]
+enabled = false
 
 [shell_environment_policy]
 inherit = "core"
@@ -1642,27 +1667,14 @@ open_world_enabled = false
 default_tools_approval_mode = "prompt"
 EOF
 
-  write_file "$TARGET_DIR/.codex/hooks.json" <<'EOF'
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "^(apply_patch|Edit|Write)$",
-        "hooks": [
-          { "type": "command", "command": "sh -c 'exec \"$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\" codex-pretool'", "timeout": 30 }
-        ]
-      }
-    ]
-  }
-}
-EOF
+  write_codex_hooks
 
   write_overlay_file "$TARGET_DIR/.codex/README.md" <<'EOF'
 # Codex Mode Helper
 
-Open a seat that `docs/agent-configs/seats.json` gives to Codex with
-`.codex/codex-mode.sh`, not raw `codex`. Seats and their roles are in the
-`AGENTS.md` roster; `@gate` opens only by its tag.
+Check the `AGENTS.md` roster.
+Use `docs/agent-configs/agent-mode-contracts.md` and
+`docs/agent-configs/agent-handoff-schema.md` for packets under `.agents/tasks/`.
 
 ```bash
 .codex/codex-mode.sh @spec    # only if the roster assigns @spec to Codex
@@ -1675,21 +1687,17 @@ Open a seat that `docs/agent-configs/seats.json` gives to Codex with
 .codex/codex-mode.sh doctor
 ```
 
-- An `@build` session ends with one `scripts/agent-guard.sh pre-final --run-verify`,
-  which is @build's hand-off check (do not run it again). The launcher prints
-  its last line and report path and exits with Codex's exit code.
-  `CODEX_SKIP_CLOSEOUT=1` skips it; so do SIGTERM/SIGHUP (forwarded to Codex)
-  and a Codex exit of 126 or above.
-- Two checking seats on one primary model: the seed records
-  `model_overlap=<seats>` for `@audit`, never an authorization.
+- The launcher runs @build's hand-off check once (do not run it again).
+  Check its report. Signals, launch failure or standalone `CODEX_SKIP_CLOSEOUT=1` can skip it.
+- `model_overlap=<seats>` informs `@audit` only.
 - `--task <id>` follows that packet's seats (default: the only open packet).
 - `--exec` runs the seat without a terminal (`codex exec`); see `--help`.
-- `.codex/hooks.json` guards `apply_patch` once trusted (`/hooks` in Codex).
+- The edit hook guards `apply_patch` once trusted. Review every hook
+  in Settings > Hooks or CLI `/hooks`, including prompt and stop.
 - Approval flags (`--supervised`, `--read-only`, `--propose`, `--standard`)
   follow the AGENTS.md approval policy.
 
-At capacity (`Selected model is at capacity`), use the seat's fallback once or
-override one launch:
+Standalone fallback examples
 
 ```bash
 CODEX_USE_FALLBACK=1 .codex/codex-mode.sh @build
@@ -1697,11 +1705,7 @@ CODEX_MODEL_OVERRIDE=gpt-5.6-terra .codex/codex-mode.sh @gate
 CODEX_REASONING_EFFORT=high CODEX_USE_FALLBACK=1 .codex/codex-mode.sh @build
 ```
 
-Per-seat overrides: `.codex/codex-mode.sh --help`.
-
-Seat rules: one section per seat in `docs/agent-configs/agent-mode-contracts.md`. Packets:
-`docs/agent-configs/agent-handoff-schema.md`, under `.agents/tasks/<task-id>/`.
-Respect `scripts/agent-hook.sh no-scan-paths` before broad search.
+See `.codex/codex-mode.sh --help` for overrides.
 
 ## Project Notes
 
@@ -1755,6 +1759,11 @@ LAUNCH_FLOW=""
 LAUNCH_REST=()
 # --exec: run the seat with `codex exec` (no terminal, no questions mid-run).
 LAUNCH_EXEC=false
+ORCHESTRATED=false
+TURN_ID=""
+TURN_VERIFICATION=not_run
+TURN_REPORT=""
+TURN_EVIDENCE=""
 CODEX_CHILD_PID=""
 CODEX_SIGNAL_PENDING=""
 
@@ -2009,11 +2018,14 @@ resolve_seat_data() {
   output_file="$NEW_TEMP"
   new_temp || return 1
   error_file="$NEW_TEMP"
-  if ! AGENT_SEATS_FILE="$SEATS_FILE" \
+  if ! AGENT_SEAT_LAUNCH="${launch_origin:-}" AGENT_SEATS_FILE="$SEATS_FILE" \
     AGENT_SEATS_LEGACY_PROFILES="$LEGACY_PROFILES" \
     AGENT_SEATS_AGENTS_MD="$AGENTS_MD" \
     "$SEATS_SCRIPT" resolve "$requested" ${PACKET_TASK:+--task "$PACKET_TASK"} >"$output_file" 2>"$error_file"; then
     emit_file_stderr "$error_file"
+    if grep -qF 'STOP' "$error_file"; then
+      return 1
+    fi
     if [[ -n "$PACKET_TASK" ]] && grep -Fq ".agents/tasks/$PACKET_TASK/seats.json" "$error_file"; then
       echo "ERROR: cannot resolve seat $requested for packet $PACKET_TASK; fix it with scripts/agent-seats.sh use project --task $PACKET_TASK --reason \"<your words>\"." >&2
     else
@@ -2245,9 +2257,9 @@ codex_hook_trusted() {
   # trusted_hash under [hooks.state."<root>/.codex/hooks.json:pre_tool_use:0:0"]
   # in its config. The kit cannot recompute that hash, so this finds the
   # record only: a changed hook entry would still need /hooks again.
-  local config="${CODEX_HOME:-$HOME/.codex}/config.toml"
+  local slot="$1" config="${CODEX_HOME:-$HOME/.codex}/config.toml"
   [[ -f "$config" ]] || return 1
-  awk -v head="[hooks.state.\"$PROJECT_ROOT/.codex/hooks.json:pre_tool_use:0:0\"]" '
+  awk -v head="[hooks.state.\"$PROJECT_ROOT/.codex/hooks.json:$slot\"]" '
     $0 == head { inside = 1; next }
     inside && /^[[:space:]]*\[/ { inside = 0 }
     inside && /^[[:space:]]*trusted_hash[[:space:]]*=/ { hash = 1 }
@@ -2257,8 +2269,26 @@ codex_hook_trusted() {
 }
 
 codex_hook_trust_note() {
-  codex_hook_trusted ||
-    echo "WARN: Codex has no trust record for the edit guard hook: open codex, run /hooks, trust scripts/agent-hook.sh codex-pretool" >&2
+  local mode="${1:-launch}" slot label
+  while IFS=' ' read -r slot label; do
+    if codex_hook_trusted "$slot"; then
+      if [[ "$mode" == doctor ]]; then
+        doctor_info "Codex $label hook has a trust record; trust for the current hook entry is not verified: check /hooks or Settings > Hooks"
+      fi
+    elif [[ "$mode" == doctor ]]; then
+      doctor_warn "Codex $label hook has no trust record: review /hooks or Settings > Hooks"
+    else
+      echo "WARN: Codex has no trust record for the $label hook: review /hooks or Settings > Hooks" >&2
+    fi
+  done <<'SLOTS'
+pre_tool_use:0:0 edit guard
+pre_tool_use:1:0 delegation guard
+pre_tool_use:2:0 context pause
+session_start:0:0 session start
+user_prompt_submit:0:0 context decision
+stop:0:0 turn end
+interrupt:0:0 interruption
+SLOTS
 }
 
 print_launch_summary() {
@@ -2276,7 +2306,7 @@ print_launch_summary() {
     if [[ -n "$MODEL_OVERLAP" ]]; then
       echo "WARN: model_overlap=$MODEL_OVERLAP: $(seat_tag "$seat_id") runs on $model, the primary model of the listed seat(s); recorded as a fact for @audit, not an authorization."
     fi
-    if [[ "$model_source" == "default" ]]; then
+    if [[ "$model_source" == "default" && "$ORCHESTRATED" != true ]]; then
       echo "If Codex reports model capacity, rerun: CODEX_USE_FALLBACK=1 .codex/codex-mode.sh $(seat_tag "$seat_id")${PACKET_TASK:+ --task $PACKET_TASK}"
     fi
   } >&2
@@ -2317,6 +2347,12 @@ seat_prompt() {
     seed="$seed model_overlap=$MODEL_OVERLAP"
   fi
   seed="$seed Act as $tag for the packet under $packet: follow section $tag of docs/agent-configs/agent-mode-contracts.md and docs/agent-configs/agent-handoff-schema.md. Respect scripts/agent-hook.sh no-scan-paths before broad search."
+  if [[ -n "$PACKET_TASK" ]]; then
+    local handoff
+    handoff="$("$SEATS_SCRIPT" handoff "$seat_id" --task "$PACKET_TASK")" || return 1
+    seed="$seed $handoff"
+  fi
+  seed="$seed Do not launch subagents or another model. Give the user a manual handoff."
   case "$flow" in
     standard)
       printf '%s' "$seed SUPERVISED: read-only; do not mutate files unless the user grants that exact action." ;;
@@ -2399,6 +2435,7 @@ run_doctor() {
     .claude/commands/codex/status.md \
     .claude/commands/doctor.md \
     .claude/commands/project-onboarding.md \
+    .agents/skills/harness-verification/SKILL.md \
     .agents/skills/doubt-driven/SKILL.md \
     docs/agent-configs/project-onboarding.md \
     docs/agent-configs/project-brief.md \
@@ -2407,13 +2444,7 @@ run_doctor() {
     docs/superpowers/plans/README.md; do
     doctor_file "$path"
   done
-  if codex_hook_trusted; then
-    # Not "ok": the record may belong to an older hook entry, which Codex
-    # skips until it is reviewed again (spec R4).
-    doctor_info "Codex edit guard hook has a trust record; trust for the current hook entry is not verified: check /hooks in codex"
-  else
-    doctor_warn "Codex edit guard hook has no trust record: run /hooks in codex"
-  fi
+  codex_hook_trust_note doctor
 
   if [[ -f "$PROJECT_ROOT/docs/agent-configs/project-brief.md" ]] &&
     grep -Fq '<!-- UNFILLED -->' "$PROJECT_ROOT/docs/agent-configs/project-brief.md"; then
@@ -2680,6 +2711,8 @@ run_launch() {
   local sandbox approval seed codex_bin prompt resolve_rc codex_rc reaped_rc exec_answer="" closeout=false
   local -a codex_argv sandbox_argv
   reject_nested_launch || return 1
+  local launch_origin=manual
+  [[ "$ORCHESTRATED" != true ]] || launch_origin=coordinator
   local workspace_report workspace_rc=0 workspace_context_override workspace_session_override
   mint_launch_envelope || return 1
   workspace_report="$(cd "$PROJECT_ROOT" && "$AGENT_GUARD" workspace-check)" || workspace_rc=$?
@@ -2727,8 +2760,17 @@ run_launch() {
     seed="$seed"$'\n'"Workspace mismatch: confirm the target repository with the user before writing."
   fi
   codex_bin="$(resolve_codex_bin)" || return $?
-  if [[ "$persist" == "true" ]]; then
+  if [[ "$ORCHESTRATED" == true ]]; then
+    if [[ "$workspace_rc" != 0 || "$MODEL_SOURCE" != default || -n "${CODEX_REASONING_EFFORT:-}" ]]; then
+      echo "ERROR: coordination requires the original workspace and packet model settings." >&2
+      return 1
+    fi
+    seed="$seed Complete this seat once. Update the packet state and stop. Cite prior evidence. Never coordinate another seat."
+  elif [[ "$persist" == "true" ]]; then
     write_mode "$route" "$flow" "$requested_seat"
+  fi
+  if [[ "$requested_seat" == "build" ]]; then
+    seed="$seed Mark scheduled launcher checks pending until their reports arrive."
   fi
   if [[ -x "$AGENT_HOOK" ]] &&
     ! "$AGENT_HOOK" codex-preflight "$route" "$flow"; then
@@ -2736,17 +2778,38 @@ run_launch() {
     return 1
   fi
   codex_hook_trust_note
+  if [[ "$ORCHESTRATED" == true ]]; then
+    local receipt
+    # Unlink the event capture before writing. Only usage counters leave it.
+    new_temp || return 1
+    exec 6>"$NEW_TEMP" 7>/dev/null
+    exec 5<"$NEW_TEMP"
+    rm -f "$NEW_TEMP" || return 1
+    receipt="$(python3 -I -S "$PROJECT_ROOT/scripts/agent-tier.py" turn-start --task "$PACKET_TASK" \
+      --seat "$requested_seat" --model "$EFFECTIVE_MODEL" --effort "$EFFECTIVE_EFFORT" --pid "$$")" || {
+      echo "ERROR: nested Codex launch blocked. Provide a manual handoff." >&2
+      return 1
+    }
+    read -r TURN_ID AGENT_ORCH_PARENT AGENT_ORCH_GENERATION <<<"$receipt"
+    export AGENT_ORCH_PARENT AGENT_ORCH_GENERATION
+    sandbox_argv+=(-c "$(workspace_environment_override AGENT_ORCH_PARENT)" -c "$(workspace_environment_override AGENT_ORCH_GENERATION)")
+    unset CODEX_SKIP_CLOSEOUT
+  fi
   print_launch_summary "$route" "$flow" "$requested_seat" "$EFFECTIVE_MODEL" "$MODEL_SOURCE" "$EFFECTIVE_EFFORT" "$sandbox" "$approval"
   prompt="$seed"
   if [[ "$#" -gt 0 ]]; then
     prompt="$seed"$'\n\n'"USER PROMPT:"$'\n'"$*"
   fi
-  codex_argv=(-C "$PROJECT_ROOT" --model "$EFFECTIVE_MODEL" -c "$workspace_context_override" -c "$workspace_session_override" -c "model_reasoning_effort=\"$EFFECTIVE_EFFORT\"" ${sandbox_argv[@]+"${sandbox_argv[@]}"} -s "$sandbox")
+  # Keep old or locally edited project config from re-enabling agent launches.
+  codex_argv=(-C "$PROJECT_ROOT" --model "$EFFECTIVE_MODEL" -c "agents.enabled=false" -c "$workspace_context_override" -c "$workspace_session_override" -c "model_reasoning_effort=\"$EFFECTIVE_EFFORT\"" ${sandbox_argv[@]+"${sandbox_argv[@]}"} -s "$sandbox")
   if [[ "$LAUNCH_EXEC" == true ]]; then
     # codex exec takes no -a (it never asks) and writes its last message to
     # -o. Its stdin is closed: a caller's pipe never joins the prompt, and a
     # pipe that stays open never stalls the run.
     exec_answer="$(exec_answer_path "$requested_seat")" || return 1
+    if [[ "$ORCHESTRATED" == true ]]; then
+      codex_argv+=(--json)
+    fi
     codex_argv=(exec "${codex_argv[@]}" -o "$exec_answer" "$prompt")
     exec </dev/null
   else
@@ -2757,7 +2820,7 @@ run_launch() {
     closeout=true
   fi
   if [[ "$closeout" == true || "$LAUNCH_EXEC" == true ]]; then
-    # Codex has no Stop hook: @build runs it as a child, then verifies once.
+    # The Codex Stop hook tracks turns. The launcher verifies @build once.
     # --exec runs it as a child too, to name the answer file afterwards.
     # The child keeps the terminal's stdin; TERM/HUP are forwarded to it (also
     # when they arrive before the fork), and INT is left to Codex while the
@@ -2772,6 +2835,11 @@ run_launch() {
     # Reset the signals a background child of a non-interactive shell (or
     # Python) starts with ignored, so Codex and the commands it runs behave as
     # in a terminal; a failed exec keeps the shell's 127/126 meaning.
+    # Do not feed the worker transcript back into the coordinator's context.
+    # The final answer is written by Codex to its per-run -o file.
+    if [[ "$ORCHESTRATED" != true ]]; then
+      exec 6>&1 7>&2
+    fi
     python3 -I -c '
 import errno, os, signal, sys
 for name in ("SIGINT", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
@@ -2782,8 +2850,9 @@ try:
 except OSError as exc:
     print(f"codex-mode: cannot start {sys.argv[1]}: {exc.strerror}", file=sys.stderr)
     sys.exit(127 if exc.errno == errno.ENOENT else 126)
-' "$codex_bin" "${codex_argv[@]}" <&0 &
+' "$codex_bin" "${codex_argv[@]}" <&0 >&6 2>&7 5<&- 6>&- 7>&- &
     CODEX_CHILD_PID=$!
+    exec 6>&- 7>&-
     if [[ -n "$CODEX_SIGNAL_PENDING" ]]; then
       kill -s "$CODEX_SIGNAL_PENDING" "$CODEX_CHILD_PID" 2>/dev/null || :
     fi
@@ -2801,6 +2870,19 @@ except OSError as exc:
     trap - TERM HUP INT
     unset CODEX_HARNESS_SESSION
     [[ "$LAUNCH_EXEC" != true ]] || report_exec_answer "$exec_answer"
+    if [[ "$ORCHESTRATED" == true ]]; then
+      if [[ "$closeout" == true && "$codex_rc" == 0 && -z "$CODEX_SIGNAL_PENDING" ]]; then
+        run_build_closeout
+      fi
+      local result=0
+      unset AGENT_ORCH_PARENT AGENT_ORCH_GENERATION
+      python3 -I -S "$PROJECT_ROOT/scripts/agent-tier.py" turn-end --task "$PACKET_TASK" \
+        --pid "$$" --run "$TURN_ID" --exit "$codex_rc" --verification "$TURN_VERIFICATION" \
+        --report "$TURN_REPORT" --evidence "$TURN_EVIDENCE" <&5 || result=$?
+      exec 5<&-
+      [[ "$codex_rc" == 0 ]] || return "$codex_rc"
+      return "$result"
+    fi
     if [[ "$closeout" != true ]]; then
       return "$codex_rc"
     fi
@@ -2833,6 +2915,11 @@ exec_answer_path() {
     name="$name${PACKET_TASK:+-$PACKET_TASK}-$1"
   fi
   mkdir -p "$dir" || return 1
+  if [[ -n "$TURN_ID" ]]; then
+    [[ ! -L "$dir" && ! -e "$dir/$TURN_ID.md" && ! -L "$dir/$TURN_ID.md" ]] || return 1
+    printf '%s\n' "$dir/$TURN_ID.md"
+    return 0
+  fi
   [[ ! -e "$dir/$name.md" ]] || name="$name-$$"
   printf '%s\n' "$dir/$name.md"
 }
@@ -2864,12 +2951,23 @@ run_build_closeout() {
   fi
   new_temp || return 0
   closeout_out="$NEW_TEMP"
+  if [[ "$ORCHESTRATED" == true ]]; then
+    export AGENT_GUARD_VERIFY_REPORT_NAME="seat-$TURN_ID-verify.json" AGENT_VERIFY_TASK="$PACKET_TASK"
+    "$AGENT_HOOK" before-seat-verify "$TURN_ID" || return 0
+  fi
   echo "@build close-out: scripts/agent-guard.sh pre-final --run-verify${PACKET_TASK:+ --task $PACKET_TASK}" >&2
   (cd "$PROJECT_ROOT" && "$AGENT_GUARD" pre-final --run-verify ${PACKET_TASK:+--task "$PACKET_TASK"}) \
     >"$closeout_out" 2>&1 </dev/null || closeout_rc=$?
   # Its last status line; the report path is printed on its own line below.
   last_line="$(awk '!/^agent-guard: verify_report=/ { line = $0 } END { print line }' "$closeout_out")"
   report="$(sed -n 's/^agent-guard: verify_report=//p' "$closeout_out" | tail -n1)"
+  TURN_EVIDENCE="$(sed -n 's/^agent-guard: evidence //p' "$closeout_out" | tail -n1)"
+  if [[ "$ORCHESTRATED" == true ]]; then
+    TURN_REPORT="$report"
+    TURN_VERIFICATION="$("$AGENT_HOOK" after-seat-verify "$TURN_ID" "$report" "$closeout_rc")" || TURN_VERIFICATION=error
+  elif [[ -n "$TURN_EVIDENCE" ]]; then
+    echo "@build close-out: evidence $TURN_EVIDENCE" >&2
+  fi
   echo "@build close-out: pre-final exit $closeout_rc: ${last_line:-no output}" >&2
   if [[ -n "$report" ]]; then
     echo "@build close-out: verify_report=$report" >&2
@@ -2879,8 +2977,20 @@ run_build_closeout() {
 }
 
 reject_nested_launch() {
-  if [[ "${CODEX_HARNESS_SESSION:-}" == "1" ]]; then
+  # Direct app and CLI threads may have no harness marker. Do not let them
+  # start an unattended second seat through this launcher.
+  if [[ "${CODEX_HARNESS_SESSION:-}" == "1" || -n "${AGENT_ORCH_PARENT:-}" ]]; then
     echo "ERROR: accidental nested Codex launch blocked; exit the current harness session before starting another." >&2
+    return 1
+  fi
+  if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || ( "${CLAUDECODE:-}" == 1 && ! -t 0 ) ||
+        ( "$LAUNCH_EXEC" == true && -n "${CODEX_THREAD_ID:-}" ) ]]; then
+    if [[ "$cmd" == @* && "$LAUNCH_EXEC" == true && -n "$LOCK_TASK" &&
+          -z "$LAUNCH_FLOW" && "${#LAUNCH_REST[@]}" == 0 ]]; then
+      ORCHESTRATED=true
+      return 0
+    fi
+    echo "ERROR: nested Codex launch blocked. Provide a manual handoff with the seat, task and open question." >&2
     return 1
   fi
 }

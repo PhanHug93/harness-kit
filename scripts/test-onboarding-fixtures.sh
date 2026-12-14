@@ -191,6 +191,8 @@ evaluate_common_onboarding() {
   need_contains "$mode_contracts" 'owns the blocking adequacy verdict' "seat contracts: the @gate verdict"
 
   need_contains "$(cat "$dir/.claude/commands/council.md" 2>/dev/null)" "llm-council-agent-workflow.md" "council command points to the doc"
+  need_contains "$(cat "$dir/.claude/commands/council.md")" "disable-model-invocation: true" "only users can invoke /council"
+  need_contains "$(cat "$dir/AGENTS.md")" "Only when the user explicitly requests Council" "user-only council on both hosts"
   need_contains "$(cat "$dir/.claude/commands/karpathy.md" 2>/dev/null)" "karpathy-llm-coding-agent-config.md" "karpathy command points to the doc"
   local codex_mode; codex_mode="$(cat "$dir/.codex/codex-mode.sh")"
   need_contains "$codex_mode" "docs/agent-configs/task-journal.md" "codex doctor lists the journal doc"

@@ -39,10 +39,16 @@ journal_rule='with each commit that changes tracked files'
 severity_rule='Severity names its trigger condition and frequency, or is marked as an estimate.'
 modes=docs/agent-configs/agent-mode-contracts.md
 doc_has "$modes" "$severity_rule" 'the close included' 'the seat the user is talking to' \
-  'the only writes a non-owner seat' 'counts returns to' 'beyond the doubt-driven skill' \
+  'the only writes a non-owner seat' 'counts returns to' 'Only the user can authorize delegation' \
   '`@gate` runs `scripts/agent-guard.sh baseline` before its first round' \
   'writes the plan with `superpowers:writing-plans`' \
-  'Default Claude behavior is handoff' 'a confirmed small or medium tier'
+  'Follow only the current seat' 'a confirmed small or medium tier'
+doc_lacks "$modes" 'beyond the doubt-driven skill' 'Default Claude behavior is handoff'
+doc_lacks CLAUDE.md 'in the background' '--exec'
+doc_has .agents/skills/doubt-driven/SKILL.md 'Work in this session' 'Reuse the last check'
+doc_has .agents/skills/agentmemory-mcp/SKILL.md 'Reuse prior lookups'
+doc_has docs/agent-configs/llm-council-agent-workflow.md 'One session'
+doc_has docs/agent-configs/agent-handoff-reference.md 'scripts/agent-seats.sh basis' 'Never inherit a verdict'
 doc_lacks "$modes" 'The builder check' 'Planning Mode' 'defined by the reviewing launcher' 'Seats do not spawn extra reviewer helpers' \
   'names the condition that triggers it' 'diff since that revision'
 doc_has docs/agent-configs/agent-handoff-schema.md 'is not `closed`' 'gate-review.md' 'verify-review.md' 'audit-review.md' \
@@ -54,7 +60,8 @@ doc_has docs/agent-configs/agent-handoff-reference.md 'owner: user' '### `gate-r
 doc_lacks docs/agent-configs/agent-handoff-reference.md 'Mirroring is optional' 'budget → fail'
 doc_has AGENTS.md 'The seat that changed code' 'short, plain words, and an example instead of jargon' 'plans never leave' "$journal_rule" \
   'USER and detected blocks) only warns' 'entries follow `docs/agent-configs/task-journal.md`' \
-  'printed by the guard' 'session ends; do not run it again' 'agent-handoff-schema.md` for packets, resume and ownership'
+  'printed by the guard' 'launcher runs it once when its `@build` session ends' \
+  'Direct Codex `@build` runs its own close-out' 'agent-handoff-schema.md` for packets, resume and ownership'
 grep -q 'detector-filled managed blocks' "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/README.md" ||
   fail "the reference README must list detector-filled managed blocks as project content"
 doc_lacks AGENTS.md 'Before completion, run' 'do not commit them until' 'not a closure gate'
@@ -147,6 +154,9 @@ assert e["event"] == "pre_final" and eval(sys.argv[2]), e
 PY
 }
 # 13 contract commands run, detector commands do not
+out="$(cd "$target" && scripts/agent-guard.sh pre-final 2>&1)" || fail "plain pre-final: $out"
+[[ "$out" == *"verification=not_run"* && "$out" != *"agent-guard: evidence "* ]] ||
+  fail "pre-final without --run-verify must distinguish guard status from verification: $out"
 write_contract "{\"verification\":[{\"command\":\"$(stub contract)\",\"purpose\":\"stub\",\"source\":\"test\"}],\"toolchain\":[]}"
 out="$(cd "$target" && scripts/agent-guard.sh pre-final --run-verify 2>&1)" || fail "contract pass must exit 0: $out"
 grep -qx contract "$mark" || fail "contract command must run"
@@ -182,7 +192,9 @@ PY
 write_contract '{"verification":[{"command":"run <placeholder>","purpose":"stub","source":"test"}]}'
 rc=0; (cd "$target" && scripts/agent-guard.sh pre-final --run-verify >/dev/null 2>&1) || rc=$?
 [[ "$rc" -eq 4 ]] || fail "unverified must exit 4 in strict mode (got $rc)"
-(cd "$target" && scripts/agent-guard.sh pre-final --advisory --run-verify >/dev/null 2>&1) || fail "advisory must not fail"
+out="$(cd "$target" && scripts/agent-guard.sh pre-final --advisory --run-verify 2>&1)" || fail "advisory must not fail"
+[[ "$out" == *"evidence status=unverified scope=fast passed_now=0 reused=0 failed=0 errors=0 skipped=1"* &&
+   "$out" != *"pre-final ok"* ]] || fail "advisory exit 0 cannot certify a skipped check: $out"
 last_event 'e["gate_status"] == "warn" and e["verification"]["status"] == "unverified"' || fail "advisory unverified event"
 # 16 discovery only
 write_contract '{"verification":[{"command":"git --version","purpose":"stub","source":"test"}]}'
@@ -654,28 +666,29 @@ grep -qx "$gate_model" "$codex_args" || fail "the planning override must not rea
 grep -q 'WARN: CODEX_PLANNING_MODEL_OVERRIDE.*CODEX_GATING_MODEL_OVERRIDE' "$TMP_ROOT/launch.err" ||
   fail "@gate must warn that the planning override moved: $(launched)"
 [[ ! -s "$mark" ]] || fail "only @build runs the close-out"
-# 26 (seed) @build on @gate's model: a model_overlap fact and a warning, never an authorization
+# 26 The shared default model produces one warning naming both review seats.
 cp "$target/AGENTS.md" "$TMP_ROOT/agents.orig"
-seatsh set @build --model "$gate_model" >/dev/null 2>&1 || fail "cannot move @build onto $gate_model"
 launch CODEX_SKIP_CLOSEOUT=1 .codex/codex-mode.sh @build x
-cp "$TMP_ROOT/seats.orig" "$seats"; cp "$TMP_ROOT/agents.orig" "$target/AGENTS.md"
 [[ "$rc" -eq 0 ]] || fail "overlapping @build launch must not be refused (rc=$rc): $(launched)"
-grep -q 'model_overlap=gate' "$codex_args" || fail "seed must record model_overlap=gate: $(cat "$codex_args")"
-grep -q 'WARN.*model_overlap=gate' "$TMP_ROOT/launch.err" || fail "overlap must warn on stderr: $(launched)"
+grep -q 'model_overlap=gate,verify' "$codex_args" || fail "seed must record both reviewers: $(cat "$codex_args")"
+grep -q 'WARN.*model_overlap=gate,verify' "$TMP_ROOT/launch.err" || fail "overlap must warn on stderr: $(launched)"
 grep -q 'authorization=\|policy_exception' "$codex_args" "$TMP_ROOT/launch.err" && fail "overlap must never be written as an authorization"
 [[ "$(grep -c 'model_overlap=gate' "$TMP_ROOT/launch.err")" -eq 1 ]] || fail "one overlap warns once: $(launched)"
 grep -q 'is also the primary model of' "$TMP_ROOT/launch.err" && fail "the launcher's overlap query must be quiet: $(launched)"
-launch CODEX_SKIP_CLOSEOUT=1 .codex/codex-mode.sh @build x
-launched_ok "default @build launch"
-grep -q 'model_overlap=' "$codex_args" && fail "no overlap on the default roster"
+launch CODEX_SKIP_CLOSEOUT=1 CODEX_CODING_MODEL_OVERRIDE=gpt-5.6-luna .codex/codex-mode.sh @build x
+launched_ok "@build with a distinct model"
+grep -qx 'gpt-5\.6-luna' "$codex_args" || fail "@build must use the override"
+grep -q 'model_overlap=' "$codex_args" "$TMP_ROOT/launch.err" && fail "a distinct model must not warn about overlap"
 # 27 @build: Codex runs as a child, pre-final runs once after it, Codex's exit code wins
 [[ ! -s "$mark" ]] || fail "CODEX_SKIP_CLOSEOUT=1 must skip the close-out"
 grep -q 'verify_report=' < <(launched) && fail "CODEX_SKIP_CLOSEOUT=1 must not report a verification"
 launch STUB_CODEX_RC=7 .codex/codex-mode.sh @build x
+grep -qF 'Mark scheduled launcher checks pending' "$codex_args" || fail "build prompt must disclose deferred verification"
 [[ "$rc" -eq 7 ]] || fail "@build must exit with Codex's exit code (got $rc): $(launched)"
 [[ "$(grep -cx closeout "$mark")" -eq 1 ]] || fail "@build close-out must run pre-final --run-verify once"
 closeout_report="$(launched | sed -n 's/.*verify_report=//p' | tail -n1)"
 [[ -n "$closeout_report" && -f "$closeout_report" ]] || fail "@build close-out must print the report path: $(launched)"
+grep -qF 'evidence status=pass scope=fast passed_now=1 reused=0' < <(launched) || fail "launcher must show actual command coverage: $(launched)"
 grep -q 'pre-final ok' < <(launched) || fail "@build close-out must print pre-final's last line: $(launched)"
 # Codex keeps the terminal's stdin as a child
 printf 'stdin-line\n' > "$TMP_ROOT/stdin-in"; : > "$mark"

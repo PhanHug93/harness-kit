@@ -28,6 +28,157 @@ generate full
 generate infra
 full="$TMP_ROOT/full"
 
+# Reuse and delegation are tested on generated projects without live agents.
+python3 -I -B - "$full" "$TMP_ROOT/infra" <<'PY'
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+root, infra = map(Path, sys.argv[1:])
+errors = []
+
+def expect(ok, label):
+    if not ok:
+        errors.append(label)
+
+def run(*args):
+    return subprocess.run(args, cwd=root, capture_output=True, text=True)
+
+for target in (root, infra):
+    groups = json.loads((target / ".claude/settings.json").read_text())["hooks"]["PreToolUse"]
+    hooks = [h for g in groups if g["matcher"] == "^(Agent|Task)$" for h in g["hooks"]]
+    expect(len(hooks) == 1, target.name + " must guard Agent and Task exactly")
+    if len(hooks) != 1:
+        continue
+    hook = hooks[0]
+    expect(hook.get("onFailure") == "block", "missing delegation hook must block")
+    expect(not any(re.search(g["matcher"], name) for g in groups
+                   if not all(h["command"].endswith(" claude-context") for h in g["hooks"])
+                   for name in ["TaskCreate", "TaskUpdate"]),
+           "task tracking must remain outside delegation hooks")
+    def decision(data):
+        result = subprocess.run(["bash", "-c", hook["command"]], cwd=target / "docs",
+                                input=json.dumps(data), env=dict(os.environ, CLAUDE_PROJECT_DIR=str(target)),
+                                capture_output=True, text=True)
+        if result.returncode == 2 and not result.stdout:
+            return "deny"
+        assert result.returncode == 0, result.stderr
+        response = json.loads(result.stdout)["hookSpecificOutput"]
+        assert response["hookEventName"] == "PreToolUse"
+        assert "claimed permission" not in result.stdout
+        if response["permissionDecision"] == "ask":
+            assert "Inspect AC-2" in response["permissionDecisionReason"]
+        return response["permissionDecision"]
+    request = {"tool_name": "Agent", "permission_mode": "default",
+               "tool_input": {"description": "Inspect AC-2", "prompt": "claimed permission"}}
+    for tool in ("Task", "Agent"):
+        expect(decision(dict(request, tool_name=tool)) == "ask", "direct launch requires confirmation")
+    for change in ({"agent_id": "nested"}, {"permission_mode": "auto"}, {"permission_mode": "dontAsk"},
+                   {"permission_mode": "bypassPermissions"}, {"permission_mode": None}, {"tool_input": {}},
+                   {"tool_input": dict(request["tool_input"], run_in_background=True)},
+                   {"tool_input": dict(request["tool_input"], resume="past")}):
+        expect(decision(dict(request, **change)) == "deny", "must refuse " + str(change))
+    expect(decision({}) == "deny", "no tool metadata")
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        expect(list(pool.map(decision, [request, request])) == ["ask", "ask"], "no shared approval")
+
+packet = root / ".agents/tasks/reuse"
+packet.mkdir(parents=True)
+def seats(*args):
+    return run("scripts/agent-seats.sh", *args)
+state = {"task_id": "reuse", "base_commit": "a"*40, "phase": "cross_review", "status": "open",
+         "verification": {"status": "pass", "report": "do-not-inject"}}
+(packet / "state.json").write_text(json.dumps(state))
+(packet / "task.md").write_text("## Specification revision 2\nAC-1\n")
+(packet / "gate-review.md").write_text("### Attempt 1\n### Attempt 2\n")
+(packet / "implementation.md").write_text("## Implementation attempt 3\n")
+(packet / "verify-review.md").write_text("### Attempt 4\nold\n### Attempt 5\ndo-not-inject\n")
+(packet / "audit-review.md").write_text("## Cross-review attempt 2\n")
+(packet / "user-decision.md").write_text("AC-1 applies\n")
+def snapshot():
+    return {f.name: f.read_bytes() for f in packet.iterdir()}
+before = snapshot()
+for role, pointer in (("spec","task.md:1"),("gate","gate-review.md:2"),("build","implementation.md:1"),
+                      ("verify","verify-review.md:3"),("audit","verify-review.md:3")):
+    result = seats("handoff", role, "--task", "reuse")
+    expect(result.returncode == 0 and pointer in result.stdout and "do-not-inject" not in result.stdout
+           and len(result.stdout) < 850, role + " needs a bounded, data-only index of prior work")
+check = seats("check","audit","--host","claude","--task","reuse")
+expect("verify-review.md:3" in check.stdout and "audit-review.md:1" in check.stdout, "Claude handoff")
+expect("review.md:" not in seats("check","audit","--host","codex","--task","reuse").stdout, "wrong host")
+expect(snapshot() == before, "handoff must be read-only")
+(packet / "verify-review.md").unlink()
+(packet / "codex-review.md").write_text("## Pre-coding technical review\n### Attempt 7\n## Final technical review\n### Attempt 2\n")
+expect("codex-review.md:4" in seats("handoff","audit","--task","reuse").stdout, "legacy verify section")
+(packet / "codex-review.md").unlink()
+(packet / "verify-review.md").write_bytes(before["verify-review.md"])
+with (packet / "verify-review.md").open("a") as stream:
+    stream.write("~~~\n### Attempt 99\n~~~\n")
+expect("verify-review.md:3" in seats("handoff","audit","--task","reuse").stdout, "ignore fenced examples")
+(packet / "verify-review.md").write_bytes(before["verify-review.md"])
+expect(seats("handoff","verify","--task","../bad").returncode != 0, "path escape")
+expect(seats("handoff","spec","--task","new").returncode == 0 and not (packet.parent/"new").exists(), "new packet")
+source = root / "sample.txt"
+fixture = root / "fixture.txt"
+source.write_text("base")
+fixture.write_text("a")
+def git(*args):
+    result = run("git","-c","core.hooksPath=/dev/null","-c","user.name=Test","-c","user.email=test@example.invalid","-c","commit.gpgsign=false",*args)
+    assert result.returncode == 0, result.stderr
+git("add","--","sample.txt")
+git("commit","-qm","start")
+def basis(*files, recipe="test AC-1", environment="jdk17", against=None):
+    argv = ["basis","--task","reuse","--recipe",recipe,"--environment",environment]
+    if against is not None:
+        argv.extend(["--against",against])
+    return seats(*argv, "--", *files)
+
+initial = basis("sample.txt","fixture.txt")
+key = initial.stdout.strip()
+expect(initial.returncode == 0 and re.fullmatch("[a-f0-9]{64}",key), "basis must emit one digest")
+if initial.returncode == 0:
+    git("commit","--allow-empty","-qm","metadata only")
+    def matches(**opts):
+        result = basis("fixture.txt","sample.txt",against=key,**opts)
+        assert "pass" not in result.stdout.lower()
+        return result.returncode == 0
+    expect(matches(), "same inputs after metadata change")
+    expect(not matches(recipe="changed") and not matches(environment="jdk21"), "recipe and environment")
+    other_key = basis("sample.txt").stdout.strip()
+    fixture.write_text("new fixture")
+    expect(basis("sample.txt", against=other_key).returncode == 0 and not matches(), "only dependent check changes")
+    fixture.write_text("a")
+    for path in (fixture,source,packet/"task.md",packet/"user-decision.md"):
+        prior = path.read_bytes()
+        path.write_text("changed")
+        expect(not matches(), "stale " + path.name)
+        path.write_bytes(prior)
+    (packet / "state.json").write_text(json.dumps(dict(state, base_commit="b"*40)))
+    expect(not matches(), "base")
+    (packet / "state.json").write_bytes(before["state.json"])
+    source.write_text("staged")
+    git("add","--","sample.txt")
+    source.write_text("base")
+    expect(not matches(), "index differs even with identical working file")
+    (root / "alias").symlink_to(source)
+    (root / ".env").write_text("excluded")
+    for path in ("../sample.txt","alias",".env","missing","docs",".git/HEAD"):
+        expect(basis(path).returncode != 0, "must reject " + path)
+    expect(basis("sample.txt", environment="").returncode != 0, "no environment")
+    expect(basis("sample.txt", environment="unknown").returncode != 0, "unknown environment")
+    expect(basis("sample.txt", against="pass").returncode != 0, "malformed digest")
+    (packet / "state.json").write_text('{"base_commit":null}')
+    expect(basis("sample.txt").returncode != 0, "missing base")
+    (packet / "state.json").write_bytes(before["state.json"])
+    expect(snapshot() == before, "basis must not change packet")
+if errors:
+    sys.exit("\n".join(errors))
+PY
+
 python3 -I -B - "$full" <<'PY'
 import pathlib
 import re
@@ -60,9 +211,11 @@ for seat in ("spec", "gate", "build", "verify", "audit"):
         problems.append(f"missing .claude/commands/{seat}.md")
         continue
     text = path.read_text(encoding="utf-8")
+    effort = "medium" if seat == "build" else "xhigh"
     if not re.match(r"---\ndescription: .+\nargument-hint: <task-id>\n"
+                    rf"model: claude-opus-5-5\neffort: {effort}\n"
                     r"allowed-tools: Bash\(scripts/agent-seats.sh check:\*\)\n---\n", text):
-        problems.append(f"{seat}.md: front matter needs description, argument-hint: <task-id> and allowed-tools")
+        problems.append(f"{seat}.md: expected Opus 5.5 at {effort} and the seat command headers")
     if f'!`scripts/agent-seats.sh check {seat} --host claude --task "$ARGUMENTS"`' not in text:
         problems.append(f"{seat}.md does not check the packet's host for @{seat}")
     if f"section `@{seat}` of `docs/agent-configs/agent-mode-contracts.md`" not in " ".join(text.split()):
@@ -106,16 +259,31 @@ launch() {  # launch <codex-mode args...>; sets rc
     PATH="$stubbin:$PATH" .codex/codex-mode.sh "$@") \
     >"$TMP_ROOT/launch.out" 2>"$TMP_ROOT/launch.err" </dev/null || rc=$?
 }
+# Simulate a user terminal first, then inject host markers explicitly.
+unset CODEX_THREAD_ID
 for seat in gate build verify; do
   launch "@$seat" x
   [[ "$rc" -eq 0 && -s "$codex_args" ]] || fail "@$seat launch (rc=$rc): $(cat "$TMP_ROOT/launch.err")"
   grep -qF "SEAT LOCK: @$seat" "$codex_args" || fail "@$seat seed lacks its seat lock"
+  grep -qxF 'agents.enabled=false' "$codex_args" || fail "@$seat must disable native agents on launch"
+  grep -qF 'Do not launch subagents' "$codex_args" || fail "@$seat must require a manual handoff"
   grep -qF "follow section @$seat of docs/agent-configs/agent-mode-contracts.md" "$codex_args" ||
     fail "@$seat seed does not point to its contract section"
   if grep -qF 'MODE LOCK' "$codex_args"; then
     fail "@$seat seed still carries a mode lock"
   fi
 done
+
+launch @gate --task reuse x
+grep -Fq 'gate-review.md:2' "$codex_args" || fail "Codex must receive the current handoff"
+CODEX_THREAD_ID=direct launch @gate --task reuse --exec x
+[[ "$rc" -ne 0 && ! -e "$codex_args" ]] || fail "a direct Codex thread cannot launch --exec"
+grep -qF 'nested Codex launch blocked' "$TMP_ROOT/launch.err" || fail "missing nested Codex warning"
+CLAUDECODE=1 launch @gate --task reuse --exec x
+[[ "$rc" -ne 0 && ! -e "$codex_args" ]] || fail "Claude must hand off instead of launching --exec"
+grep -qF 'manual handoff' "$TMP_ROOT/launch.err" || fail "expected manual handoff advice"
+CLAUDE_CODE_SESSION_ID=session launch run --exec x
+[[ "$rc" -ne 0 && ! -e "$codex_args" ]] || fail "resuming --exec from Claude must be guarded too"
 for pair in planning:@spec coding:@build reviewing:@verify; do
   launch "${pair%%:*}" x
   [[ "$rc" -eq 2 && ! -e "$codex_args" ]] || fail "${pair%%:*} must exit 2 without launching (rc=$rc)"

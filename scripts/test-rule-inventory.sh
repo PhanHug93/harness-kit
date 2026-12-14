@@ -93,6 +93,11 @@ for number, line in enumerate(lines, 1):
                 problems.append(f"{rule}: ({p}) also in {', '.join(others)}: {phrase}")
 
 for p, files in docs.items():
+    gate = ".agents/skills/harness-verification/SKILL.md"
+    skill = files.get(gate, "")
+    if (not skill.startswith("---\nname: harness-verification\ndescription: Use when ")
+            or len(skill.split()) > 160 or gate not in files.get("AGENTS.md", "")):
+        problems.append(f"{p}: missing, undiscoverable or oversized verification gate")
     for rel in WRAPPERS:
         if rel in files:
             problems.append(f"{p}: {rel} is still generated")

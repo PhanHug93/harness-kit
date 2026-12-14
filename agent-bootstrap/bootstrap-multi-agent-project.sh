@@ -1799,6 +1799,7 @@ main() {
   write_schema_and_model_catalog
   write_portable_enforcement
   write_agentmemory_skill
+  write_verification_skill
   write_tech_stack_lib
   write_runtime_detector
   write_agent_guard

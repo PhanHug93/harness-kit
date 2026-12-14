@@ -576,7 +576,27 @@ def escape(rel):
             .replace(b"\r", b"\\r").replace(b"\n", b"\\n"))
 
 
+if os.path.basename(snapshot).startswith("run-"):
+    # The decision and scope can change while the coordinator is waiting.
+    task = os.fsencode(os.environ.get("AGENT_VERIFY_TASK", ""))
+    if not task or not task.replace(b"-", b"").isalnum():
+        sys.exit(2)
+    packet = os.path.join(root, b".agents", b"tasks", task)
+    if os.path.realpath(packet) != packet:
+        sys.exit(2)
+    for name in (b"task.md", b"user-decision.md"):
+        source = os.path.join(packet, name)
+        if os.path.islink(source):
+            sys.exit(2)
+        paths.add(os.path.relpath(source, top))
+    # Verification configuration can be local-only and invisible to git status.
+    for rel in (b"docs/superpowers/specs/project-tech-stack.json", b"docs/agent-configs/context-policy.json",
+                b"docs/agent-configs/agent-bootstrap.lock.json", b"scripts/agent-guard.sh",
+                b"scripts/agent-resources.py", b"scripts/detect-agent-tech-stack.sh"):
+        paths.add(os.path.relpath(os.path.join(root, rel), top))
 rows = sorted((escape(p), p) for p in paths)
+if os.path.basename(snapshot).startswith("run-"):
+    head += b":" + hashlib.sha256(os.fsencode(os.environ.get("AGENT_VERIFY_ENVIRONMENT", ""))).hexdigest().encode()
 header = b"HEAD\t" + head + b"\n"
 if mode == "same":
     try:
@@ -637,12 +657,57 @@ write_session_snapshot() {
   return 0
 }
 
+session_instructions() {
+  local host="$1" hint=""
+  echo "Follow AGENTS.md. Work in this session. Never start another model automatically."
+  [[ "$WORKFLOW_PRESET" == full ]] || return 0
+  echo "For a packet, verify the live seat and host before acting. Reuse current evidence, never a verdict."
+  if [[ ! -f "$PROJECT_ROOT/docs/agent-configs/agent-mode-contracts.md" ||
+        ! -f "$PROJECT_ROOT/docs/agent-configs/agent-handoff-schema.md" ]]; then
+    echo "STOP before packet work. Restore missing seat contracts and handoff schema."
+    return 0
+  fi
+  if [[ "$host" == codex ]]; then
+    echo "If sandbox rules block a packet write, report the handoff as blocked. Do not retry or widen permissions."
+  fi
+  if hint="$("$SCRIPT_DIR/agent-seats.sh" session --host "$host" 2>/dev/null)"; then
+    printf '%s\n' "$hint"
+  else
+    echo "STOP before packet work. The seat check is unavailable."
+  fi
+}
+
+codex_session_start() {
+  # A launcher supplies the chosen seat, packet and preflight already.
+  [[ "${CODEX_HARNESS_SESSION:-}" != 1 ]] || return 0
+  local context input
+  if [[ ! -t 0 && -z "${CODEX_THREAD_ID:-}" ]]; then
+    input="$(cat || true)"
+    CODEX_THREAD_ID="$(hook_input_field "$input" session_id)"
+    export CODEX_THREAD_ID
+  fi
+  # Run the launcher's checks in a separate process so a failed requirement
+  # becomes a stop instruction instead of terminating the startup hook.
+  if "$SCRIPT_DIR/agent-hook.sh" codex-preflight direct >/dev/null 2>&1; then
+    context="$(session_instructions codex)"
+  else
+    context="Follow AGENTS.md. STOP before work. Check the workspace and run scripts/agent-hook.sh codex-preflight direct."
+  fi
+  CONTEXT="$context" python3 -I -S - <<'PY'
+import json
+import os
+
+print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                         "additionalContext": os.environ["CONTEXT"]}}))
+PY
+}
+
 claude_session_start() {
   # SessionStart hook: anchor the session, persist the envelope for later Bash
   # tool commands through CLAUDE_ENV_FILE, report the status to Claude, then
   # record the session's change snapshot for close-out (after the JSON, so the
   # report is not held behind hashing). Never blocks the session.
-  local input="" report
+  local input="" report context
   if [[ ! -t 0 ]]; then
     input="$(cat || true)"
   fi
@@ -653,8 +718,12 @@ claude_session_start() {
   fi
   report="$("$AGENT_GUARD" workspace-check 2>/dev/null || true)"
   # Bash calls no longer refresh the context pack; refresh it once per session.
-  "$AGENT_GUARD" preflight >/dev/null 2>&1 || true
-  REPORT="$report" python3 -I -S - <<'PY' 2>/dev/null || true
+  if "$AGENT_GUARD" preflight >/dev/null 2>&1; then
+    context="$(session_instructions claude)"
+  else
+    context="Follow AGENTS.md. STOP before work. Check the workspace and run scripts/agent-guard.sh preflight."
+  fi
+  REPORT="$report" CONTEXT="$context" python3 -I -S - <<'PY' 2>/dev/null || true
 import json
 import os
 
@@ -669,11 +738,46 @@ if status == "verified":
 elif status == "mismatch":
     line += " (" + str(doc.get("mismatch_kind")) + "): " + str(doc.get("reason")) \
         + "; confirm the target repository with the user before writing"
+if status != "mismatch":
+    line += "\n" + os.environ["CONTEXT"]
 print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": line}},
                  ensure_ascii=False), flush=True)
 PY
   write_session_snapshot "$input" || true
   exit 0
+}
+
+# Separate exact Agent/Task matcher. Never persist permission or trust a
+# packet, prompt or previous decision. A broken hook must not start work.
+claude_delegate() {
+  local reason
+  if ! reason="$(python3 -I -S -c '
+import hashlib, json, pathlib, sys
+request = json.load(sys.stdin)
+sid = request.get("session_id")
+if sid:
+    key = "claude-" + hashlib.sha256(sid.encode()).hexdigest()
+    for path in pathlib.Path(sys.argv[1]).glob("*/tier.json"):
+        if path.is_symlink() or path.parent.is_symlink():
+            sys.exit(1)
+        tier = json.loads(path.read_text(encoding="utf-8"))
+        if tier.get("status") == "open" and tier.get("mode") == "orchestrator" and tier.get("coordinator") == key:
+            sys.exit(1)
+tool = request.get("tool_input")
+if (request.get("tool_name") not in ("Agent", "Task")
+        or request.get("permission_mode") not in ("default", "acceptEdits", "plan")
+        or "agent_id" in request or not isinstance(tool, dict)
+        or tool.get("run_in_background", False) is not False or "resume" in tool):
+    sys.exit(1)
+description = tool.get("description")
+if not isinstance(description, str) or not description.strip():
+    sys.exit(1)
+print("".join(c for c in description if c.isprintable()).strip()[:160])
+' "$PROJECT_ROOT/.agents/tasks" 2>/dev/null)" || [[ -z "$reason" ]]; then
+    echo "Delegation blocked. Provide a manual handoff. Do not retry through another host." >&2
+    exit 2
+  fi
+  claude_ask "Confirm this single foreground agent. Check the scope in the tool input. Proposed task: $reason" || exit 2
 }
 
 claude_pretool() {
@@ -720,7 +824,9 @@ codex_preflight() {
     shift
   fi
   if [[ "$check_only" != "true" ]]; then
-    "$AGENT_GUARD" workspace-check >/dev/null || true
+    # The launcher includes a mismatch warning in its prompt. Direct sessions
+    # have no launcher prompt and must surface this before packet hints.
+    "$AGENT_GUARD" workspace-check >/dev/null || [[ "${1:-}" != direct ]] || return 1
   fi
   local mode="${1:-unknown}"
   local flow="${2:-unknown}"
@@ -804,6 +910,64 @@ doctor() {
   fi
 }
 
+# Reuse only a specific worker report for its own Claude conversation. Both
+# sides of verification and Stop must cover the same tree and check inputs.
+seat_verify() {
+  local stage="$1" run="$2" report="${3:-}" rc="${4:-}" snapshot status
+  [[ "$run" =~ ^[a-f0-9]{24}$ ]] || return 1
+  resolve_hook_state_dir || return 1
+  snapshot="$HOOK_STATE_DIR/sessions/run-$run.snapshot"
+  if [[ "$stage" == before-seat-verify ]]; then
+    python3 -I -S "$SCRIPT_DIR/agent-tier.py" worker-check || return 1
+    change_map write "$snapshot"
+    return
+  fi
+  [[ "$report" == "$HOOK_STATE_DIR/seat-$run-verify.json" && -f "$report" && ! -L "$report" ]] || return 1
+  change_map same "$snapshot" || return 1
+  status="$(python3 -I -S - "$report" "$rc" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+if (data.get("schema") != "agent-guard-verification/v2" or data.get("scope") not in ("fast", "full")
+        or not isinstance(data.get("results"), list)):
+    sys.exit(1)
+status = data.get("status")
+if status == "pass":
+    if (sys.argv[2] != "0" or not any(r.get("status") == "pass" for r in data["results"])
+            or any(r.get("status") not in ("pass", "skipped") for r in data["results"])):
+        sys.exit(1)
+elif status not in ("fail", "error", "unverified"):
+    sys.exit(1)
+print(status)
+PY
+)" || return 1
+  printf '%s\n' "$status"
+  [[ "${AGENT_ORCH_PARENT:-}" == claude-* ]] || return 0
+  set_session_snapshot "${CLAUDE_CODE_SESSION_ID:-${AGENT_HOST_SESSION_ID:-}}" || return 0
+  [[ -f "$SESSION_SNAPSHOT" && ! -L "$SESSION_SNAPSHOT" ]] || return 0
+  local mark="$SESSION_SNAPSHOT.worker"
+  # A pinned digest also detects replacement of the report after close-out.
+  (umask 077; printf '%s %s %s %s %s %s\n' "$run" "$(hash_text <"$report")" "$(hash_text <"$snapshot")" \
+    "$AGENT_ORCH_PARENT" "$AGENT_VERIFY_TASK" "${AGENT_ORCH_GENERATION:-}" >"$mark.tmp.$$" &&
+    mv -f "$mark.tmp.$$" "$mark") || return 0
+}
+
+worker_report() {
+  local run digest map_digest path snapshot parent task generation
+  [[ -f "$SESSION_SNAPSHOT.worker" && ! -L "$SESSION_SNAPSHOT.worker" ]] || return 1
+  read -r run digest map_digest parent task generation <"$SESSION_SNAPSHOT.worker" || return 1
+  [[ "$run" =~ ^[a-f0-9]{24}$ && "$parent" == claude-* ]] || return 1
+  AGENT_ORCH_PARENT="$parent" AGENT_ORCH_GENERATION="$generation" \
+    python3 -I -S "$SCRIPT_DIR/agent-tier.py" worker-check >/dev/null 2>&1 || return 1
+  path="$HOOK_STATE_DIR/seat-$run-verify.json"
+  snapshot="$HOOK_STATE_DIR/sessions/run-$run.snapshot"
+  [[ -f "$path" && ! -L "$path" && -f "$snapshot" && ! -L "$snapshot" ]] || return 1
+  [[ "$digest" == "$(hash_text <"$path")" && "$map_digest" == "$(hash_text <"$snapshot")" ]] || return 1
+  AGENT_VERIFY_TASK="$task" change_map same "$snapshot" || return 1
+  printf '%s\n' "$path"
+}
+
+
 close_out() {
   # Claude Code Stop hook. Verify only when the paths changed since this
   # session's snapshot (written at SessionStart, advanced after each
@@ -820,6 +984,11 @@ close_out() {
   local notes
   input="$(cat 2>/dev/null || true)"
   claude_anchor_env "$input"
+  if [[ "$WORKFLOW_PRESET" == full && "$input" == *'"hook_event_name"'* && -d "$PROJECT_ROOT/.agents/state/turns" ]]; then
+    local turn_status
+    turn_status="$(printf '%s' "$input" | python3 -I -S "$SCRIPT_DIR/agent-tier.py" context claude)" || exit 2
+    [[ "$turn_status" != paused ]] || exit 0
+  fi
   [[ "$(hook_input_field "$input" stop_hook_active)" == "true" ]] && exit 0
   session="$(hook_input_field "$input" session_id)"
   if ! command -v python3 >/dev/null 2>&1 || ! set_session_snapshot "$session" ||
@@ -835,10 +1004,14 @@ close_out() {
   if [[ ! "$budget" =~ $digits ]] || ((10#$budget == 0 || 10#$budget > 300)); then
     budget=300
   fi
-  out="$(AGENT_GUARD_VERIFY_REPORT_NAME="closeout-$SESSION_TAG-verify.json" \
-    AGENT_GUARD_VERIFY_TOTAL_TIMEOUT_SECONDS="$((10#$budget))" \
-    "$AGENT_GUARD" pre-final --run-verify --verify-scope fast --advisory 2>"$err_file" || true)"
-  report="$(printf '%s\n' "$out" | sed -n 's/^agent-guard: verify_report=//p' | tail -n 1)"
+  if report="$(worker_report)"; then
+    echo "agent-hook: reusing this session's unchanged build verification $report" >&2
+  else
+    out="$(AGENT_GUARD_VERIFY_REPORT_NAME="closeout-$SESSION_TAG-verify.json" \
+      AGENT_GUARD_VERIFY_TOTAL_TIMEOUT_SECONDS="$((10#$budget))" \
+      "$AGENT_GUARD" pre-final --run-verify --verify-scope fast --advisory 2>"$err_file" || true)"
+    report="$(printf '%s\n' "$out" | sed -n 's/^agent-guard: verify_report=//p' | tail -n 1)"
+  fi
   verdict="$(python3 -I -S - "$report" <<'PY' 2>/dev/null || printf 'missing\n'
 import json
 import sys
@@ -932,12 +1105,24 @@ PY
 }
 
 case "${1:-}" in
+  before-seat-verify|after-seat-verify)
+    seat_verify "$@"
+    ;;
+  claude-context|codex-context)
+    python3 -I -S "$SCRIPT_DIR/agent-tier.py" context "${1%-context}" || exit 2
+    ;;
+  claude-delegate)
+    claude_delegate
+    ;;
   claude-pretool)
     shift || true
     claude_pretool "$@"
     ;;
   claude-session-start)
     claude_session_start
+    ;;
+  codex-session-start)
+    codex_session_start
     ;;
   codex-pretool)
     codex_pretool
@@ -959,7 +1144,7 @@ case "${1:-}" in
     close_out
     ;;
   -h|--help|help|"")
-    echo "Usage: scripts/agent-hook.sh claude-pretool|claude-session-start|codex-pretool|codex-preflight|guard-local-state|no-scan-paths|doctor|close-out"
+    echo "Usage: scripts/agent-hook.sh claude-pretool|claude-delegate|claude-session-start|codex-session-start|codex-pretool|codex-preflight|guard-local-state|no-scan-paths|doctor|close-out"
     ;;
   *)
     fail "unknown command: $1"

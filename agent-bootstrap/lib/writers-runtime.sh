@@ -235,6 +235,7 @@ write_runtime_detector() {
 write_agent_guard() {
   copy_bundle_file "agent-guard.sh" "$TARGET_DIR/scripts/agent-guard.sh"
   make_executable "$LAST_WRITTEN_FILE"
+  copy_bundle_file "agent-resources.py" "$TARGET_DIR/scripts/agent-resources.py"
   # `agent-guard.sh tier` runs this program from the same directory.
   copy_bundle_file "agent-tier.py" "$TARGET_DIR/scripts/agent-tier.py"
   make_executable "$LAST_WRITTEN_FILE"

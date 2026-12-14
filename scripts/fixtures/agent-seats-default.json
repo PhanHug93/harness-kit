@@ -2,6 +2,19 @@
   "schema": "agent-seats/v1",
   "catalog": {
     "models": {
+      "gpt-6.3-astra": {
+        "host": "codex",
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra",
+          "persistent"
+        ],
+        "default_effort": "xhigh"
+      },
       "gpt-6-astra": {
         "host": "codex",
         "efforts": [
@@ -54,8 +67,8 @@
       "duty": "technical gate and plan",
       "occupant": {
         "host": "codex",
-        "model": "gpt-6-astra",
-        "effort": "ultra",
+        "model": "gpt-6.3-astra",
+        "effort": "xhigh",
         "fallback_model": "gpt-5.6-terra",
         "fallback_effort": "xhigh"
       }
@@ -66,7 +79,7 @@
       "duty": "build from the plan",
       "occupant": {
         "host": "codex",
-        "model": "gpt-5.6-luna",
+        "model": "gpt-6.3-astra",
         "effort": "xhigh",
         "fallback_model": "gpt-5.6-terra",
         "fallback_effort": "xhigh"
@@ -78,8 +91,8 @@
       "duty": "verification review",
       "occupant": {
         "host": "codex",
-        "model": "gpt-6-astra",
-        "effort": "ultra",
+        "model": "gpt-6.3-astra",
+        "effort": "xhigh",
         "fallback_model": "gpt-5.6-terra",
         "fallback_effort": "xhigh"
       }

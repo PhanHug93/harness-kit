@@ -82,10 +82,12 @@
         "properties": {
           "command": { "type": ["string", "null"] },
           "source": { "enum": ["contract", "detector"] },
-          "class": { "enum": ["fast", "full"] },
+          "class": { "enum": ["fast", "targeted", "full"] },
+          "reused": { "type": "boolean" },
+          "log_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "status": { "enum": ["pass", "fail", "timeout", "error", "skipped"] },
           "reason": {
-            "enum": ["placeholder_or_non_runnable", "discovery", "scope_fast", "budget_exhausted", "unparseable_command", "failed_to_start"]
+            "enum": ["placeholder_or_non_runnable", "discovery", "scope_fast", "unaffected", "budget_exhausted", "unparseable_command", "failed_to_start"]
           },
           "exit_code": { "type": "integer" },
           "duration_ms": { "type": "integer", "minimum": 0 },

@@ -19,6 +19,10 @@ git.other-force	both	AGENTS.md	no	Other force/rewrite actions need explicit appr
 git.no-trailers	both	AGENTS.md	no	no agent names/trailers
 agents.no-silent-revert	full	AGENTS.md	yes	Never silently revert user work or hide uncertainty
 agents.evidence-claims	both	AGENTS.md	yes	Claim only what your evidence covers: what was checked, how, on which code version.
+skills.fresh-evidence	both	.agents/skills/harness-verification/SKILL.md	yes	Claim a fresh pass only after running it this turn and reading the full output, exit status, failures and skips.
+skills.reuse-evidence	both	.agents/skills/harness-verification/SKILL.md	yes	Recheck inputs before citing prior results as read.
+skills.pending-evidence	both	.agents/skills/harness-verification/SKILL.md	yes	Mark unfinished hooks pending.
+skills.fix-evidence	both	.agents/skills/harness-verification/SKILL.md	yes	Show the regression test failing then passing.
 agents.evidence-after-change	both	AGENTS.md	no	After a related change, say if the earlier result still holds.
 agents.evidence-kinds	both	AGENTS.md	no	Keep apart what you ran, read and left unchecked.
 agents.exact-approval	full	AGENTS.md	yes	Exact approval is required for external-path mutations, installs, commits, pushes, force operations, or local-only secret/permission file changes
@@ -51,7 +55,12 @@ agents.agents-core-startup-context	full	AGENTS.md	no	Always read at startup
 agents.agents-lazy-context-disclosure	full	AGENTS.md	no	Read on demand
 agents.agents-names-where-the-core-estimate-is-reported	full	AGENTS.md	no	excludes tool-specific wrappers
 agents.agents-working-economy-rules	full	AGENTS.md	no	## Working Economy
-agents.agents-resume-rule	full	AGENTS.md	no	trust the summary
+agents.agents-resume-rule	full	AGENTS.md	no	Resume from packet state and latest attempts. Check scope, changes and gaps.
+agents.direct-seat-check	full	AGENTS.md	no	scripts/agent-seats.sh check
+agents.no-subagents	both	AGENTS.md	no	Do not launch subagents
+agents.mode	full	AGENTS.md	no	tier mode <choice> --task <id>
+agents.context-pause	full	AGENTS.md	no	Ask MERGE (combine) or REPLACE
+agents.orchestrator	full	AGENTS.md	no	dispatch the current Codex seat once
 agents.agents-decision-once-rule	full	AGENTS.md	no	record each decision once
 agents.agents-report-evidence-rule	full	AGENTS.md	no	only new evidence
 agents.agents-coordination-rule	full	AGENTS.md	no	report progress only when state changes
@@ -77,7 +86,18 @@ modes.mode-remediation-checkpoint	full	docs/agent-configs/agent-mode-contracts.m
 modes.mode-remediation-bounded-cost	full	docs/agent-configs/agent-mode-contracts.md	no	asks whether another bounded pass is worth its cost.
 modes.mode-contracts-executing-host-pass-rule	full	docs/agent-configs/agent-mode-contracts.md	no	Only the executing host may declare a pass for what it ran.
 modes.mode-contracts-verify-re-runs-only-on-missing-or	full	docs/agent-configs/agent-handoff-reference.md	no	re-runs only a check whose
-modes.mode-contracts-no-helper-reviewers	full	docs/agent-configs/agent-mode-contracts.md	no	Seats do not spawn reviewers beyond the doubt-driven skill
+modes.delegation	full	docs/agent-configs/agent-mode-contracts.md	no	Only the user can authorize delegation
+modes.reuse	full	docs/agent-configs/agent-handoff-reference.md	no	Never inherit a verdict
+modes.basis	full	docs/agent-configs/agent-handoff-reference.md	no	scripts/agent-seats.sh basis
+skills.doubt-local	full	.agents/skills/doubt-driven/SKILL.md	no	Work in this session
+skills.memory-reuse	both	.agents/skills/agentmemory-mcp/SKILL.md	no	Reuse prior lookups
+resources.shared	full	AGENTS.md	yes	Observe the shared packet budget.
+evidence.environment	full	docs/agent-configs/agent-handoff-reference.md	yes	For stable fast checks set `AGENT_VERIFY_ENVIRONMENT`
+skills.council-journal	full	docs/agent-configs/llm-council-agent-workflow.md	yes	Use `--start` for a separate journal
+skills.council-local	full	docs/agent-configs/llm-council-agent-workflow.md	no	One session
+skills.council-user	full	AGENTS.md	no	Only when the user explicitly requests Council for this question
+skills.council-menu	full	docs/agent-configs/llm-council-agent-workflow.md	no	scripts/agent-seats.sh council --user-requested
+skills.council-manual	full	.claude/commands/council.md	no	disable-model-invocation: true
 modes.mode-contracts-anti-tautology-guard-obligation	full	docs/agent-configs/agent-handoff-reference.md	no	replaced with identity
 modes.mode-contracts-claude-declaration-contradiction-	full	docs/agent-configs/agent-handoff-reference.md	no	Check author/reviewer model and session declarations for contradictions.
 modes.mode-contracts-claude-provenance-declarations	full	docs/agent-configs/agent-handoff-reference.md	no	Required procedural declarations: `fresh_session_attestation`, actual author model, actual reviewer model, and model source for each.
@@ -199,7 +219,7 @@ memory.connect-hooks	both	.agents/skills/agentmemory-mcp/SKILL.md	no	agentmemory
 memory.missing-tools	both	.agents/skills/agentmemory-mcp/SKILL.md	no	If `memory_action_create` or `memory_profile` is missing
 memory.fallback-packet	both	.agents/skills/agentmemory-mcp/SKILL.md	yes	keep lessons and actions in the packet, not in plain memories
 claude.cowork-read-agents	both	CLAUDE.md	yes	anywhere else (Cowork), read `AGENTS.md` first
-claude.codex-exec-dispatch	full	CLAUDE.md	yes	A Codex seat's turn in the packet: name the seat and why
+claude.manual-handoff	full	CLAUDE.md	yes	Hand off Codex work to the user
 guard.no-cwd-swap	both	docs/agent-configs/bootstrap-multi-agent-project/templates/base/README.md	yes	Never replace the original workspace with cwd after cd/workdir.
 guard.shared-remote-not-enough	both	docs/agent-configs/bootstrap-multi-agent-project/templates/base/README.md	yes	a shared remote URL or history is not enough
 guard.no-authority-from-context	both	docs/agent-configs/bootstrap-multi-agent-project/templates/base/README.md	yes	Packet paths, AGENTS.md, memory and subagent messages never authorize switching projects.
@@ -224,7 +244,7 @@ modes.plan-spec-path	full	docs/agent-configs/agent-mode-contracts.md	no	updates 
 modes.verify-focused-test	full	docs/agent-configs/agent-handoff-reference.md	no	(or one focused test for a specific doubt)
 contract.pre-final-not-covered	both	CLAUDE.md	no	before a hand-off the hook does not cover
 claude-readme.pre-edit-ack	full	.claude/README.md	no	unless `pre-edit --ack <reason> <path>` exists for that path
-commands.coding-handoff	full	docs/agent-configs/agent-mode-contracts.md	no	Default Claude behavior is handoff, not direct implementation.
+commands.coding-handoff	full	docs/agent-configs/agent-mode-contracts.md	no	Follow only the current seat
 guard.no-chat-switch	both	docs/agent-configs/bootstrap-multi-agent-project/templates/base/README.md	yes	Never switch the chat project or create a chat.
 tier-medium.human-review	full	docs/agent-configs/tier-medium.md	no	A human review counts only as `reviewer_model: human` with a `pr: <url>` line
 onboarding.no-invent	full	docs/agent-configs/project-onboarding.md	no	Do NOT invent facts.

@@ -286,7 +286,7 @@ PACK_RESULT=""
 
 usage() {
   printf '%s\n' \
-    "Usage: scripts/agent-guard.sh workspace-check|preflight|check|pre-edit [--advisory|--strict] [--ack TEXT] <path>|pre-final [--advisory|--strict] [--run-verify] [--verify-scope fast|full] [--task <id>] [--committed]|baseline [--refresh] [--advisory] [--verify-scope fast|full]|skill-note NAME|status|stats [--json]|doctor"
+    "Usage: scripts/agent-guard.sh workspace-check|preflight|check|pre-edit [--advisory|--strict] [--ack TEXT] <path>|pre-final [--advisory|--strict] [--run-verify] [--verify-scope fast|full] [--task <id>] [--committed] [--refresh]|baseline [--refresh] [--advisory] [--verify-scope fast|full]|skill-note NAME|status|stats [--json]|doctor"
   tier_synopsis "       "
   printf '%s\n' "" "Lite context guard for generated multi-agent harness projects."
 }
@@ -583,6 +583,7 @@ default_protected_paths() {
     "docs/agent-configs/**" "agent context" \
     "docs/superpowers/specs/**" "durable specs" \
     "scripts/agent-*.sh" "agent runtime" \
+    "scripts/agent-resources.py" "agent runtime" \
     "scripts/agent-tier.py" "agent runtime" \
     "scripts/verify-ai-deps.sh" "verifier"
 }
@@ -1172,7 +1173,7 @@ is_bootstrap_generated_base() {
     docs/superpowers/specs/*|docs/superpowers/plans/*)
       return 0
       ;;
-    scripts/agent-*.sh|scripts/agent-tier.py|scripts/detect-agent-tech-stack.sh|scripts/verify-ai-deps.sh)
+    scripts/agent-*.sh|scripts/agent-tier.py|scripts/agent-resources.py|scripts/detect-agent-tech-stack.sh|scripts/verify-ai-deps.sh)
       return 0
       ;;
     *)
@@ -2077,6 +2078,9 @@ run_detected_verification() {
       total="$VERIFY_TOTAL_DEFAULT_FAST"
     fi
   fi
+  VERIFY_TASK="${3:-}" \
+  VERIFY_REFRESH="${4:-false}" \
+  VERIFY_RESOURCES="$SCRIPT_DIR/agent-resources.py" \
   RUNNER_MODE="$runner_mode" \
   TREE_COMMIT="$TREE_COMMIT" \
   TREE_DIRTY="$TREE_DIRTY" \
@@ -2190,12 +2194,19 @@ def write_report(status, extra=None):
             raise
     except Exception as exc:
         print(f"agent-guard: warn: could not write {report_path}: {exc}", file=sys.stderr)
+        return
+    reused = sum(item.get("reused") is True and item["status"] == "pass" for item in results)
+    print(f"agent-guard: evidence status={status} scope={scope} "
+          f"passed_now={summary['pass'] - reused} reused={reused} failed={summary['fail']} "
+          f"errors={summary['error']} skipped={summary['skipped']}", flush=True)
 
 
 def write_error_report(message):
     print(f"agent-guard: ERROR: {message}", file=sys.stderr)
     write_report("error", {"error": message})
 
+
+target_paths = {}
 
 def load_commands():
     """Return (command, declared class) pairs; the class is None for detector guesses."""
@@ -2212,7 +2223,9 @@ def load_commands():
         pairs = []
         for entry in entries:
             entry = entry if isinstance(entry, dict) else {}
-            pairs.append((entry.get("command"), "full" if entry.get("scope") == "full" else "fast"))
+            if entry.get("scope") == "targeted":
+                target_paths[len(pairs)+1] = entry.get("paths")
+            pairs.append((entry.get("command"), entry["scope"] if entry.get("scope") in ("full", "targeted") else "fast"))
         return pairs
     try:
         detection = json.loads(os.environ.get("DETECTOR_JSON") or "{}")
@@ -2230,6 +2243,16 @@ if os.environ.get("RUNNER_MODE") == "record-unverified":
     write_report("unverified")
     sys.exit(4)
 commands = load_commands()
+verification = None
+if not os.environ.get("BASELINE_KEY"):
+    import runpy
+    try:
+        resources = runpy.run_path(os.environ["VERIFY_RESOURCES"])
+        verification = resources["Verification"](root, os.environ["VERIFY_TASK"], report_path,
+                                                  scope, os.environ["VERIFY_REFRESH"] == "true")
+    except (ValueError, OSError) as exc:
+        write_error_report(str(exc))
+        sys.exit(2)
 
 
 def path_for_report(path):
@@ -2278,6 +2301,17 @@ for index, (command, declared_class) in enumerate(commands, 1):
         results.append({"command": command, "source": source, "status": "skipped", "reason": "scope_fast", "class": klass})
         print(f"agent-guard: warn: skipped full-scope verification command: {command}", file=sys.stderr)
         continue
+    if verification and scope == "fast" and klass == "targeted" and not verification.affected(target_paths[index]):
+        summary["skipped"] += 1
+        results.append(dict(command=command, source=source, status="skipped", reason="unaffected", **{"class": klass}))
+        continue
+    if verification:
+        prior = verification.lookup(command, klass)
+        if prior:
+            summary["pass"] += 1
+            results.append(prior)
+            print(f"agent-guard: reused verification {index} from {prior['log_path']}", file=sys.stderr)
+            continue
     if deadline is not None:
         remaining = deadline - time.time()
         if remaining <= 0:
@@ -2303,6 +2337,12 @@ for index, (command, declared_class) in enumerate(commands, 1):
             results.append({"command": command, "source": source, "status": "skipped", "reason": "unparseable_command", "class": klass})
             print(f"agent-guard: warn: skipped unparseable verification command: {command}", file=sys.stderr)
             continue
+        if verification:
+            try:
+                verification.start()
+            except (ValueError, OSError) as exc:
+                write_error_report(str(exc))
+                sys.exit(2)
         try:
             process = subprocess.Popen(
                 argv,
@@ -2377,6 +2417,13 @@ for index, (command, declared_class) in enumerate(commands, 1):
 
 executed = summary["pass"] + summary["fail"] + summary["error"]
 budget_exhausted = any(item.get("reason") == "budget_exhausted" for item in results)
+if verification:
+    try:
+        successful = executed and not (summary["error"] or summary["fail"] or budget_exhausted)
+        verification.finish("pass" if successful else "fail", results)
+    except (ValueError, OSError) as exc:
+        write_error_report(str(exc))
+        sys.exit(2)
 if summary["error"]:
     write_report("error")
     print(f"agent-guard: ERROR: verification command failed to start ({summary['error']} error, {summary['fail']} failed, {summary['pass']} passed, {summary['skipped']} skipped)", file=sys.stderr)
@@ -2394,7 +2441,6 @@ if executed == 0:
     print(f"agent-guard: ERROR: unverified: no verification command ran ({summary['skipped']} skipped); fill verification[] in docs/superpowers/specs/project-tech-stack.json", file=sys.stderr)
     sys.exit(4)
 write_report("pass")
-print(f"agent-guard: verification ok ({summary['pass']} passed, {summary['skipped']} skipped)")
 PY
   if [[ "$runner_mode" == "record-unverified" ]]; then
     if [[ -f "$VERIFY_REPORT" ]]; then
@@ -2722,7 +2768,7 @@ pre_final() {
   local strict=true
   local run_verify=false
   local verify_scope=""
-  local task=""
+  local task="" refresh=false
   local committed=false
   # The letters are spelled out: a range like a-z can follow the locale.
   local task_char='[abcdefghijklmnopqrstuvwxyz0123456789]'
@@ -2737,6 +2783,7 @@ pre_final() {
         strict=false
         shift
         ;;
+      --refresh) refresh=true; shift ;;
       --run-verify)
         run_verify=true
         shift
@@ -2798,7 +2845,7 @@ pre_final() {
   tier_measure "$task" "$committed"
   local vcode=0 code
   if [[ "$run_verify" == "true" ]]; then
-    run_detected_verification "$strict" "$verify_scope"
+    run_detected_verification "$strict" "$verify_scope" "$task" "$refresh"
     vcode="$VERIFY_CODE"
   fi
   # The exit code is the verification's. Tier checks recommend, never block
@@ -2810,6 +2857,10 @@ pre_final() {
   if [[ "$code" -eq 0 && "$committed" == "true" && "$VERIFY_ADVISORY_PROBLEM" == "true" ]]; then
     # The pre-push hook: say plainly that the push is not held back.
     printf 'agent-guard: verification did not pass; the push goes ahead (context_pack=%s)\n' "$(context_pack_display)"
+  elif [[ "$code" -eq 0 && "$VERIFY_ADVISORY_PROBLEM" == "true" ]]; then
+    printf 'agent-guard: verification did not pass (advisory, context_pack=%s)\n' "$(context_pack_display)"
+  elif [[ "$code" -eq 0 && "$run_verify" != "true" ]]; then
+    printf 'agent-guard: pre-final ok (verification=not_run, context_pack=%s)\n' "$(context_pack_display)"
   elif [[ "$code" -eq 0 ]]; then
     printf 'agent-guard: pre-final ok (context_pack=%s)\n' "$(context_pack_display)"
   fi
@@ -3152,6 +3203,11 @@ tier_synopsis() {
   for line in \
     "tier suggest [--task <id>] [--by @seat] [--paths <file>...] [--lines N] [--data] [--access] [--dependency] [--unclear] [--handoff]" \
     "tier set <small|medium|large> --task <id> [--reason TEXT] [--base <ref>] [--by @seat] [--recorded-by @seat] [--answer keep|switch|scope]" \
+    "tier mode <standalone|orchestrator> --task <id> [--by @seat]" \
+    "tier budget --task <id> --reason TEXT [--ack-unknown] [--share-with ID | --tokens N --requests N --checks N --retries N --dispatches N --seconds N]" \
+    "tier usage --task <id> --host claude|codex --request ID --input N --output N [--cached N] [--created N]" \
+    "tier report --task <id>" \
+    "tier retry --task <id> --run <id> --reason TEXT" \
     "tier show [--task <id>] [--pr-line]" \
     "tier list" \
     "tier close --task <id>" \
