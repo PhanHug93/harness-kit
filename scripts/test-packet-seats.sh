@@ -45,18 +45,20 @@ project_sum="$(shasum -a 256 <"$target/docs/agent-configs/seats.json")"
 # 1 The first tier set copies the roster and prints the tier's seats; later sets add nothing.
 run scripts/agent-guard.sh tier set medium --task p1 --by @spec
 [[ "$rc" -eq 0 ]] || fail "tier set (rc=$rc): $err"
-has "$out" "Seats for medium: @spec claude → @build codex (gpt-5.6-luna) → @verify codex (gpt-6-astra)" "tier set seat line"
+has "$out" "Seats for medium: @spec claude → @build codex (gpt-6.3-astra) → @verify codex (gpt-6.3-astra)" "tier set seat line"
 has "$out" "@build codes on codex; the user can move it: scripts/agent-seats.sh set build --host claude --task p1 --reason" "tier set names how to move @build"
 [[ "$(field "$packet/p1/seats.json" 'd["schema"], len(d["history"]), d["history"][0]["change"], d["history"][0]["by"]')" == \
   "('agent-packet-seats/v1', 1, 'snapshot', '@spec')" ]] || fail "first tier set snapshot: $(cat "$packet/p1/seats.json")"
 run scripts/agent-guard.sh tier set large --task p1 --by @spec
-has "$out" "Seats for large: @spec claude → @gate codex (gpt-6-astra)" "second tier set seat line"
+has "$out" "Seats for large: @spec claude → @gate codex (gpt-6.3-astra)" "second tier set seat line"
+run scripts/agent-guard.sh tier mode standalone --task p1
+[[ "$rc" -eq 0 ]] || fail "select standalone before seat work"
 [[ "$(field "$packet/p1/seats.json" 'len(d["history"])')" == 1 ]] || fail "a second tier set added a snapshot"
 
 # 2 show groups the seats by host.
 seats show --task p1
 has "$out" "- Claude: @spec @audit" "show Claude seats"
-has "$out" "- Codex: @gate (gpt-6-astra ultra) @build (gpt-5.6-luna xhigh) @verify (gpt-6-astra ultra)" "show Codex seats"
+has "$out" "- Codex: @gate (gpt-6.3-astra xhigh) @build (gpt-6.3-astra xhigh) @verify (gpt-6.3-astra xhigh)" "show Codex seats"
 has "$out" "Seats for large:" "show tier line"
 has "$out" "Changes: 0" "show change count"
 
@@ -80,7 +82,7 @@ seats set build --host codex --model gpt-5.6-luna --effort xhigh --task p1 --rea
 # 5 codex: a seat keeps its Codex occupant, else takes its project one on Codex, else @verify's.
 seats use codex --task p1 --reason "all on Codex"
 [[ "$(field "$packet/p1/seats.json" 'd["seats"]["spec"]["model"], d["seats"]["build"]["model"], d["seats"]["gate"]["model"], d["seats"]["audit"]["model"]')" == \
-  "('gpt-6-astra', 'gpt-5.6-luna', 'gpt-6-astra', 'gpt-6-astra')" ]] || fail "use codex result: $(cat "$packet/p1/seats.json")"
+  "('gpt-6.3-astra', 'gpt-5.6-luna', 'gpt-6.3-astra', 'gpt-6.3-astra')" ]] || fail "use codex result: $(cat "$packet/p1/seats.json")"
 
 # 6 check: ok, or STOP with the way out.
 seats check spec --host claude --task p1
@@ -111,11 +113,19 @@ seats history --task p1
 [[ "$(sed -n '1p' <<<"$out")" == *"snapshot: first tier set"* && "$(sed -n '4p' <<<"$out")" == *"preset codex: all on Codex"* ]] ||
   fail "history order: $out"
 
-# 9 codex refuses when the project has no Codex reviewer to lend.
-mkdir -p "$packet/p2"
-seats use claude --task p2 --reason r
+# 9 A project model change leaves the packet's model, effort and history intact.
 cp "$target/docs/agent-configs/seats.json" "$TMP_ROOT/project-seats.json"
 cp "$target/AGENTS.md" "$TMP_ROOT/agents.md"
+seats set build --host codex --model gpt-6-astra --effort ultra
+[[ "$rc" -eq 0 ]] || fail "change project build model: $err"
+seats resolve build --task p1
+[[ "$rc" -eq 0 && "$(sed -n '5p;6p' <<<"$out" | tr '\n' ' ')" == "gpt-5.6-luna xhigh " ]] ||
+  fail "project defaults overrode the packet's build model or effort: $out"
+cmp -s "$TMP_ROOT/p1.json" "$packet/p1/seats.json" || fail "a project model change rewrote the packet"
+
+# 9b codex refuses when the project has no Codex reviewer to lend.
+mkdir -p "$packet/p2"
+seats use claude --task p2 --reason r
 seats set gate --host claude
 seats set verify --host claude
 seats use codex --task p2 --reason r
@@ -130,14 +140,14 @@ printf '{"status": "open", "phase": "analysis"}\n' >"$packet/old/state.json"
 seats show --task old
 has "$out" "follows the project roster" "old packet show"
 seats resolve gate --task old
-[[ "$(sed -n '4p;5p' <<<"$out" | tr '\n' ' ')" == "codex gpt-6-astra " ]] || fail "old packet resolve: $out"
+[[ "$(sed -n '4p;5p' <<<"$out" | tr '\n' ' ')" == "codex gpt-6.3-astra " ]] || fail "old packet resolve: $out"
 rm -rf "$packet/old"
 # 10b A task with no packet yet (what /spec <id> starts) follows the project roster; reads create nothing.
 seats check spec --host claude --task brand-new
 [[ "$rc" -eq 0 && "$out" == "ok: @spec sits on claude for the project roster"* ]] ||
   fail "check on a task with no packet yet (rc=$rc): $out $err"
 seats resolve gate --task brand-new
-[[ "$rc" -eq 0 && "$(sed -n '4p;5p' <<<"$out" | tr '\n' ' ')" == "codex gpt-6-astra " ]] ||
+[[ "$rc" -eq 0 && "$(sed -n '4p;5p' <<<"$out" | tr '\n' ' ')" == "codex gpt-6.3-astra " ]] ||
   fail "resolve on a task with no packet yet (rc=$rc): $out $err"
 [[ ! -e "$packet/brand-new" ]] || fail "a read on a new task must not create its packet"
 
@@ -174,7 +184,7 @@ fi
 launch @gate --task p1 x
 run .codex/codex-mode.sh status
 has "$out" "Locked packet: p1" "status names the locked packet"
-seats set verify --host codex --model gpt-5.6-luna --effort xhigh --task p1 --reason "same model"
+seats set gate --host codex --model gpt-5.6-luna --effort xhigh --task p1 --reason "different gate"
 launch @build --task p1 x
 grep -qF "model_overlap=verify" "$codex_args" || fail "the overlap fact must come from the packet: $(cat "$codex_args")"
 seats use project --task p1 --reason "the project roster"
@@ -258,7 +268,7 @@ rm -rf "$packet/p7"
 mkdir -p "$packet/p4"
 seats use codex --task p4 --reason "Codex leads"
 run scripts/agent-guard.sh tier set small --task p4
-has "$out" "Seats for small: @spec codex (gpt-6-astra) → @build codex (gpt-5.6-luna), which plans, builds and verifies" "small seat line"
+has "$out" "Seats for small: @spec codex (gpt-6.3-astra) → @build codex (gpt-6.3-astra), which plans, builds and verifies" "small seat line"
 [[ "$(field "$packet/p4/state.json" 'd["owner"]')" == codex ]] || fail "the state owner must follow the packet's @spec"
 
 # 13 tier close prints the final arrangement; a closed packet's seats no longer change.
@@ -296,7 +306,7 @@ printf 'text from the caller\n' >"$TMP_ROOT/stdin.txt"
 exec_launch() {  # exec_launch <launcher args...>: stdin is a file with text
   rm -f "$codex_args" "$TMP_ROOT/codex.stdin"
   rc=0
-  (cd "$target" && env -u CODEX_HARNESS_SESSION -u AGENT_WORKSPACE_CONTEXT -u AGENT_HOST_SESSION_ID \
+  (cd "$target" && env -u CODEX_HARNESS_SESSION -u CODEX_THREAD_ID -u AGENT_WORKSPACE_CONTEXT -u AGENT_HOST_SESSION_ID \
     STUB_RC="${STUB_RC:-0}" PATH="$execbin:$PATH" .codex/codex-mode.sh "$@") \
     >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" <"$TMP_ROOT/stdin.txt" || rc=$?
   out="$(cat "$TMP_ROOT/out")"

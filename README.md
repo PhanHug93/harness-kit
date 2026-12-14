@@ -1,36 +1,37 @@
 # Harness Kit
 
-Harness Kit is a portable, self-testing multi-agent harness kit for adding a
-predictable AI-assisted workflow to an existing project. It writes local
-instructions, agent seats, onboarding helpers and checks into your project. It
-does not change your application code.
+Use this multi-agent harness kit to coordinate Claude Code and Codex in
+an existing Git project. It adds local instructions, task records and
+verification commands and leaves your application code unchanged.
 
 Current release: [`2026.12.03.1`](agent-bootstrap/VERSION)
 
+> This README describes the source checkout. The [unreleased changes](CHANGELOG.md#unreleased)
+> include packet modes, mid-turn controls and new seat defaults. The pinned
+> installer below installs the published release. To try this checkout, use
+> [a fresh test project](#try-this-checkout) with the `full` preset.
+
 ## What you get
 
-- `AGENTS.md` and `CLAUDE.md` that tell agents how to work in this project:
-  what to read first, which checks to run, and the Git rules.
-- Seats: each step of a task has an owner. `@spec` writes the spec, `@gate`
-  checks it is ready, `@build` codes, `@verify` reviews the result, `@audit`
-  cross-reviews, and you (`@owner`) decide.
-- A tier for each change, so a one-file fix does not go through every seat.
-- Checks before hand-off: `scripts/agent-guard.sh pre-final --run-verify` runs
-  the project's fast tests and says plainly when nothing could run.
-- Shared memory across sessions and agents with agentmemory (Claude Code and
-  Codex).
-- Everything stays on your machine: the harness files are not pushed; only
-  specs and a short journal of finished work are.
+A **packet** is the local record of one change in `.agents/tasks/<id>/`.
+It carries the request, decisions, current owner and evidence across sessions.
+Three choices determine how work proceeds.
 
-Example: you ask Claude to "add Momo payment". The kit suggests the `large`
-tier because the change touches `app/payment/`. Claude writes the spec, Codex
-checks it and codes it, a fresh Codex session reviews it, Claude cross-reviews,
-and you close the task.
+| Choice | What it controls |
+| --- | --- |
+| [Tier](#pick-a-tier-for-each-change) | Which reviews the change needs. |
+| [Mode](#select-a-packet-mode) | Whether you open each session or a coordinator calls the assigned Codex seats. |
+| [Seats](#seats) | Which host and model handle each step. You own the final decision. |
 
-This is a coordination protocol, not an autonomous agent runner. You open each
-host session; the kit does not launch one AI host from another. Coding starts
-after `@gate` records that the spec is ready, but that is an agreement, not a
-lock: no script stops `@build` from starting early.
+For example, adding a payment flow calls for a large packet. You can keep
+one Claude Code conversation open to coordinate the work. Claude writes
+the spec, then calls the assigned Codex CLI seats one at a time for the
+technical gate, implementation and verification. A fresh Claude session
+cross-reviews the result. You decide whether to close the packet.
+
+**Start here** · [Install manually](#set-up-by-hand) · [Install with an agent](#set-up-with-an-agent)
+· [Resume a packet](#continue-a-packet) · [Ask for a council](#ask-for-a-council)
+· [Check app and CLI setup](#open-a-project-directly)
 
 ## Requirements
 
@@ -119,6 +120,21 @@ With the optional shell helpers, `agent-memory-update` and
 the
 [reference](docs/agent-configs/bootstrap-multi-agent-project/README.md#home-install-and-shell-helpers).
 
+### Try this checkout
+
+To try unreleased changes, point the local installer at this repository
+from a fresh Git project. The installer reuses any cached bundle with the
+same version, even with `--source-dir`.
+
+```bash
+kit=/absolute/path/to/harness-kit
+cd /path/to/fresh-test-project
+bash "$kit/agent-bootstrap/harness-kit-one-shot.sh" --source-dir "$kit" --workflow full
+```
+
+Run the packet commands below in the generated project. Review its
+[hooks](#open-a-project-directly) before relying on them.
+
 ## Set up with an agent
 
 Paste this to Claude Code or Codex in the project:
@@ -192,138 +208,311 @@ The summary has at most 12 lines and ends with
 `1` refused or failed, `2` usage error. The full report is
 `.tools/agent-state/upgrades/<STAMP>/report.json` (`--json` prints it).
 
-For each open item the summary prints the exact command to run:
+Choose the applicable action for each open item. The summary supplies
+the actual path, ID or timestamp for these examples.
 
 ```bash
-scripts/harness-kit.sh --resolved <path> --reason "<why>"  # keep your file
-scripts/harness-kit.sh --take-kit <path>    # take the kit's file; yours is backed up
-scripts/harness-kit.sh --keep-local <path>  # pin your file; later runs leave it alone
-scripts/harness-kit.sh --accept <id>        # apply a pending migration
-scripts/harness-kit.sh --decline <id>       # skip it until its facts change
-scripts/harness-kit.sh --rollback <STAMP>   # undo the run recorded as STAMP
+scripts/harness-kit.sh --resolved "<path>" --reason "<why>"  # keep your file
+scripts/harness-kit.sh --take-kit "<path>"    # back up your file and use the kit version
+scripts/harness-kit.sh --keep-local "<path>"  # pin your file across future updates
+scripts/harness-kit.sh --accept "<id>"        # apply a pending migration
+scripts/harness-kit.sh --decline "<id>"       # skip it until its facts change
+scripts/harness-kit.sh --rollback "<STAMP>"   # undo the recorded run
 ```
 
 Other options: `--reset` (the kit's version wins for every kit file, with
 backups), `--knowledge` (what the kit knows about the project),
 `--project-verify` (also run the project's fast tests), `--skip-verify`.
 
+## Pick a tier for each change
+
+Work in the generated project. The agent gathers facts and suggests a tier.
+You confirm the tier first. For a new medium or large packet the agent then
+asks you to choose a mode.
+
+| Tier | Review path | Mode |
+| --- | --- | --- |
+| Small | One agent implements and checks the change, then PR review | Standalone |
+| Medium | Short `task.md`, implementation, then fresh `@verify` or documented human PR review | Ask |
+| Large | `@spec` → `@gate` → `@build` → `@verify` → `@audit` → your decision | Ask |
+
+For example, a planned 80-line settings screen change can qualify as medium.
+
+```bash
+scripts/agent-guard.sh tier suggest --task settings-screen --lines 80 --paths app/settings/SettingsView.swift
+# After you confirm medium
+scripts/agent-guard.sh tier set medium --task settings-screen
+```
+
+The first `tier set` copies the project roster into the packet. A later
+change to the project defaults leaves that assignment in place.
+
+### Select a packet mode
+
+At `mode: pending`, wait for the user's choice. Record **one** of the
+following in the conversation that will handle the packet.
+
+| Mode | Command | Next step |
+| --- | --- | --- |
+| Standalone | `scripts/agent-guard.sh tier mode standalone --task settings-screen` | You open each assigned session. |
+| Orchestrator | `scripts/agent-guard.sh tier mode orchestrator --task settings-screen` | One Claude Code or direct Codex conversation coordinates the packet. |
+
+Older packets without a mode use standalone. Confirming the same tier
+keeps the choice. Switching to a different medium or large tier asks again.
+
+In orchestrator mode the coordinator checks the current owner and phase.
+For example, **only after** the packet enters implementation with Codex
+assigned to `@build`, the coordinator runs the following commands.
+
+```bash
+.codex/codex-mode.sh @build --task settings-screen --exec
+scripts/agent-guard.sh tier report --task settings-screen
+```
+
+The launcher checks the coordinating session, task, seat, model and effort.
+Large builds require a consistent `@gate` approval. The coordinator waits
+for the result and stops at a failure, missing evidence or owner decision.
+It cannot retry the same seat in the same revision without an explicit
+[retry decision](docs/agent-configs/bootstrap-multi-agent-project/README.md#packet-coordination).
+
+The report lists each Codex call, elapsed time, exit status, review result
+and evidence paths. Token totals cover Codex workers that supplied usage.
+Check the coverage count. Cached inputs are already included in input tokens.
+A separate budget line combines these counters with usage recorded for
+Claude, Codex and the coordinator. Missing readings stay unknown.
+
+### Control packet costs
+
+Choose limits with the user. These example values apply across sessions.
+A related packet can share the same limits and previously recorded costs.
+
+```bash
+scripts/agent-guard.sh tier budget --task settings-screen --tokens 300000 --dispatches 3 --checks 4 --reason "Owner selected a cap"
+scripts/agent-guard.sh tier budget --task settings-fix --share-with settings-screen --reason "Same scope"
+scripts/agent-guard.sh tier report --task settings-screen
+```
+
+A paused budget stops the next managed dispatch or fresh packet check.
+Ask before raising a limit. Use [the accounting guide](docs/agent-configs/bootstrap-multi-agent-project/README.md#packet-budgets)
+for direct sessions, missing usage and limits of enforcement.
+
+### Change a request during a turn
+
+Every coordinator and seat pauses at the next safe point and asks what to
+do with the new input. If the hook blocks the message, resend the request
+with one of these prefixes. The kit keeps no copy of the blocked text.
+
+| Choice | What happens |
+| --- | --- |
+| `MERGE:` or `GỘP:` | Add the new requirement and reassess the tier and affected evidence. |
+| `REPLACE:` or `NẠP CHỒNG:` | Stop the old scope safely, preserve work and evidence, confirm the new scope and tier, then select the mode before dispatch. |
+
+Covered tools and dispatches wait for the decision. An already running
+command can finish. Replacing scope leaves earlier messages in the
+conversation. A message queued until after the previous turn ends can
+arrive as a new request. See [mid-turn input](docs/agent-configs/bootstrap-multi-agent-project/README.md#mid-turn-input)
+for hook coverage and recovery.
+
+### How the kit suggests a tier
+
+- **Large** covers sensitive paths such as `auth`, `payment`, `migrations/`,
+  `.env` or `Dockerfile`, stored or transmitted data, access changes,
+  handoff to another coding agent (`--handoff`), more than 15 files or
+  more than 500 changed lines.
+- **Medium** covers more than 3 files or 60 changed lines, a dependency
+  change, unclear scope, or a binary outside the image, font, audio,
+  video and PDF categories.
+- **Small** covers the remaining changes. Tests, lock files and generated
+  files are excluded from size counts. Pure moves count toward medium only.
+
+In `docs/superpowers/specs/project-tech-stack.json`, set `risk_paths` for
+project-specific risks and `tier_base` for a nondefault starting branch
+such as `origin/develop`. See [tier measurement](docs/agent-configs/bootstrap-multi-agent-project/README.md#tier-measurement).
+
+Tier suggestions are advisory. A lower selection needs a reason. When the
+change grows, pre-final, Claude Stop and the optional pre-push hook suggest
+raising the tier or splitting the work. The coordinated launcher separately
+checks whether the current seat may run.
+
+```bash
+scripts/agent-guard.sh tier show --task settings-screen --pr-line  # copy into the PR
+scripts/agent-guard.sh tier list                                   # open packets
+scripts/agent-guard.sh tier close --task settings-screen           # only when you say done
+scripts/agent-guard.sh tier stats --since 2026-10-23               # local tier history
+```
+
 ## Seats
 
-Seats describe the work; who sits in each seat is your configuration.
+The full preset starts with these assignments for new projects.
 
-| Seat | Default occupant | Fallback |
-| --- | --- | --- |
-| `@spec` | Claude | host-controlled |
-| `@gate` | Codex `gpt-6-astra` @ `ultra` | `gpt-5.6-terra` @ `xhigh` |
-| `@build` | Codex `gpt-5.6-luna` @ `xhigh` | `gpt-5.6-terra` @ `xhigh` |
-| `@verify` | Codex `gpt-6-astra` @ `ultra` | `gpt-5.6-terra` @ `xhigh` |
-| `@audit` | Claude | host-controlled |
-| `@owner` | You | — |
+| Seat | Responsibility | Default host and model | Effort |
+| --- | --- | --- | --- |
+| `@spec` | Define the request and acceptance criteria | Claude Opus 5.5 | `xhigh` |
+| `@gate` | Check the spec and write the plan | Codex `gpt-6.3-astra` | `xhigh` |
+| `@build` | Implement and verify the change | Codex `gpt-6.3-astra` | `xhigh` |
+| `@verify` | Independently review the diff and build evidence | Codex `gpt-6.3-astra` | `xhigh` |
+| `@audit` | Cross-check coverage, decisions and unresolved risks | Claude Opus 5.5 | `xhigh` |
+| `@owner` | Resolve open questions and close the task | You | — |
+
+Claude Code offers `/spec`, `/gate`, `/build`, `/verify` and `/audit`.
+Each requests `claude-opus-5-5`. If you assign `@build` to Claude, `/build`
+requests `medium` effort. The other commands request `xhigh`.
+
+The default Codex seats share a model. Use a fresh session for independent
+review. The configured fallback is `gpt-5.6-terra` at `xhigh`. Coordinated
+calls require the assigned model and effort.
+
+### Configure seats
+
+Project defaults live in `docs/agent-configs/seats.json`. The wizard and
+`set` update the roster in `AGENTS.md`. To inspect or change those defaults,
+run the relevant command.
 
 ```bash
 scripts/agent-seats.sh show
 scripts/agent-seats.sh wizard
-scripts/agent-seats.sh set gate --host codex --model gpt-6-astra --effort ultra
+scripts/agent-seats.sh set gate --host codex --model gpt-6.3-astra --effort xhigh
 ```
 
-Assignments live in `docs/agent-configs/seats.json`; `set` and `wizard` update
-the roster in `AGENTS.md`. `.codex/codex-mode.sh` launches the Codex seats;
-with `--exec` it runs one without a terminal, which is how Claude hands a
-Codex seat its turn.
-In full flow it lets a seat write its packet (`.agents/tasks/`) and the
-guard's state (`.agents/state/`); Codex keeps the rest of `.agents/`
-read-only.
-In Claude Code, `/spec`, `/gate`, `/build`, `/verify` and `/audit` open a seat
-(they replace `/planning`, `/coding` and `/reviewing`). `@gate` checks the
-spec and writes the plan; only a gap in the spec goes back to `@spec`.
-
-A task can arrange its own seats, for example all on Claude for one packet:
+For a change limited to one packet, include its ID and record your reason.
 
 ```bash
-scripts/agent-seats.sh show --task fix-logout
-scripts/agent-seats.sh use claude --task fix-logout --reason "Codex is busy this week"
-scripts/agent-seats.sh history --task fix-logout
+scripts/agent-seats.sh show --task settings-screen
+scripts/agent-seats.sh use claude --task settings-screen --reason "Codex is busy this week"
+scripts/agent-seats.sh history --task settings-screen
 ```
 
-The first `tier set` copies the project roster into the packet; each change
-keeps the user's words, and both launchers follow the packet.
+### Open a project directly
 
-## Pick a tier for each change
+For local Claude Code and Codex app or CLI sessions, review the project
+hooks in Codex Settings > Hooks or CLI `/hooks` and in Claude Code `/hooks`.
+Reopen the session after changes. The full preset supplies packet guidance
+on startup. When several packets are open, choose one explicitly.
 
-| Tier | Flow | Example |
+The full preset disables native Codex subagents. In standalone mode,
+Claude Code asks before each foreground agent and blocks nested, resumed
+and background delegation through `Agent` or `Task`. Every coordinator
+must use the packet launcher for Codex seats and avoid native subagents.
+
+If a direct Codex session cannot write its packet, stop and report the
+blocked handoff. The full-flow launcher requests write access to
+`.agents/tasks/` and `.agents/state/`. See [direct sessions and trust](docs/agent-configs/bootstrap-multi-agent-project/README.md#direct-sessions-and-trust)
+for setup, manual handoff and sandbox limits.
+
+### Continue a packet
+
+```bash
+scripts/agent-guard.sh tier show --task settings-screen
+scripts/agent-seats.sh handoff verify --task settings-screen
+```
+
+Start with `state.json`, owner decisions and the latest relevant attempts.
+The handoff command points to files and lines. Reuse the approved plan and
+unchanged evidence. Check the actual diff and form your own verdict.
+For coordinated `@gate`, `@verify` and `@audit` calls, the launcher requires
+a fresh review attempt with a verdict. A completed review can still report
+blocking findings.
+
+## Ask for a council
+
+**Only you can request a council.** Use `/council` in Claude Code or
+explicitly ask Claude or Codex for a council on a specific question.
+An ordinary review, a large tier, disagreement or a serious risk leaves
+the decision with the current seat. A prior request covers only that
+question and its agreed rounds. Starting another council requires a new request.
+
+In a full project, use the same terminal command with Claude Code or
+Codex. Choose by number or type an option. From this source checkout,
+use `agent-bootstrap/agent-seats.sh` in place of `scripts/agent-seats.sh`.
+
+```bash
+scripts/agent-seats.sh council --wizard
+```
+
+After your explicit request, either agent can use
+`council --user-requested --menu` for missing choices. It can then pass
+your answer as one quoted string. The flag declares your request for
+that invocation only.
+
+```bash
+scripts/agent-seats.sh council --user-requested --task timer-sync \
+  --question "Can a reconnect save a workout twice?" \
+  --answer "1 | Kotlin Coroutines | normal | 2 | 1"
+```
+
+The five fields select the panel, specialty, level, round limit and session
+format. In this example all three seniors specialize in Kotlin Coroutines.
+One proposes a design, one seeks a counterexample and one assesses evidence.
+A hybrid panel instead covers scope, architecture, regressions and tests.
+
+| Suggested level | Signal | Maximum rounds |
 | --- | --- | --- |
-| small | one agent, pre-final, PR review | fix the misaligned Log out button (1 file) |
-| medium | one agent writes `task.md` and codes, then a fresh `@verify` or your PR review | "make the app faster": the files are not known yet |
-| large | the full cycle: `@spec`, `@gate`, `@build`, `@verify`, `@audit` | add Momo payment (touches `app/payment/`) |
+| Light | Reversible local change | 1 · collect positions |
+| Normal | Disputed choice or several affected components | 2 · revisit the disputed point with a counterexample |
+| Heavy | Hard to undo or potential data loss | 3 · check new evidence only |
 
-The agent collects facts, a script suggests, and you confirm:
+The default command previews the plan. Add `--start` to open a separate
+local review, with or without a packet, including after the packet closes.
+Use `--id` to collect contributions, resolve disagreement and record
+[the final report](docs/agent-configs/bootstrap-multi-agent-project/README.md#council-journal).
+The CLI does not call models. Use one session by default. Separate reviewers
+require their own approval. Retain minority objections and report gaps.
 
-```bash
-scripts/agent-guard.sh tier suggest --task fix-logout --paths app/settings/SettingsView.swift
-scripts/agent-guard.sh tier set small --task fix-logout      # after you say yes
-scripts/agent-guard.sh tier show --task fix-logout --pr-line # one line for the PR body
-scripts/agent-guard.sh tier list                             # packets not closed yet
-scripts/agent-guard.sh tier close --task fix-logout          # when you say done
-scripts/agent-guard.sh tier stats --since 2026-10-23         # how tiers worked out
-```
-
-- **Large:** a risky path or name (`auth`, `payment`, `migrations/`, `.env`,
-  `Dockerfile`), stored or sent data, who may do what, two agents sharing the
-  task (`--handoff`), or more than 15 files or 500 changed lines.
-- **Medium:** more than 3 files or 60 changed lines, a new or upgraded
-  library, or a binary that is not an image, font, audio, video or PDF. Tests,
-  lock files and generated files are not counted; files that only moved count
-  toward medium, never large.
-- **Small:** everything else.
-
-Add your own risky paths as `risk_paths` in
-`docs/superpowers/specs/project-tech-stack.json` (yours; updates keep it).
-If your work branches start from a branch that is not the repository's
-default one (git-flow's `develop`), name it once in the same file:
-`"tier_base": "origin/develop"`. The size check then counts from that
-branch, for every task and when no task is open.
-
-Tiers recommend; they never block. When the real change grows above its tier,
-pre-final, the Claude Code Stop hook and the optional pre-push hook say so and
-name the next step: raise the tier or split the change. A lower tier than
-suggested needs a reason, which shows in the PR line. Tier records stay on
-your machine, so paste the `--pr-line` output into the PR description. How
-the change is measured on each branch is in the
-[reference](docs/agent-configs/bootstrap-multi-agent-project/README.md#tier-measurement).
+The current seat keeps ownership. A council request neither authorizes
+additional agents nor counts as independent verification or cross-review.
 
 ## Checks before hand-off
 
-```bash
-scripts/agent-guard.sh preflight
-scripts/agent-guard.sh pre-final --run-verify
-```
+Run `scripts/agent-guard.sh preflight` at startup. The seat that changed
+code owns verification. Check the latest report before starting another run.
 
-`pre-final --run-verify` runs the fast commands listed under `verification[]`
-in `docs/superpowers/specs/project-tech-stack.json`. When no command could
-run, the result is `unverified`, which is never a pass. Before a release or a
-risky PR, add `--verify-scope full` after checking the heavier commands.
+Both presets generate `.agents/skills/harness-verification/SKILL.md` for
+Claude Code and Codex. It adapts
+[Superpowers' verification workflow](https://github.com/obra/superpowers/blob/main/skills/verification-before-completion/SKILL.md)
+to seat handoffs. Before claiming success, match the diff and each acceptance
+criterion to evidence. Read the full output of any check you claim to have
+run. A launcher or hook that runs after your reply is still pending.
 
-Claude Code runs the fast check on its own when a session changed files (Stop
-hook); the Codex `@build` seat runs it when its session ends. Install the
-optional pre-push check once with `scripts/install-git-hooks.sh`.
+| Session | Who runs the fast check |
+| --- | --- |
+| Codex `@build` through the launcher | The launcher runs it at close-out. |
+| Direct Codex `@build` | The seat runs `scripts/agent-guard.sh pre-final --run-verify`. |
+| Claude Code with the Stop hook | The hook checks changed files and can reuse a matching coordinated build report. |
+| Review or council | Inspect the evidence. Refer any gaps to the seat responsible for the check. |
 
-The pre-push check warns; it does not refuse a push for a check result. It
-names the packets still open on the pushed branch
-(`scripts/agent-guard.sh tier list` shows every packet that is not closed)
-and says when verification failed or did not run. A push with no task in
-progress is not measured. The one thing that refuses a push is a kit
-local-only file in the pushed commits.
+To share a stable fast result, set `AGENT_VERIFY_ENVIRONMENT` to a non-secret
+identifier covering the actual toolchain and external dependencies. Pass
+`--task <id>` to pre-final. Add `--refresh` to force a fresh check.
+Fast checks come from `verification[]` in
+`docs/superpowers/specs/project-tech-stack.json`. If nothing ran, the
+result is `unverified`. Reuse requires matching inputs, scope, environment
+and report. Cite earlier results as read and new runs separately. See
+[reusing evidence](docs/agent-configs/bootstrap-multi-agent-project/README.md#reusing-evidence)
+for the comparison command and its limits.
+
+For example, `passed_now=1 reused=2 skipped=1` means one command passed
+in this run, two earlier results were reused and one command was skipped.
+These counts describe commands. Check their logs for test counts and failures.
+Advisory mode can exit zero even when verification fails.
+
+Before a release or risky PR, review the heavier commands and run
+`scripts/agent-guard.sh pre-final --run-verify --verify-scope full`.
+Install the optional pre-push hook with `scripts/install-git-hooks.sh`.
+It reports open packets on the branch and warns about failed or missing
+checks. It skips tier measurement when no task is in progress and refuses
+pushes that include kit files designated local-only.
 
 ## Claude Desktop/Cowork
 
-After a full install:
+Use manual handoffs in Cowork. For a large packet with the default
+roster, follow these steps after a full install.
 
 1. Open the generated target in Cowork.
 2. In Cowork, copy the Folder Instructions from `.claude/README.md` once.
 3. Give Claude the problem so it creates or resumes the task packet.
 4. Use routed Codex for technical review, implementation, and final review.
-5. Return to Claude for independent cross-review, then make the final decision
-   yourself.
+5. Return to Claude for independent cross-review in a fresh session. Make
+   the final decision yourself.
 
 Do not assume Claude Code hooks run in Cowork. If Bash is unavailable, Claude
 keeps its analysis or cross-review role and records verification as blocked
@@ -397,8 +586,8 @@ Git-ignored copies under `.agents/`.
 
 | Host | How it reads the kit |
 | --- | --- |
-| Claude Code | `CLAUDE.md`, which imports `AGENTS.md`; hooks and `/` commands |
-| Codex | `AGENTS.md`; the seat launcher `.codex/codex-mode.sh` |
+| Claude Code | `CLAUDE.md` imports `AGENTS.md`. Project hooks and `/` commands guide each seat. |
+| Codex | `AGENTS.md`, trusted project hooks and the seat launcher `.codex/codex-mode.sh` |
 | Cursor, Windsurf, Antigravity | read `AGENTS.md` on their own; no kit hooks |
 | Gemini CLI | set `context.fileName` to `AGENTS.md` in its settings |
 
@@ -443,7 +632,7 @@ pushing (the files stay on disk). The pre-push check
   not a security boundary for arbitrary Bash commands.
 - Seats, packets and reviews are recorded conventions; they cannot prove which
   model or person did the work.
-- The kit runs no remote CI checks; every gate is local and opt-in.
+- The kit runs its checks locally. Your project configures remote CI separately.
 - [Superpowers](https://github.com/obra/superpowers) is a separate project the
   kit relies on for brainstorming and plans; the kit does not install it.
 

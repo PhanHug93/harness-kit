@@ -33,6 +33,7 @@ oneshot                fast ci-3     par    bash scripts/test-harness-kit-onesho
 historical-fixtures    full ci-4     par    bash scripts/test-historical-fixtures.sh
 matrix                 fast ci-2     par    bash scripts/test-harness-kit-matrix.sh
 drift-prefinal         full ci-3     par    bash scripts/test-bootstrap-multi-agent-project.sh --group prefinal
+packet-resources       fast ci-2     par    bash scripts/test-packet-resources.sh
 verification-evidence  fast ci-2     par    bash scripts/test-verification-evidence.sh
 drift-focus            full ci-4     par    bash scripts/test-bootstrap-multi-agent-project.sh --group focus
 seats-no-path          full ci-4     par    bash scripts/test-seats-no-path.sh
@@ -59,6 +60,9 @@ hook-hot-path          fast ci-4     par    bash scripts/test-hook-hot-path.sh
 edit-guard-hosts       fast ci-4     par    bash scripts/test-edit-guard-hosts.sh
 host-codex             fast ci-4     par    bash scripts/test-host-codex.sh
 seat-contracts         fast ci-4     par    bash scripts/test-seat-contracts.sh
+direct-sessions        fast ci-4     par    bash scripts/test-direct-sessions.sh
+orchestration          fast ci-4     par    bash scripts/test-orchestration.sh
+council                fast ci-4     par    bash scripts/test-council.sh
 packet-seats           fast ci-4     par    bash scripts/test-packet-seats.sh
 guard-race             fast ci-4     serial bash scripts/test-guard-concurrency.sh
 shellcheck             fast lint     par    bash scripts/test-shellcheck.sh

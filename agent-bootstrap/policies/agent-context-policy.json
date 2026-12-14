@@ -83,6 +83,10 @@
       "reason": "agent runtime"
     },
     {
+      "pattern": "scripts/agent-resources.py",
+      "reason": "agent runtime"
+    },
+    {
       "pattern": "scripts/verify-ai-deps.sh",
       "reason": "verifier"
     }

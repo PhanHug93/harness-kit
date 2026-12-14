@@ -249,14 +249,14 @@ write_agents(base)
 
 # ---------- L: lifecycle (R1/B3) ----------
 rc, o, e = run("init")
-check("L1 init: no seats, no legacy -> defaults (Astra/ultra)", rc == 0 and "created from defaults" in o and read_seats()["seats"]["gate"]["occupant"]["model"] == "gpt-6-astra", o.strip().splitlines()[0] if o else e)
+check("L1 init: no seats, no legacy -> defaults (Astra 6.3/xhigh)", rc == 0 and "created from defaults" in o and read_seats()["seats"]["gate"]["occupant"]["model"] == "gpt-6.3-astra", o.strip().splitlines()[0] if o else e)
 rc, o, e = run("init")
 check("L2 init: valid seats present -> no write, no lock", rc == 0 and "nothing written" in o)
 os.remove(SEATS)
 write_json(LEGACY, LEGACY_DEFAULT)
 rc, o, e = run("init")
 d = read_seats()
-check("L3 init: legacy equal to old generator default -> seat defaults, labeled defaults", rc == 0 and "created from defaults" in o and d["seats"]["gate"]["occupant"]["model"] == "gpt-6-astra" and "gpt-5.6-sol" not in json.dumps(d) and "no user customization" in e)
+check("L3 init: legacy equal to old generator default -> seat defaults, labeled defaults", rc == 0 and "created from defaults" in o and d["seats"]["gate"]["occupant"]["model"] == "gpt-6.3-astra" and "gpt-5.6-sol" not in json.dumps(d) and "no user customization" in e)
 if BUNDLE_PROFILE and os.path.exists(BUNDLE_PROFILE):
     with open(BUNDLE_PROFILE, encoding="utf-8") as fh:
         bundle = json.load(fh)["profiles"]["stable"]
@@ -329,7 +329,7 @@ for label, profile_value in (("list", []), ("boolean", True), ("null", None)):
           all(r[0] == 1 and no_traceback(r[2]) for r in calls) and not os.path.exists(SEATS) and "no usable default profile" in diagnostic,
           diagnostic.strip().splitlines()[-1] if diagnostic else "")
 rc, o, e = run("reset")
-check("L9 reset with invalid legacy present -> defaults, rc 0, valid", rc == 0 and run("validate")[0] == 0 and read_seats()["seats"]["gate"]["occupant"]["model"] == "gpt-6-astra")
+check("L9 reset with invalid legacy present -> defaults, rc 0, valid", rc == 0 and run("validate")[0] == 0 and read_seats()["seats"]["gate"]["occupant"]["model"] == "gpt-6.3-astra")
 with open(LEGACY, "w", encoding="utf-8") as fh:
     fh.write("{ broken")
 check("L10 malformed legacy does not block wizard --yes on valid seats", run("wizard", "--yes")[0] == 0)
@@ -355,7 +355,9 @@ with open(SEATS, "wb") as fh:
 check("L17 UTF-8 BOM in a hand-edited seats.json is accepted", run("validate")[0] == 0)
 run("reset")
 rc, o, e = run("validate")
-check("L18 defaults are warning-clean (fallback overlap is not a conflict)", rc == 0 and "warn" not in e, e.strip())
+check("L18 shared primaries report both reviewers, never the fallback",
+      rc == 0 and "@gate and @build share" in e and "@verify and @build share" in e
+      and "gpt-5.6-terra" not in e, e.strip())
 # init must never prompt (PTY, no answers)
 os.remove(SEATS)
 rc, text, prompts = pty_run(["init"], [], timeout=10, name="init-pty")
@@ -376,15 +378,15 @@ while IFS= read -r line; do i=$((i+1)); n=$i; eval "f$i=\$line"; done < <("$1" "
 printf 'count=%s model=[%s] fallback=[%s] fbeff=[%s]\n' "$n" "$f5" "$f7" "$f8"
 '''
 p = subprocess.run([BASH, "-c", reader, "reader", BASH, SCRIPT], cwd=TARGET, capture_output=True, text=True)
-check("G3 bash line reader keeps empty columns", p.stdout.strip() == "count=8 model=[gpt-6-astra] fallback=[] fbeff=[]", p.stdout.strip() + p.stderr.strip())
+check("G3 bash line reader keeps empty columns", p.stdout.strip() == "count=8 model=[gpt-6.3-astra] fallback=[] fbeff=[]", p.stdout.strip() + p.stderr.strip())
 run("set", "@gate", "--host", "claude")
 lines = run("resolve", "@gate")[1].split("\n")[:-1]
 check("G4 resolve non-codex host: 8 lines, empty model fields", len(lines) == 8 and lines[3] == "claude" and lines[4] == "" and lines[5] == "", str(lines))
 run("reset")
 grammar_cases = [
     ("model LF in catalog+occupant", lambda d: (d["catalog"]["models"].__setitem__("custom\n", {"host": "codex", "efforts": ["high"], "default_effort": "high"}), d["seats"]["gate"].__setitem__("occupant", {"host": "codex", "model": "custom\n", "effort": "high"}))),
-    ("effort LF", lambda d: (d["catalog"]["models"]["gpt-6-astra"]["efforts"].append("high\n"), d["seats"]["gate"]["occupant"].__setitem__("effort", "high\n"))),
-    ("effort CRLF", lambda d: (d["catalog"]["models"]["gpt-6-astra"]["efforts"].append("high\r\n"), d["seats"]["gate"]["occupant"].__setitem__("effort", "high\r\n"))),
+    ("effort LF", lambda d: (d["catalog"]["models"]["gpt-6.3-astra"]["efforts"].append("high\n"), d["seats"]["gate"]["occupant"].__setitem__("effort", "high\n"))),
+    ("effort CRLF", lambda d: (d["catalog"]["models"]["gpt-6.3-astra"]["efforts"].append("high\r\n"), d["seats"]["gate"]["occupant"].__setitem__("effort", "high\r\n"))),
     ("model TAB", lambda d: d["catalog"]["models"].__setitem__("bad\tmodel", {"host": "codex", "efforts": ["high"], "default_effort": "high"})),
     ("informational model LF on claude seat", lambda d: d["seats"]["gate"].__setitem__("occupant", {"host": "claude", "model": "info\nmodel"})),
     ("orphan fallback_effort", lambda d: (d["seats"]["gate"]["occupant"].pop("fallback_model"), d["seats"]["gate"]["occupant"].__setitem__("fallback_effort", "high"))),
@@ -423,7 +425,7 @@ for model, effort in (("gpt-6-astra", "max"), ("gpt-5.6-terra", "ultra")):
     rc, o, e = run("set", "gate", "--model", model, "--effort", effort)
     check(f"G9 set accepts {model} at {effort}", rc == 0 and run("validate")[0] == 0
           and read_seats()["seats"]["gate"]["occupant"]["effort"] == effort, e.strip())
-for model in ("gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-terra"):
+for model in ("gpt-6.3-astra", "gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-terra"):
     run("reset")
     before = open(SEATS, "rb").read()
     rc, o, e = run("set", "gate", "--model", model, "--effort", "none")
@@ -433,14 +435,15 @@ for model in ("gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-terra"):
 # ---------- C: conflict on the effective model (B5) ----------
 run("reset")
 check("C1 conflict: build with luna -> 0", run("conflict", "build", "gpt-5.6-luna")[1].strip() == "0")
-check("C2 conflict: build effective astra (gate primary) -> 1", run("conflict", "@build", "gpt-6-astra")[1].strip() == "1")
+check("C2 conflict: build effective astra (gate primary) -> 1", run("conflict", "@build", "gpt-6.3-astra")[1].strip() == "1")
 check("C3 conflict: build effective terra (only a fallback) -> 0", run("conflict", "coding", "gpt-5.6-terra")[1].strip() == "0")
-check("C4 conflict: non-build seat -> 0", run("conflict", "gate", "gpt-6-astra")[1].strip() == "0")
+check("C4 conflict: non-build seat -> 0", run("conflict", "gate", "gpt-6.3-astra")[1].strip() == "0")
 run("set", "@gate", "--host", "claude"); run("set", "@verify", "--host", "claude")
-check("C5 conflict: reviewers on claude -> 0 even for astra", run("conflict", "build", "gpt-6-astra")[1].strip() == "0")
+check("C5 conflict: reviewers on claude -> 0 even for astra", run("conflict", "build", "gpt-6.3-astra")[1].strip() == "0")
 check("C6 conflict: unknown seat -> rc 1", run("conflict", "nope", "x")[0] == 1)
 run("reset")
-run("set", "@build", "--model", "gpt-6-astra")
+run("set", "@build", "--model", "gpt-5.6-luna")
+run("set", "@gate", "--model", "gpt-5.6-luna")
 rc, o, e = run("validate")
 check("C7 shared primary model -> warning is a fact for @audit, never gate_coding", rc == 0 and "fact for @audit" in e and "gate_coding" not in e and "@gate and @build share" in e)
 run("reset")
@@ -973,21 +976,21 @@ for label, payload, want_rc, want_msg in appearing:
 run("reset")
 
 # ---------- W: wizard on a real PTY (B1/R3) ----------
-answers = ["2", "2", "", "3", "",          # spec: host codex, model luna, effort keep, fallback terra, fb effort keep
+answers = ["2", "3", "", "4", "",          # spec: host codex, model luna, effort keep, fallback terra, fb effort keep
            "", "", "", "", "",             # gate keep
-           "", "1", "", "none",            # build: model astra (ultra), effort keep, fallback none
+           "", "2", "", "none",            # build: model astra (ultra), effort keep, fallback none
            "1",                            # verify: claude
            ""]                             # audit keep
 rc, text, prompts = pty_wizard(answers, name="wizard-main")
 d = read_seats()
 check("W1 wizard on PTY: exact prompt count and rc 0", rc == 0 and prompts == 16 and "host>" in text, f"rc={rc} prompts={prompts}")
 check("W2 non-default choices land in JSON (@spec codex luna xhigh fallback terra)", d["seats"]["spec"]["occupant"] == {"host": "codex", "model": "gpt-5.6-luna", "effort": "xhigh", "fallback_model": "gpt-5.6-terra", "fallback_effort": "xhigh"}, json.dumps(d["seats"]["spec"]["occupant"]))
-check("W3 Enter keeps suggestion (@gate astra ultra)", d["seats"]["gate"]["occupant"]["model"] == "gpt-6-astra" and d["seats"]["gate"]["occupant"]["effort"] == "ultra")
+check("W3 Enter keeps suggestion (@gate Astra 6.3 xhigh)", d["seats"]["gate"]["occupant"]["model"] == "gpt-6.3-astra" and d["seats"]["gate"]["occupant"]["effort"] == "xhigh")
 check("W4 model change adopts default effort; 'none' drops fallback (@build astra ultra)", d["seats"]["build"]["occupant"] == {"host": "codex", "model": "gpt-6-astra", "effort": "ultra"})
 check("W5 host change to claude drops model (@verify)", d["seats"]["verify"]["occupant"] == {"host": "claude"})
 run("reset")
 rc, text, prompts = pty_wizard(["", "2", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""], name="wizard-same-host")
-check("W6 re-choosing the same host keeps the suggested model", rc == 0 and read_seats()["seats"]["gate"]["occupant"]["model"] == "gpt-6-astra")
+check("W6 re-choosing the same host keeps the suggested model", rc == 0 and read_seats()["seats"]["gate"]["occupant"]["model"] == "gpt-6.3-astra")
 for label, ans, expect_prompts in (("host 99", ["99"], 1), ("model 99", ["", "", "99"], 3), ("fallback 99", ["", "", "", "", "99"], 5), ("fallback by name", ["", "", "", "", "gpt-5.6-luna"], 5), ("host letter", ["x"], 1)):
     run("reset"); before = sha(SEATS)
     rc, text, prompts = pty_wizard(ans, name=f"wizard-invalid-{label}")

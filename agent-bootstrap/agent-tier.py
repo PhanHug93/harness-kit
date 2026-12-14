@@ -13,10 +13,12 @@ import contextlib
 import datetime
 import errno
 import fnmatch
+import hashlib
 import json
 import os
 import posixpath
 import re
+import secrets
 import stat
 import statistics
 import subprocess
@@ -1350,19 +1352,23 @@ def lock_seconds():
 
 
 @contextlib.contextmanager
-def packet_lock(packet):
+def packet_lock(packet, *, required=False):
     """One tier command per packet at a time; waits up to LOCK_SECONDS. With
     no file locks here, it warns and runs unlocked."""
     fd = None
     try:
         import fcntl
     except ImportError:
+        if required:
+            raise TierError("orchestration requires packet locking")
         fcntl = None
         warn("file locks are not available here; running without a lock")
     if fcntl is not None:
         try:
             fd = os.open(packet, os.O_RDONLY)
         except OSError as exc:
+            if required:
+                raise TierError(f"cannot lock {display(packet)}") from exc
             warn(f"cannot lock {display(packet)} ({exc.strerror}); running without a lock")
     try:
         if fd is not None:
@@ -1374,6 +1380,8 @@ def packet_lock(packet):
                     break
                 except OSError as exc:
                     if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        if required:
+                            raise TierError("cannot obtain an exclusive packet lock") from exc
                         warn(f"this file system has no file locks ({exc.strerror}); running without a lock")
                         break
                     if time.monotonic() >= deadline:
@@ -1398,6 +1406,7 @@ def load_tier(path, task):
             and record.get("task_id") == task and record.get("status") in ("open", "closed")
             and isinstance(record.get("start_commit"), str)
             and record.get("declared") in TIERS + (None,) and record.get("suggested") in TIERS + (None,)
+            and record.get("mode", "standalone") in ("standalone", "pending", "orchestrator")
             and isinstance(record.get("history"), list)
             and all(isinstance(entry, dict) for entry in record["history"])):
         raise TierError(f"{display(path)} is not a valid tier record; only the tier commands may write it")
@@ -1796,6 +1805,429 @@ def op_suggest(args):
         print("tier suggest: not recorded (packet is read-only)", file=sys.stderr)
 
 
+# A prompt is never persisted. Each host gets a separate turn marker, including
+# when the two clients happen to choose the same session id.
+def session_key(host, session):
+    if not isinstance(session, str) or not session:
+        raise TierError("a host session is required")
+    return host + "-" + hashlib.sha256(session.encode()).hexdigest()
+
+
+def coordinator():
+    if os.environ.get("CODEX_HARNESS_SESSION") == "1" or os.environ.get("AGENT_ORCH_PARENT"):
+        raise TierError("a worker cannot coordinate another seat")
+    if os.environ.get("CODEX_THREAD_ID"):
+        return session_key("codex", os.environ["CODEX_THREAD_ID"])
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not sid and os.environ.get("CLAUDECODE") == "1":
+        sid = os.environ.get("AGENT_HOST_SESSION_ID")
+    if not sid:
+        raise TierError("select orchestrator in the coordinating Claude Code or Codex conversation")
+    return session_key("claude", sid)
+
+
+def local_path(*parts):
+    here = ROOT
+    for part in parts:
+        here = os.path.join(here, part)
+        if os.path.islink(here):
+            raise TierError("refusing linked workflow path " + display(here))
+    return here
+
+
+def turn_path(key):
+    if not re.fullmatch(r"(?:claude|codex)-[a-f0-9]{64}", key):
+        raise TierError("invalid conversation key")
+    return local_path(".agents", "state", "turns", key + ".json")
+
+
+def turn_state(key):
+    state = read_json(turn_path(key), missing={})
+    if not isinstance(state, dict):
+        raise TierError("invalid conversation marker")
+    return state
+
+
+def check_parent():
+    parent = os.environ.get("AGENT_ORCH_PARENT")
+    if parent:
+        state = turn_state(parent)
+        if state.get("paused") or state.get("generation", "") != os.environ.get("AGENT_ORCH_GENERATION", ""):
+            raise TierError("context changed during this seat. Stop at a safe point and return control to the coordinator")
+
+
+def op_context(args):
+    try:
+        payload = json.load(sys.stdin)
+    except (ValueError, RecursionError) as exc:
+        raise TierError("invalid context event") from exc
+    if not isinstance(payload, dict):
+        raise TierError("invalid context event")
+    event = payload.get("hook_event_name")
+    key = session_key(args.host, payload.get("session_id"))
+    path = turn_path(key)
+    if event == "PreToolUse":
+        check_parent()
+        if turn_state(key).get("paused"):
+            raise TierError("paused for the user's MERGE or REPLACE decision. Do not retry")
+        return
+    if event not in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt", "SessionEnd"):
+        raise TierError("unknown context event")
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    with packet_lock(folder, required=True):
+        state = turn_state(key)
+        turn = payload.get("turn_id") or ""
+        if event != "UserPromptSubmit":
+            if state.get("active") and (not turn or not state.get("turn") or turn == state["turn"]):
+                state["active"] = False
+                write_json(path, state)
+            if state.get("paused") and event == "Stop" and args.host == "claude":
+                # Consumed by the Claude Stop adapter. Defer verification until
+                # the user has resolved the request and the next turn stops.
+                print("paused")
+            return
+        if state.get("active") or state.get("paused"):
+            prompt = payload.get("prompt") or ""
+            match = re.match(r"^\s*(MERGE|GỘP|REPLACE|NẠP CHỒNG)\s*:\s*(?=\S)", prompt, re.I)
+            if not state.get("paused") or not match:
+                state["paused"] = True
+                write_json(path, state)
+                print(json.dumps({"decision": "block", "reason":
+                      "Tạm dừng. Gửi lại yêu cầu mới với MERGE: để gộp hoặc REPLACE: để dừng phạm vi cũ "
+                      "tại điểm an toàn và thay bằng phạm vi mới. Không lưu nội dung tin nhắn."}, ensure_ascii=False))
+                return
+            state["generation"] = secrets.token_hex(12)
+            if match[1].upper() in ("REPLACE", "NẠP CHỒNG"):
+                state["scope"] = state["generation"]
+                note = ("REPLACE. Stop prior scope at a safe point. Preserve work and evidence. "
+                        "Confirm the new packet scope and tier before any dispatch.")
+            else:
+                note = ("MERGE. Incorporate this addition into the current scope. Recheck tier, "
+                        "affected evidence and any in-flight work before continuing.")
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
+                              "additionalContext": note + " Never repeat a running seat."}}))
+        else:
+            prompt = payload.get("prompt")
+            if isinstance(prompt, str) and len(prompt) >= 4096:
+                fingerprint = hashlib.sha256((key + prompt).encode()).hexdigest()
+                if fingerprint in state.get("recent", []):
+                    print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
+                        "additionalContext": "Duplicate large input. Compare scope and prior evidence before "
+                                             "repeating work or dispatching a seat."}}))
+                state["recent"] = (state.get("recent", []) + [fingerprint])[-4:]
+        state.update(active=True, paused=False, turn=turn)
+        write_json(path, state)
+
+
+def print_mode(record):
+    if not record.get("declared"):
+        return
+    mode = record.get("mode", "standalone")
+    print(f"mode: {mode}")
+    if mode == "pending":
+        print("Ask the user to choose standalone or orchestrator before continuing. "
+              f"Record with scripts/agent-guard.sh tier mode <choice> --task {record['task_id']}")
+    elif mode == "orchestrator":
+        print("Coordinate one seat at a time in this conversation. For the current Codex seat run "
+              f".codex/codex-mode.sh @<seat> --task {record['task_id']} --exec. "
+              f"Summarize scripts/agent-guard.sh tier report --task {record['task_id']}. "
+              "No native subagents. Stop on failure. Hand off independent Claude reviews.")
+
+
+def read_runs(packet):
+    runs = read_json(os.path.join(packet, "orchestration.json"), missing=[])
+    if not isinstance(runs, list) or any(
+            not isinstance(r, dict) or not re.fullmatch("[a-f0-9]{24}", str(r.get("id")))
+            or r.get("seat") not in PHASES or type(r.get("pid")) is not int or r["pid"] <= 0
+            or not all(k in r for k in ("coordinator", "generation", "revision", "model", "effort", "start_time"))
+            or r.get("status") not in ("running", "complete", "blocked", "interrupted") for r in runs):
+        raise TierError("invalid orchestration history")
+    return runs
+
+
+def ensure_idle(runs):
+    if any(r["status"] == "running" for r in runs):
+        raise TierError("a seat is still running or interrupted. Inspect tier report before retrying")
+
+
+def mode_packet(task):
+    packet = local_path(".agents", "tasks", task)
+    for name in ("state.json", "tier.json", "seats.json", "orchestration.json", "codex-exec"):
+        local_path(".agents", "tasks", task, name)
+    for name, *_ in (*REVIEWS.values(), *LEGACY_REVIEWS.values()):
+        path = local_path(".agents", "tasks", task, name)
+        if os.path.exists(path) and not os.path.isfile(path):
+            raise TierError("expected a regular review file")
+    if not os.path.isdir(packet):
+        raise TierError("run tier set first")
+    return packet
+
+
+def op_mode(args):
+    packet = mode_packet(args.task)
+    _, path, state_path = packet_paths(args.task)
+    with packet_lock(packet, required=True):
+        record = load_tier(path, args.task)
+        state = read_json(state_path)
+        if (not record or record["status"] != "open" or record["declared"] not in ("medium", "large")
+                or not isinstance(state, dict) or state.get("status") not in ("open", "awaiting_user")
+                or state.get("task_id") != args.task or not os.path.isfile(SEATS_PATH)):
+            raise TierError("modes require an open medium or large packet with seats")
+        ensure_idle(read_runs(packet))
+        if os.environ.get("CODEX_HARNESS_SESSION") == "1" or os.environ.get("AGENT_ORCH_PARENT"):
+            raise TierError("a worker cannot select a mode")
+        if args.choice == "orchestrator":
+            key = coordinator()
+            turn = turn_state(key)
+            if turn.get("paused"):
+                raise TierError("resolve the context choice first")
+            if record.get("coordinator") not in (None, key):
+                raise TierError("another conversation coordinates this packet. Switch to standalone before transferring")
+            record.update(coordinator=key, scope_id=turn.get("scope", ""))
+        else:
+            record.pop("coordinator", None)
+            record.pop("scope_id", None)
+        record["mode"] = args.choice
+        record["history"].append(history_entry("mode", record["declared"], args.by, answer=args.choice))
+        write_json(path, record)
+    print_mode(record)
+
+
+
+# The launcher supplies the already resolved model. Check it against the live
+# packet under the same lock as tier changes and roster edits. Do not hold
+# that lock across Codex or pre-final, which need to read the packet.
+PHASES = {"spec": "analysis", "gate": "technical_review", "build": "implementation",
+          "verify": "verification", "audit": "cross_review"}
+
+
+def resources():
+    import runpy
+    return runpy.run_path(os.path.join(os.path.dirname(__file__), "agent-resources.py"))
+
+
+@contextlib.contextmanager
+def ledger_for(task):
+    try:
+        with resources()["Ledger"](ROOT, task) as ledger:
+            yield ledger
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise TierError(f"resource accounting: {exc}") from exc
+
+
+def op_resources(args):
+    mode_packet(args.task)
+    api = resources()
+    with ledger_for(args.task) as ledger:
+        if args.command == "budget":
+            if args.share_with:
+                mode_packet(args.share_with)
+            limits = {k: getattr(args,k) for k in api["LIMITS"] if getattr(args,k) is not None}
+            ledger.configure(args.reason, args.share_with, limits, args.ack_unknown)
+        else:
+            key = args.host + ":" + hashlib.sha256(args.request.encode()).hexdigest()
+            row = api["usage"](args.host, args.input, args.cached, args.created, args.output)
+            ledger.record(key, row)
+        print(ledger.summary())
+
+
+def codex_usage(stream):
+    """Only completed-turn counters. Cached inputs are included in input_tokens."""
+    totals = {}
+    for line in stream:
+        if b"turn.completed" not in line or len(line) > 65536:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "turn.completed":
+            continue
+        usage = event.get("usage")
+        if not isinstance(usage, dict) or any(type(usage.get(k)) is not int or usage[k] < 0
+                for k in ("input_tokens", "output_tokens")):
+            return {}
+        cached = usage.get("cached_input_tokens", 0)
+        if type(cached) is not int or not 0 <= cached <= usage["input_tokens"]:
+            return {}
+        totals["requests"] = totals.get("requests", 0) + 1
+        for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+            n = usage.get(key)
+            if type(n) is int and n >= 0:
+                totals[key] = totals.get(key, 0) + n
+    return totals if "input_tokens" in totals and "output_tokens" in totals else {}
+
+
+COMMAND_COVERAGE = (r"scope=(?:fast|full) passed_now=[0-9]+ reused=[0-9]+ "
+                    r"failed=[0-9]+ errors=[0-9]+ skipped=[0-9]+")
+
+
+def run_line(run):
+    usage = run.get("usage")
+    coverage = ""
+    if run["seat"] == "build":
+        recorded = str(run.get("coverage", ""))
+        coverage = recorded + " " if re.fullmatch(COMMAND_COVERAGE, recorded) else "coverage=unknown "
+    counters = ("usage=unknown" if not usage else
+                f"input={usage['input_tokens']} output={usage['output_tokens']} cached={usage.get('cached_input_tokens','?')}")
+    return (f"{run['id']} @{run['seat']} {run['status']} model={run['model']} effort={run['effort']} "
+            f"exit={run.get('exit', '-')} duration={run.get('seconds', '-')}s "
+            f"context={run.get('context', '-')} verification={run.get('verification', 'not_run')} "
+            f"{coverage}review={run.get('review', '-')} {counters} "
+            f"answer={run.get('answer') or '-'} report={run.get('report') or '-'}")
+
+
+def op_report(args):
+    packet = mode_packet(args.task)
+    record = load_tier(os.path.join(packet, "tier.json"), args.task)
+    if not record:
+        raise TierError("missing packet tier")
+    state = read_json(os.path.join(packet, "state.json"))
+    runs = read_runs(packet)
+    print(f"{args.task} tier={record['declared']} mode={record.get('mode', 'standalone')} "
+          f"phase={state.get('phase')} status={state.get('status')} Codex calls={len(runs)}")
+    for run in runs:
+        print(run_line(run))
+    usages = [run["usage"] for run in runs if run.get("usage")]
+    tokens = sum(u["input_tokens"] + u["output_tokens"] for u in usages)
+    print(f"Codex reported_tokens={tokens if usages else 'unknown'} coverage={len(usages)}/{len(runs)}. "
+          "Cached tokens are part of input. Coordinator usage is separate.")
+    with ledger_for(args.task) as ledger:
+        print(ledger.summary())
+    print("Recorded reviews (may predate a run): " + ", ".join(f"{s} {review_state(packet, s)}" for s in REVIEWS))
+    print("Summarize new runs, reused evidence and blockers separately. Exit 0 is not a review verdict.")
+
+
+def reserve_turn(args, packet, record, state, runs):
+    key = coordinator()
+    turn = turn_state(key)
+    if (record.get("mode") != "orchestrator" or record.get("coordinator") != key
+            or turn.get("paused") or record.get("scope_id") != turn.get("scope", "")):
+        raise TierError("manual handoff required. Check the coordinating session, scope and mode")
+    seat = args.seat
+    if not (record["status"] == "open" and record["declared"] in ("medium", "large")
+            and (record["declared"] == "large" or seat in ("spec", "build", "verify"))
+            and isinstance(state, dict) and state.get("task_id") == args.task
+            and state.get("status") == "open" and state.get("owner") == "codex"
+            and state.get("phase") == PHASES[seat] and state.get("seat", "@" + seat) == "@" + seat):
+        raise TierError("seat, host, phase or tier does not match the open packet")
+    roster = read_json(os.path.join(packet, "seats.json"))
+    if not isinstance(roster, dict) or roster.get("task") != args.task or not isinstance(roster.get("seats"), dict):
+        raise TierError("missing packet roster")
+    occ = roster["seats"].get(seat)
+    if not isinstance(occ, dict) or (occ.get("host"), occ.get("model"), occ.get("effort")) != (
+            "codex", args.model, args.effort):
+        raise TierError("the launch does not match the packet's Codex assignment")
+    if record["declared"] == "large" and seat == "build":
+        decision = state.get("spec_sufficiency", {})
+        if (not isinstance(decision, dict) or decision.get("sufficient_for_coding_model") == "no"
+                or review_state(packet, "@gate") != "passed"):
+            raise TierError("large builds need the latest consistent @gate approval")
+    revision = state.get("revision_rounds", 0)
+    if type(revision) is not int or revision < 0:
+        raise TierError("invalid revision round")
+    ensure_idle(runs)
+    previous = next((r for r in reversed(runs) if r["seat"] == seat), None)
+    if previous and (previous["revision"] >= revision or previous["status"] != "complete"):
+        if not previous.get("retry_approved"):
+            raise TierError("already attempted. Read tier report. A retry requires a user decision")
+        previous.pop("retry_approved")
+    run = dict(id=secrets.token_hex(12), seat=seat, status="running", pid=args.pid,
+               revision=revision, started=now(), start_time=time.time(), model=args.model, effort=args.effort,
+               generation=turn.get("generation", ""), coordinator=key)
+    if "@" + seat in REVIEWS:
+        path = os.path.join(packet, REVIEWS["@" + seat][0])
+        run["prior_attempts"] = len(attempts(path) or [])
+    with ledger_for(args.task) as ledger:
+        ledger.charge("dispatches", retry=bool(previous and (
+            previous["revision"] >= revision or previous["status"] != "complete")))
+    runs.append(run)
+    return run
+
+
+def op_turn(args):
+    packet = mode_packet(args.task)
+    _, path, state_path = packet_paths(args.task)
+    with packet_lock(packet, required=True):
+        record = load_tier(path, args.task)
+        runs = read_runs(packet)
+        if args.command == "turn-start":
+            if not record:
+                raise TierError("no declared tier")
+            run = reserve_turn(args, packet, record, read_json(state_path), runs)
+            output = f"{run['id']} {run['coordinator']} {run['generation']}"
+        else:
+            run = next((r for r in reversed(runs) if r["id"] == args.run), None)
+            if not run or not record or run["coordinator"] != coordinator():
+                raise TierError("unknown run or mismatched coordinator")
+            if args.command == "retry":
+                if record["status"] != "open" or record.get("coordinator") != run["coordinator"]:
+                    raise TierError("inactive coordinator")
+                if (turn_state(run["coordinator"]).get("paused")
+                        or next(r for r in reversed(runs) if r["seat"] == run["seat"]) is not run):
+                    raise TierError("resolve the context decision and use the latest run of this seat")
+                if run["status"] == "running":
+                    try:
+                        os.kill(run["pid"], 0)
+                    except ProcessLookupError:
+                        run["status"] = "interrupted"
+                    else:
+                        raise TierError("the launcher is still running")
+                ensure_idle(runs)
+                run["retry_approved"] = True
+                record["history"].append(history_entry("retry", record["declared"], "user",
+                                                       answer=run["id"], reason=args.reason))
+                write_json(path, record)
+                output = "One retry recorded for @" + run["seat"]
+            else:
+                if run["status"] != "running" or run["pid"] != args.pid:
+                    raise TierError("run already ended or launcher changed")
+                answer = local_path(".agents", "tasks", args.task, "codex-exec", run["id"] + ".md")
+                present = os.path.isfile(answer) and os.path.getsize(answer) > 0
+                turn = turn_state(run["coordinator"])
+                run["context"] = ("paused" if turn.get("paused") else
+                                  "changed" if run["generation"] != turn.get("generation", "") else "unchanged")
+                ok = (args.exit == 0 and present and run["context"] == "unchanged"
+                      and (run["seat"] != "build" or args.verification == "pass"))
+                tag = "@" + run["seat"]
+                if tag in REVIEWS:
+                    review_path = os.path.join(packet, REVIEWS[tag][0])
+                    try:
+                        count = len(attempts(review_path) or [])
+                        run["review"] = ("absent" if not count else
+                                         "stale" if count <= run["prior_attempts"] else
+                                         file_review_state(review_path, None, tag))
+                    except TierError:
+                        run["review"] = "unreadable"
+                    ok = ok and run["review"] in ("passed", "negative")
+                run.update(status="complete" if ok else "blocked", exit=args.exit, finished=now(),
+                           usage=codex_usage(sys.stdin.buffer),
+                           seconds=round(max(0, time.time() - run["start_time"]), 2),
+                           answer=display(answer) if present else None, verification=args.verification,
+                           report=display(args.report) if args.report else None)
+                # Display only. The validated hook verdict above governs completion.
+                if run["seat"] == "build" and args.report:
+                    evidence = re.fullmatch(f"status={args.verification} ({COMMAND_COVERAGE})", args.evidence)
+                    if evidence:
+                        run["coverage"] = evidence[1]
+                with ledger_for(args.task) as ledger:
+                    ledger.add(seconds=run["seconds"])
+                    usage = run["usage"]
+                    if usage:
+                        row = resources()["usage"]("codex", usage["input_tokens"],
+                             usage.get("cached_input_tokens", 0), 0, usage["output_tokens"], usage["requests"])
+                        ledger.record("worker:" + run["id"], row)
+                    else:
+                        ledger.add(unknown=1)
+                    output = run_line(run) + "\n" + ledger.summary()
+        write_json(os.path.join(packet, "orchestration.json"), runs)
+    print(output)
+    if args.command == "turn-end" and run["status"] != "complete":
+        raise TierError("seat blocked. Inspect its evidence and ask before retrying")
+
+
+
 def op_set(args):
     task, tier = args.task, args.tier
     branch, head = repo_state()
@@ -1852,6 +2284,13 @@ def op_set(args):
             record["reason"] = args.reason
         elif tier != record["declared"]:
             record["reason"] = None
+        if record["declared"] != tier:
+            if record.get("mode") == "orchestrator":
+                ensure_idle(read_runs(mode_packet(task)))
+            record.pop("coordinator", None)
+            record.pop("scope_id", None)
+            record["mode"] = ("pending" if tier != "small" and os.path.isfile(os.path.join(ROOT, "scripts", "agent-seats.sh"))
+                              else "standalone")
         record["declared"] = tier
         event = "checkpoint" if args.answer is not None else "set"
         record["history"].append(history_entry(event, tier, args.by, args.recorded_by, args.answer, args.reason,
@@ -1878,6 +2317,8 @@ def op_set(args):
     line = seats_line("tier-line", "--task", task, "--tier", tier, "--by", args.by)
     if line:
         print(line)
+    if tier != "small":
+        print_mode(record)
 
 
 def one_line(text):
@@ -1980,6 +2421,7 @@ def op_show(args):
     count = len(record["history"])
     print(f"task: {task}")
     print(f"declared: {declared or 'none'}")
+    print_mode(record)
     print(f"suggested: {suggested or 'none'}")
     print(f"reason: {shown(reason) if reason else 'none'}")
     if note:
@@ -2049,6 +2491,8 @@ def op_close(args):
         raise TierError(f"task {task} has no tier record; nothing to close")
     with packet_lock(packet):
         record = load_tier(tier_path, task)
+        if record and record.get("mode") == "orchestrator":
+            ensure_idle(read_runs(mode_packet(task)))
         if record is None:
             # An older packet: a state.json and no tier record. Closing it
             # closes that state; no tier record is made up for it.
@@ -2464,6 +2908,11 @@ def op_list(args):
 SYNOPSIS = (
     "tier suggest [--task <id>] [--by @seat] [--paths <file>...] [--lines N] [--data] [--access] [--dependency] [--unclear] [--handoff]",
     "tier set <small|medium|large> --task <id> [--reason TEXT] [--base <ref>] [--by @seat] [--recorded-by @seat] [--answer keep|switch|scope]",
+    "tier mode <standalone|orchestrator> --task <id> [--by @seat]",
+    "tier budget --task <id> --reason TEXT [--ack-unknown] [--share-with ID | --tokens N --requests N --checks N --retries N --dispatches N --seconds N]",
+    "tier usage --task <id> --host claude|codex --request ID --input N --output N [--cached N] [--created N]",
+    "tier report --task <id>",
+    "tier retry --task <id> --run <id> --reason TEXT",
     "tier show [--task <id>] [--pr-line]",
     "tier list",
     "tier close --task <id>",
@@ -2481,6 +2930,10 @@ HELP = USAGE + "\n".join((
     "  --handoff: two or more agents share the packet (one plans, another codes).",
     "  With --task, it also records the suggestion in .agents/tasks/<id>/tier.json.",
     "set records the tier the user confirmed. A tier below the suggestion needs --reason.",
+    "mode records the user's choice after medium or large. Small and legacy packets are standalone.",
+    "report summarizes Codex runs. Only the user can approve a retry. Never retry automatically.",
+    "budget sets shared limits by user decision. Link a child task before dispatch. Missing metering requires a decision.",
+    "usage records one observed direct request. Claude input excludes cache. Codex input includes cache reads.",
     "  --base names the branch a stacked branch starts from. --answer records a checkpoint answer.",
     "  When every branch starts from one branch that is not the default one, name it once: tier_base in project-tech-stack.json.",
     "show prints the task record and the change since its base; --pr-line prints one line for the PR body.",
@@ -2568,6 +3021,38 @@ def command_parsers():
     set_.add_argument("--recorded-by", type=seat)
     set_.add_argument("--answer", choices=ANSWERS)
 
+    mode = parser("mode")
+    mode.add_argument("choice", choices=("standalone", "orchestrator"))
+    mode.add_argument("--by", type=seat, default="user")
+    report = parser("report")
+    context = parser("context")
+    context.add_argument("host", choices=("claude", "codex"))
+    start, end, retry = parser("turn-start"), parser("turn-end"), parser("retry")
+    budget, usage = parser("budget"), parser("usage")
+    budget.add_argument("--reason", type=reason_text, required=True)
+    budget.add_argument("--share-with", type=task_id)
+    budget.add_argument("--ack-unknown", action="store_true")
+    for metric in ("tokens", "requests", "dispatches", "checks", "retries", "seconds"):
+        budget.add_argument("--" + metric, type=line_count)
+    usage.add_argument("--host", choices=("codex","claude"), required=True)
+    usage.add_argument("--request", type=reason_text, required=True)
+    for metric in ("input", "output", "cached", "created"):
+        usage.add_argument("--" + metric, type=line_count, default=0, required=metric in ("input", "output"))
+    for action in (start, end, retry, mode, report, budget, usage):
+        action.add_argument("--task", type=task_id, required=True)
+    for action in (start, end):
+        action.add_argument("--pid", type=int, required=True)
+    for action in (end, retry):
+        action.add_argument("--run", required=True)
+    retry.add_argument("--reason", type=reason_text, required=True)
+    start.add_argument("--seat", choices=PHASES, required=True)
+    start.add_argument("--model", required=True)
+    start.add_argument("--effort", required=True)
+    end.add_argument("--exit", type=int, required=True)
+    end.add_argument("--verification", choices=("not_run", "pass", "fail", "unverified", "error"), required=True)
+    end.add_argument("--report")
+    end.add_argument("--evidence", default="")
+
     show = parser("show")
     show.add_argument("--task", type=task_id)
     show.add_argument("--pr-line", action="store_true")
@@ -2593,6 +3078,9 @@ def command_parsers():
         "suggest": (suggest, op_suggest), "set": (set_, op_set), "show": (show, op_show), "list": (list_, op_list),
         "close": (close, op_close), "stats": (stats_, op_stats), "classify": (classify_, op_classify),
         "measure": (measure_, op_measure),
+        "budget": (budget, op_resources), "usage": (usage, op_resources),
+        "mode": (mode, op_mode), "report": (report, op_report), "context": (context, op_context),
+        "turn-start": (start, op_turn), "turn-end": (end, op_turn), "retry": (retry, op_turn),
     }
 
 
@@ -2609,6 +3097,8 @@ def main(argv):
     top.add_argument("args", nargs=argparse.REMAINDER)
     options = top.parse_args(argv)
     configure(options.root)
+    if options.command == "worker-check":
+        return check_parent()
     commands = command_parsers()
     if options.command == "help":
         top.print_help()
@@ -2621,6 +3111,9 @@ def main(argv):
         raise TierError(f"unknown tier command: {shown(options.command)}")
     parser, run = commands[options.command]
     args = parser.parse_args(options.args)
+    args.command = options.command
+    if options.command == "context":
+        return run(args)
     args.policy = options.policy or os.path.join(ROOT, "docs", "agent-configs", "context-policy.json")
     args.tech_stack = options.tech_stack or os.path.join(ROOT, "docs", "superpowers", "specs", "project-tech-stack.json")
     configure_base(args.tech_stack)

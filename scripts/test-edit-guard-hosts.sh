@@ -195,7 +195,7 @@ for event in hooks:
     for group in hooks[event]:
         for hook in group["hooks"]:
             print(event + "\t" + hook["command"])' "$target/.claude/settings.json")"
-[[ "$(grep -c . <<<"$settings_commands")" -eq 4 ]] || fail "settings.json: four hook commands expected: $settings_commands"
+[[ "$(grep -c . <<<"$settings_commands")" -eq 8 ]] || fail "settings.json: eight hook commands expected: $settings_commands"
 while IFS=$'\t' read -r event command; do
   case "$event" in
     PreToolUse) input="$(python3 -I -S -c 'import json, sys; print(json.dumps({"session_id": "sub1", "tool_name": "Edit", "tool_input": {"file_path": sys.argv[1]}}))' "$target/AGENTS.md")" ;;
@@ -206,7 +206,11 @@ while IFS=$'\t' read -r event command; do
     CLAUDE_PROJECT_DIR="$target" CLAUDE_CONFIG_DIR="$claude_home" CODEX_HOME="$codex_home" \
     sh -c "$command" >"$work/sub.out" 2>"$work/sub.err") || RC=$?
   [[ "$RC" -ne 126 && "$RC" -ne 127 ]] || fail "$event hook does not start from a subdirectory (rc=$RC): $command: $(cat "$work/sub.err")"
-  if [[ "$event" == PreToolUse ]]; then
+  if [[ "$command" == *" claude-context" ]]; then
+    [[ "$RC" -eq 2 ]] || fail "context guard must reject an event without a name"
+  elif [[ "$command" == *" claude-delegate" ]]; then
+    [[ "$RC" -eq 2 ]] || fail "delegation guard must reject unrelated input from a subdirectory"
+  elif [[ "$event" == PreToolUse ]]; then
     # The guard judged the path: it blocks (2), or passes an edit that an
     # earlier case of this suite acknowledged (0).
     [[ "$RC" -eq 2 || "$RC" -eq 0 ]] || fail "the edit guard from a subdirectory: rc=$RC: $(cat "$work/sub.out" "$work/sub.err")"
@@ -228,6 +232,20 @@ grep -qF '"command": "./scripts/agent-hook.sh claude-pretool"' "$target/.claude/
 relative_warns="$({ cd "$target" && scripts/verify-ai-deps.sh --json 2>/dev/null; } | python3 -I -S -c 'import json, sys
 print(sum(1 for c in json.load(sys.stdin)["checks"] if c.get("status") == "warn" and "relative path" in c.get("label", "")))' || true)"
 [[ "$relative_warns" == 1 ]] || fail "the verifier must warn about relative hook paths (got: $relative_warns)"
+cp "$work/settings.keep" "$target/.claude/settings.json"
+python3 -I -S - "$target/.claude/settings.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    doc = json.load(f)
+for group in doc["hooks"]["PreToolUse"]:
+    if group.get("matcher") == "^(Agent|Task)$":
+        group["matcher"] = "^TaskCreate$"
+with open(path, "w") as f:
+    json.dump(doc, f)
+PY
+(cd "$target" && scripts/verify-ai-deps.sh --json >"$work/missing-agent.json" 2>/dev/null) || true
+grep -qF 'review the Agent/Task hook' "$work/missing-agent.json" || fail "edited settings without the agent hook must warn"
 cp "$work/settings.keep" "$target/.claude/settings.json"
 relative_warns="$({ cd "$target" && scripts/verify-ai-deps.sh --json 2>/dev/null; } | python3 -I -S -c 'import json, sys
 print(sum(1 for c in json.load(sys.stdin)["checks"] if c.get("status") == "warn" and "relative path" in c.get("label", "")))' || true)"
@@ -449,8 +467,27 @@ done
 # 8. The verifier wants a PreToolUse group that takes apply_patch.
 hooks="$target/.codex/hooks.json"
 cp "$hooks" "$work/hooks.saved"
-verify_line() { (cd "$target" && { scripts/verify-ai-deps.sh 2>&1 || true; }) | { grep -F "Codex PreToolUse" || true; }; }
-has "$(verify_line)" "ok    Codex PreToolUse guards apply_patch" "verifier accepts the kit hook"
+verify_line() { (cd "$target" && { scripts/verify-ai-deps.sh 2>&1 || true; }) | { grep -E "Codex (PreToolUse|native)|SessionStart" || true; }; }
+summary="$(verify_line)"
+has "$summary" "ok    Codex PreToolUse guards apply_patch" "verifier accepts the kit hook"
+has "$summary" "Codex PreToolUse delegation guard configured" "subagent guard"
+has "$summary" "Codex native subagents disabled" "native control"
+has "$summary" "Codex SessionStart configured" "direct Codex startup"
+has "$summary" "Claude SessionStart configured" "direct Claude startup"
+cp "$target/.codex/config.toml" "$work/config.saved"
+sed 's/^enabled = false/enabled = true/' "$work/config.saved" >"$target/.codex/config.toml"
+has "$(verify_line)" "Codex native subagents may be enabled" "legacy project configuration"
+cp "$work/config.saved" "$target/.codex/config.toml"
+sed 's/codex-session-start/missing-session/' "$work/hooks.saved" >"$hooks"
+has "$(verify_line)" "Codex SessionStart missing" "missing packet context"
+sed 's/spawn_agent|Agent/TaskCreate/' "$work/hooks.saved" >"$hooks"
+has "$(verify_line)" "Codex PreToolUse delegation guard missing" "reject a narrowed matcher"
+sed 's/manual handoff/manual override/' "$work/hooks.saved" >"$hooks"
+has "$(verify_line)" "Codex PreToolUse delegation guard missing" "reject a modified command"
+sed 's/"type": "command",/"type": "command", "async": true,/' "$work/hooks.saved" >"$hooks"
+summary="$(verify_line)"
+has "$summary" "Codex PreToolUse delegation guard missing" "reject async delegation guard"
+has "$summary" "Codex SessionStart missing" "reject async startup"
 sed 's/"PreToolUse"/"PostToolUse"/' "$work/hooks.saved" >"$hooks"
 has "$(verify_line)" "does not guard apply_patch" "verifier rejects a PostToolUse hook"
 sed 's/\^(apply_patch|Edit|Write)\$/^Bash$/' "$work/hooks.saved" >"$hooks"
@@ -483,6 +520,13 @@ has "$(doctor)" "has no trust record" "doctor treats a disabled hook as untruste
 printf '%s\n' "$head_line" 'trusted_hash = "sha256:0"' >"$work/codex-home/config.toml"
 has "$(doctor)" "info  Codex edit guard hook has a trust record; trust for the current hook entry is not verified" "doctor sees the trust record"
 hasnt "$(doctor)" "ok    Codex edit guard hook" "doctor does not call a trust record ok"
+has "$(doctor)" "Codex delegation guard hook has no trust record" "edit trust does not cover delegation"
+has "$(doctor)" "Codex session start hook has no trust record" "edit trust does not cover startup"
+for slot in pre_tool_use:1:0 session_start:0:0; do
+  printf '[hooks.state."%s/.codex/hooks.json:%s"]\ntrusted_hash = "sha256:0"\n' "$target" "$slot" >>"$work/codex-home/config.toml"
+done
+has "$(doctor)" "Codex delegation guard hook has a trust record" "doctor recognizes separate stub hash"
+has "$(doctor)" "Codex session start hook has a trust record" "doctor recognizes startup hash"
 
 # 10. Without python3 the guard has no symlink resolution: an absolute path
 #     that starts in the root ("<root>/../x") is still no outside path, and

@@ -226,7 +226,7 @@ is_bootstrap_generated_base() {
     docs/superpowers/specs/*|docs/superpowers/plans/*)
       return 0
       ;;
-    scripts/agent-*.sh|scripts/agent-tier.py|scripts/detect-agent-tech-stack.sh|scripts/verify-ai-deps.sh)
+    scripts/agent-*.sh|scripts/agent-tier.py|scripts/agent-resources.py|scripts/detect-agent-tech-stack.sh|scripts/verify-ai-deps.sh)
       return 0
       ;;
     *)
@@ -800,9 +800,14 @@ if isinstance(doc, dict):
         for index, item in enumerate(verification):
             require(isinstance(item, dict), f"project tech-stack verification[{index}] must be an object")
             if isinstance(item, dict):
-                require_exact_keys(item, ("command", "purpose", "source") + (("scope",) if "scope" in item else ()), f"project tech-stack verification[{index}]")
+                require_exact_keys(item, ("command", "purpose", "source") + tuple(k for k in ("scope", "paths") if k in item), f"project tech-stack verification[{index}]")
                 if "scope" in item:
-                    require(item.get("scope") in ("fast", "full"), f"project tech-stack verification[{index}].scope must be fast or full")
+                    require(item.get("scope") in ("fast", "targeted", "full"), f"project tech-stack verification[{index}].scope must be fast, targeted or full")
+                if "paths" in item or item.get("scope") == "targeted":
+                    paths = item.get("paths")
+                    require(item.get("scope") == "targeted" and isinstance(paths, list) and paths and
+                            all(isinstance(p, str) and p.strip() and not p.startswith("/") and ".." not in p.split("/")
+                                for p in paths), f"verification[{index}] needs targeted paths")
                 for key in ("command", "purpose", "source"):
                     require(non_empty_string(item.get(key)), f"project tech-stack verification[{index}].{key} must be a non-empty string")
     if "toolchain" in doc:
@@ -880,6 +885,7 @@ for path in \
   docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-bootstrap-verify-report-v1.schema.json \
   .claude/settings.json \
   .claude/README.md \
+  .agents/skills/harness-verification/SKILL.md \
   .agents/skills/agentmemory-mcp/SKILL.md \
   .agents/skills/agentmemory-mcp/agents/openai.yaml; do
   need_file "$path"
@@ -1037,6 +1043,7 @@ need_file scripts/agent-tech-stack-lib.sh
 need_executable scripts/agent-tech-stack-lib.sh
 need_executable scripts/agent-hook.sh
 need_executable scripts/agent-guard.sh
+need_file scripts/agent-resources.py
 need_executable scripts/agent-tier.py
 need_executable scripts/agent-local-only-check.sh
 need_executable scripts/harness-kit.sh
@@ -1068,6 +1075,92 @@ else
   warn "python3 not found; skipped Claude settings JSON validation"
 fi
 
+# Local settings may survive a three-way upgrade unchanged. Inspect the active
+# files only. A configured hook still needs the host's trust and permission.
+host_checks="$(python3 -I -S - "$ROOT_DIR" <<'PY' 2>/dev/null || true
+import json
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+
+
+def hooks(name):
+    try:
+        settings = json.loads((root / name).read_text(encoding="utf-8"))
+        if not settings.get("disableAllHooks") and isinstance(settings.get("hooks"), dict):
+            return settings["hooks"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {}
+
+
+def entries(items):
+    if isinstance(items, list):
+        yield from (item for item in items if isinstance(item, dict))
+
+
+def check(label, config, command, matcher=None, block=False, event=None):
+    event = event or ("PreToolUse" if matcher else "SessionStart")
+    for group in entries(config.get(event)):
+        if group.get("matcher") != matcher or group.get("if"):
+            continue
+        for hook in entries(group.get("hooks")):
+            if (hook.get("type") == "command" and hook.get("command") == command
+                    and not hook.get("async") and not hook.get("if")
+                    and (not block or hook.get("onFailure") == "block")):
+                print(label)
+                return
+
+
+claude = hooks(".claude/settings.json")
+codex = hooks(".codex/hooks.json")
+check("claude-delegate", claude, '"$CLAUDE_PROJECT_DIR"/scripts/agent-hook.sh claude-delegate',
+      "^(Agent|Task)$", block=True)
+check("claude-start", claude, '"$CLAUDE_PROJECT_DIR"/scripts/agent-hook.sh claude-session-start')
+check("codex-delegate", codex,
+      """sh -c 'echo "Codex subagents disabled. Use a manual handoff. Do not retry." >&2; exit 2'""",
+      "^(spawn_agent|Agent|resume_agent|spawn_agents_on_csv|followup_task)$")
+check("codex-start", codex,
+      """sh -c 'root=$(git rev-parse --show-toplevel) && exec "$root/scripts/agent-hook.sh" codex-session-start'""")
+for host, config, guard in (
+        ("claude", claude, '"$CLAUDE_PROJECT_DIR"/scripts/agent-hook.sh claude-context'),
+        ("codex", codex, """sh -c 'root=$(git rev-parse --show-toplevel) && exec "$root/scripts/agent-hook.sh" codex-context'""")):
+    for event in ("PreToolUse", "UserPromptSubmit", "Stop", "Interrupt" if host == "codex" else "StopFailure"):
+        close = host == "claude" and event == "Stop"
+        check(host + "-" + event, config, guard.replace("claude-context", "close-out") if close else guard,
+              ".*" if event == "PreToolUse" else None, block=(host == "claude" and not close), event=event)
+config = root / ".codex/config.toml"
+if config.is_file():
+    content = config.read_text(encoding="utf-8")
+    try:
+        import tomllib
+    except ImportError:
+        # Older system Python can only recognize the generated stanza.
+        disabled = re.search(r"^\[agents\]\s+enabled\s*=\s*false\s*$", content, re.M)
+    else:
+        disabled = tomllib.loads(content).get("agents", {}).get("enabled") is False
+    if disabled:
+        print("codex-disabled")
+PY
+)"
+if [[ "$host_checks" == *claude-delegate* ]]; then
+  ok "Claude settings include the kit's Agent/Task confirmation hook"
+else
+  warn "Claude delegation guard unconfirmed: review the Agent/Task hook in .claude/settings.json"
+fi
+if [[ "$host_checks" == *claude-start* ]]; then
+  ok "Claude SessionStart configured"
+else
+  warn "Claude SessionStart missing or changed in .claude/settings.json"
+fi
+if [[ "$host_checks" == *codex-delegate* ]]; then
+  ok "Codex PreToolUse delegation guard configured"
+else
+  warn "Codex PreToolUse delegation guard missing or changed in .codex/hooks.json"
+fi
+
 # The hook path may also start at "$CLAUDE_PROJECT_DIR", which keeps it working
 # after the agent changes directory.
 if grep -Eq '(\./|[$][{]?CLAUDE_PROJECT_DIR[}]?(\\")?/)scripts/agent-hook\.sh(\\")? claude-pretool' "$ROOT_DIR/.claude/settings.json"; then
@@ -1092,6 +1185,22 @@ else
 fi
 
 if [[ "$WORKFLOW_PRESET" != "infra" && "$WORKFLOW_PRESET" != "none" ]]; then
+  if [[ "$host_checks" == *codex-disabled* ]]; then
+    ok "Codex native subagents disabled in .codex/config.toml"
+  else
+    warn "Codex native subagents may be enabled. Review agents.enabled in .codex/config.toml"
+  fi
+  for entry in claude-PreToolUse claude-UserPromptSubmit claude-Stop claude-StopFailure \
+               codex-PreToolUse codex-UserPromptSubmit codex-Stop codex-Interrupt; do
+    if ! grep -Fxq "$entry" <<<"$host_checks"; then
+      warn "Context pause hook missing or changed ($entry). Review active settings and upgrade candidates."
+    fi
+  done
+  if [[ "$host_checks" == *codex-start* ]]; then
+    ok "Codex SessionStart configured"
+  else
+    warn "Codex SessionStart missing or changed in .codex/hooks.json"
+  fi
   if grep -Fq 'codex-preflight' "$ROOT_DIR/.codex/codex-mode.sh"; then
     ok "Codex helper calls shared hook preflight"
   else

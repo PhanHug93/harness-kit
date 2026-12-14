@@ -375,7 +375,7 @@ def main(argv=None):
         old_defaults = (default_target / "docs/agent-configs/model-profiles.json").read_bytes()
         upgrade(default_target, "old-defaults-upgrade", apply=True)
         default_doc = json.loads((default_target / "docs/agent-configs/seats.json").read_text())
-        check("old uncustomized defaults adopt Astra ultra", default_doc["seats"]["gate"]["occupant"]["model"] == "gpt-6-astra" and default_doc["seats"]["gate"]["occupant"]["effort"] == "ultra")
+        check("old uncustomized defaults adopt Astra 6.3 xhigh", default_doc["seats"]["gate"]["occupant"]["model"] == "gpt-6.3-astra" and default_doc["seats"]["gate"]["occupant"]["effort"] == "xhigh")
         check("old default input is retained", (default_target / "docs/agent-configs/model-profiles.json").read_bytes() == old_defaults)
 
         fresh = WORK / "fresh"

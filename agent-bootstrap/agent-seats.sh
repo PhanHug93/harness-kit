@@ -20,6 +20,7 @@ usage() {
     "  scripts/agent-seats.sh show                       # roster + warnings (read-only)" \
     "  scripts/agent-seats.sh validate                   # exit 1 on an invalid assignment (read-only)" \
     "  scripts/agent-seats.sh suggest                    # proposed roster (read-only)" \
+    "  scripts/agent-seats.sh council [--task <id>] [--wizard | --menu | --json]  # explicit user requests only; see council --help" \
     "  scripts/agent-seats.sh wizard [--yes]             # interactive assignment on a TTY; --yes accepts suggestions" \
     "  scripts/agent-seats.sh set <seat|route> --host <claude|codex|gemini|cursor|windsurf|human> \\" \
     "        [--model <id> --effort <e>] [--fallback-model <id> --fallback-effort <e>] [--no-fallback]" \
@@ -41,6 +42,10 @@ usage() {
     "        # @owner on Codex (a seat not yet there takes its project occupant on Codex, else @verify's, else @gate's)" \
     "  scripts/agent-seats.sh set <seat> --host <h> [...] --task <id> --reason TEXT [--by TAG]" \
     "  scripts/agent-seats.sh history --task <id>       # the change log, oldest first" \
+    "  scripts/agent-seats.sh handoff <seat> --task <id>  # latest relevant sections, read-only" \
+    "  scripts/agent-seats.sh session --host claude|codex # read-only startup hints for direct sessions" \
+    "  scripts/agent-seats.sh basis --task <id> --recipe TEXT --environment ID [--against DIGEST] -- FILE..." \
+    "        # one check's non-secret inputs (root-relative). A match never establishes a pass." \
     "  scripts/agent-seats.sh check <seat> --host claude|codex [--task <id>]   # ok: (0) or STOP: (1)" \
     "  scripts/agent-seats.sh resolve <seat> --task <id> | open-packet | tier-line --task <id> --tier <t> | close-line --task <id>" \
     "        # for the launchers and agent-tier.py; without --task, check uses the only open packet" \
@@ -130,15 +135,18 @@ LEGACY_BUNDLE_DEFAULT = {"reasoning_effort": "xhigh", "planning_model": "gpt-5.6
                          "reviewing_model": "gpt-5.6-sol", "planning_fallback_model": "gpt-5.6-terra",
                          "coding_fallback_model": "gpt-5.6-terra", "reviewing_fallback_model": "gpt-5.6-terra"}
 DEFAULT_CATALOG = {
+    "gpt-6.3-astra": {"host": "codex", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "default_effort": "xhigh"},
     "gpt-6-astra": {"host": "codex", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"], "default_effort": "ultra"},
     "gpt-5.6-luna": {"host": "codex", "efforts": ["low", "medium", "high", "xhigh", "max"], "default_effort": "xhigh"},
     "gpt-5.6-terra": {"host": "codex", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"], "default_effort": "xhigh"},
 }
+DEFAULT_CODEX = {"host": "codex", "model": "gpt-6.3-astra", "effort": "xhigh",
+                 "fallback_model": "gpt-5.6-terra", "fallback_effort": "xhigh"}
 DEFAULT_SEATS = {
     "spec": {"host": "claude"},
-    "gate": {"host": "codex", "model": "gpt-6-astra", "effort": "ultra", "fallback_model": "gpt-5.6-terra", "fallback_effort": "xhigh"},
-    "build": {"host": "codex", "model": "gpt-5.6-luna", "effort": "xhigh", "fallback_model": "gpt-5.6-terra", "fallback_effort": "xhigh"},
-    "verify": {"host": "codex", "model": "gpt-6-astra", "effort": "ultra", "fallback_model": "gpt-5.6-terra", "fallback_effort": "xhigh"},
+    "gate": DEFAULT_CODEX,
+    "build": DEFAULT_CODEX,
+    "verify": DEFAULT_CODEX,
     "audit": {"host": "claude"},
     "owner": {"host": "human"},
 }
@@ -918,7 +926,7 @@ PRESETS = ("project", "claude", "codex")
 TIER_SEATS = {"small": ("spec", "build"), "medium": ("spec", "build", "verify"),
               "large": ("spec", "gate", "build", "verify", "audit")}
 HOST_NAMES = {"claude": "Claude", "codex": "Codex", "human": "You"}
-PACKET_COMMANDS = ("use", "history", "check", "open-packet", "tier-line", "close-line")
+PACKET_COMMANDS = ("use", "history", "check", "handoff", "open-packet", "tier-line", "close-line")
 
 
 def take_opts(tokens, names):
@@ -962,17 +970,32 @@ def packet_closed(folder):
     return False
 
 
-def open_packets():
-    """Packets whose state.json is readable and not closed, by name."""
+def open_states(strict=False):
+    """The launcher skips unreadable state. Direct sessions must never guess."""
     root = tasks_dir()
+    if strict and (root.is_symlink() or root.parent.is_symlink()):
+        raise SeatsError("linked task root")
     if not root.is_dir():
-        return []
-    found = []
-    for folder in sorted(p for p in root.iterdir() if p.is_dir() and TASK_ID.fullmatch(p.name)):
-        doc, error = read_json(folder / "state.json")
-        if error is None and isinstance(doc, dict) and doc.get("status") != "closed":
-            found.append(folder.name)
-    return found
+        return
+    for folder in sorted(p for p in root.iterdir() if TASK_ID.fullmatch(p.name)):
+        path = folder / "state.json"
+        if strict and (folder.is_symlink() or path.is_symlink()):
+            raise SeatsError("linked packet state")
+        if not folder.is_dir() or not path.exists():
+            continue
+        if strict and (not path.is_file() or path.stat().st_size > 1024 * 1024):
+            raise SeatsError("invalid packet state")
+        doc, error = read_json(path)
+        if error or not isinstance(doc, dict):
+            if strict:
+                raise SeatsError("invalid packet state")
+            continue
+        if doc.get("status") != "closed":
+            yield folder.name, doc
+
+
+def open_packets():
+    return [task for task, _ in open_states()]
 
 
 def project_doc():
@@ -1152,6 +1175,7 @@ def change_packet(task, by, reason, describe, compute):
     if not BY_RE.fullmatch(by):
         raise SeatsError(f"--by must be user or a seat tag like @spec (got: {by!r})")
     lock_packet(folder)
+    ensure_no_worker(folder)
     if packet_closed(folder):
         raise SeatsError(f"task {task} is closed; its seats no longer change")
     project = project_doc()
@@ -1218,10 +1242,271 @@ def history_line(entry):
     return f"{entry['at']} {entry['by']} {entry['change']}: {entry['reason']} ({details})"
 
 
+# Handoffs are read-only navigation. Never interpolate packet prose, paths
+# from state or previous verdicts into a command or a model prompt.
+HANDOFF = {
+    "spec": ("task gate implementation verify audit", "Amend the affected criteria and answer open gaps. Keep settled decisions."),
+    "gate": ("task gate implementation", "Check the latest spec delta and open gaps. Update affected plan steps only."),
+    "build": ("task gate implementation verify audit", "Use the approved plan and target open findings. Own verification once."),
+    "verify": ("task gate implementation verify audit", "Review the actual diff against criteria. Inspect the build report before retesting."),
+    "audit": ("task gate implementation verify audit", "Independently check decisions, coverage, contradictions and residual risk."),
+    "owner": ("task verify audit", "Resolve open questions and risks."),
+}
+ARTIFACTS = {
+    "task": ("task.md", "## Specification revision", None),
+    "gate": ("gate-review.md", "### Attempt", "## Pre-coding technical review"),
+    "implementation": ("implementation.md", "## Implementation attempt", None),
+    "verify": ("verify-review.md", "### Attempt", "## Final technical review"),
+    "audit": ("audit-review.md", "## Cross-review attempt", None),
+}
+
+
+def checked_packet(task):
+    folder = task_folder(task)
+    if any(p.is_symlink() for p in (folder.parent.parent, folder.parent, folder)):
+        raise SeatsError("refusing a linked packet directory")
+    return folder
+
+
+def latest_location(folder, kind):
+    name, heading, old_section = ARTIFACTS[kind]
+    path = folder / name
+    if path.is_symlink():
+        return name + " (unsafe link)"
+    legacy = not path.exists() and kind in ("gate", "verify", "audit")
+    if legacy:
+        path = folder / ("claude-review.md" if kind == "audit" else "codex-review.md")
+    if path.is_symlink() or not path.is_file():
+        return None
+    # The old combined Codex review has two independent Attempt sequences.
+    active = not legacy or not old_section
+    last, fence = None, None
+    try:
+        with path.open(encoding="utf-8-sig") as stream:
+            for number, line in enumerate(stream, 1):
+                text = line.strip()
+                if fence:
+                    if text.startswith(fence) and not text.strip(fence[0]):
+                        fence = None
+                    continue
+                marker = re.match(r"(\x60{3,}|~{3,})", text)
+                if marker:
+                    fence = marker[1]
+                elif legacy and old_section and text.startswith("## "):
+                    active = text == old_section
+                elif active and re.fullmatch(heading + r" [0-9]+\b.*", text):
+                    last = number
+    except (OSError, UnicodeError):
+        return path.name + " (unreadable)"
+    if last:
+        return f"{path.name}:{last}"
+    return path.name if not legacy or not old_section else None
+
+
+def handoff(task, seat):
+    folder = checked_packet(task)
+    kinds, action = HANDOFF[seat]
+    if not folder.is_dir():
+        out("No packet yet. Check the request and tier before proceeding.")
+        return
+    refs = [latest_location(folder, k) for k in kinds.split()]
+    out("Check state.json, scope and owner decisions first. Use the latest attempts and open findings.")
+    if any(refs):
+        out("Latest sections to inspect: " + ", ".join(filter(None, refs)) + ".")
+    # Keep the host prompt bounded even when a packet contains years of history.
+    state = folder.parent.parent / "state"
+    path = state / "evidence" / (task + ".json")
+    if not any(p.is_symlink() for p in (state, path.parent, path)) and path.is_file():
+        data, error = read_json(path)
+        name = data.get("report") if not error and isinstance(data, dict) else None
+        if isinstance(name, str) and re.fullmatch(r"[a-z0-9-]+-(verify|report)\.json", name):
+            out(f"Prior evidence: .agents/state/{name}. Check the packet digest and log before reuse.")
+    size = sum(p.stat().st_size for p in folder.glob("*.md") if not p.is_symlink() and p.is_file())
+    if size > 131072:
+        out("Long packet. Read only current sections. Offer a fresh session if context is crowded.")
+    out(action + " Cite valid evidence by attempt. Recheck changed or uncertain inputs. Never inherit a verdict.")
+
+
+def ensure_no_worker(folder):
+    path = folder / "orchestration.json"
+    if path.is_symlink():
+        raise SeatsError("linked run history")
+    runs, error = read_json(path)
+    if error == "missing":
+        return
+    if error or not isinstance(runs, list) or any(not isinstance(r, dict) or r.get("status") == "running" for r in runs):
+        raise SeatsError("STOP. Check tier report before another seat or roster change")
+
+
+def packet_mode(task):
+    folder = checked_packet(task)
+    path = folder / "tier.json"
+    if path.is_symlink():
+        raise SeatsError("linked tier record")
+    record, error = read_json(path)
+    if error == "missing":
+        return {}
+    if error or not isinstance(record, dict):
+        raise SeatsError("invalid tier record")
+    return record
+
+
+def coordinating(tier, host):
+    import hashlib
+    sid = ((os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("AGENT_HOST_SESSION_ID"))
+           if host == "claude" else os.environ.get("CODEX_THREAD_ID"))
+    return sid and tier.get("coordinator") == host + "-" + hashlib.sha256(sid.encode()).hexdigest()
+
+
+def check_mode(task, seat=None, host=None):
+    tier = packet_mode(task)
+    if tier.get("mode") == "pending":
+        raise SeatsError(f"STOP. Ask the user for standalone or orchestrator. Run tier mode <choice> --task {task}")
+    if tier.get("mode") == "orchestrator":
+        if os.environ.get("AGENT_SEAT_LAUNCH") == "manual":
+            raise SeatsError("STOP. Dispatch from the coordinating conversation or explicitly switch to standalone")
+        if seat in ("audit", "verify") and coordinating(tier, host):
+            raise SeatsError("STOP. The coordinator cannot provide its own independent review")
+    if not os.environ.get("CODEX_HARNESS_SESSION"):
+        ensure_no_worker(checked_packet(task))
+
+
+def direct_session(host):
+    """Only validated identifiers and fixed messages go into session context."""
+    states = open_states(strict=True)
+    first = next(states, None)
+    if not first:
+        out("No open packet. Confirm a tier before starting substantive work.")
+        return
+    if next(states, None):
+        out("Several open packets. Ask the user to choose before resuming. Never select by recency.")
+        return
+    task, state = first
+    tier = packet_mode(task)
+    if tier.get("mode") == "pending":
+        out(f"STOP. Ask the user for standalone or orchestrator. Run scripts/agent-guard.sh tier mode <choice> --task {task}.")
+        return
+    seat = next((key for key, meta in SEAT_META.items() if meta["phase"] == state.get("phase")), None)
+    if (not seat or state.get("task_id", task) != task or state.get("status") not in ("open", "awaiting_user")
+            or state.get("seat", "@" + seat) != "@" + seat):
+        raise SeatsError("inconsistent task or phase")
+    if seat == "owner":
+        out(f"Packet {task} is in resolution. If awaiting_user, show the pending question first. Wait for the owner.")
+        return
+    if state["status"] != "open":
+        raise SeatsError("invalid waiting state")
+    project = project_doc()
+    occupants, _ = effective(task, project)
+    assigned = occupants[seat].get("host")
+    expected = {"human": "user", "claude": "claude", "codex": "codex"}.get(assigned, "agent")
+    if assigned not in HOSTS or state.get("owner", expected) != expected:
+        raise SeatsError("inconsistent packet owner")
+    if tier.get("mode") == "orchestrator":
+        if coordinating(tier, host):
+            out(f"You coordinate {task} in orchestrator mode. Read scripts/agent-guard.sh tier report --task {task}.")
+            ensure_no_worker(checked_packet(task))
+            if assigned == "codex":
+                out(f"Only if approved and due, run .codex/codex-mode.sh @{seat} --task {task} --exec once. "
+                    "Summarize the answer, evidence and unresolved issues. Never retry automatically.")
+                return
+            if seat in ("verify", "audit"):
+                out(f"STOP. Hand @{seat} to an independent session.")
+                return
+    if assigned != host:
+        out(f"If resuming {task}, STOP. @{seat} belongs to {assigned}. Give the user a manual handoff.")
+        return
+    out(f"If resuming {task}, check @{seat} ({state['phase']}) against the live packet and seat contract.")
+    handoff(task, seat)
+
+
+def evidence_basis(tokens):
+    """Compare only declared inputs. Never bless a verdict or execute a recipe."""
+    import fnmatch
+    import hashlib
+    import subprocess
+
+    if "--" not in tokens:
+        raise SeatsError("basis requires -- followed by the exact input files")
+    i = tokens.index("--")
+    opts, extra = take_opts(tokens[:i], ("task", "recipe", "environment", "against"))
+    files = sorted(set(tokens[i+1:]))
+    if (extra or not files or not opts.get("task")
+            or any(opts.get(k, "").strip().lower() in ("", "unknown", "n/a", "none")
+                   for k in ("recipe", "environment"))):
+        raise SeatsError("basis needs --task, --recipe, --environment and files (see --help)")
+    if "against" in opts and not re.fullmatch("[a-f0-9]{64}", opts["against"]):
+        raise SeatsError("--against needs the earlier SHA-256 digest")
+    task = opts["task"]
+    root, folder = configured_root(), checked_packet(task)
+
+    def plain(path):
+        if not path.is_file() or path.resolve(strict=True) != path:
+            raise SeatsError("basis needs existing regular files without links")
+
+    def digest(path):
+        plain(path)
+        h = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(131072), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def capture(*argv):
+        return subprocess.run(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              check=True, stdin=subprocess.DEVNULL).stdout
+
+    try:
+        plain(folder / "state.json")
+        state, error = read_json(folder / "state.json")
+        if (error or not isinstance(state, dict) or state.get("task_id") != task
+                or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", str(state.get("base_commit", "")))):
+            raise SeatsError("cannot establish the packet and its full base_commit")
+        # Scope, decisions and base matter even if the working tree did not change.
+        decisions = folder / "user-decision.md"
+        data = ["basis-v1", task, state["base_commit"], digest(folder / "task.md"),
+                digest(decisions) if os.path.lexists(decisions) else None, opts["recipe"], opts["environment"]]
+        if capture("git", "rev-parse", "--show-prefix").strip():
+            raise SeatsError("basis must use the repository root")
+        policy = pathlib.Path(os.environ["SEATS_HOOK"])
+        patterns = capture(str(policy), "no-scan-paths").decode().splitlines()
+        if not patterns:
+            raise SeatsError("missing no-scan policy")
+        for name in files:
+            path = pathlib.Path(name)
+            if (path.is_absolute() or not path.parts or path.as_posix() != name or ".." in path.parts
+                    or any(p.lower() in (".git", ".agents") for p in path.parts)
+                    or any(fnmatch.fnmatchcase(name.lower(), pat.lower() + ("*" if pat.endswith("/") else ""))
+                           for pat in patterns)):
+                raise SeatsError("basis requires project-relative inputs outside no-scan paths")
+            file = root / path
+            data.append((name, digest(file), file.stat().st_mode))
+        # Literal pathspecs include the staged blob even when unstaged edits
+        # hide it. New untracked files already contribute their content above.
+        index = capture("git", "--literal-pathspecs", "ls-files", "--stage", "-z", "--", *files)
+        if any(not row.partition(b"\t")[0].endswith(b" 0") for row in index.split(b"\0") if row):
+            raise SeatsError("unresolved index entries")
+        data.append(hashlib.sha256(index).hexdigest())
+    except (OSError, UnicodeError, RuntimeError, subprocess.CalledProcessError) as exc:
+        raise SeatsError("cannot establish inputs, check packet, files, Git and no-scan policy") from exc
+    key = hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+    if "against" not in opts:
+        out(key)
+    elif key != opts["against"]:
+        raise SeatsError("inputs changed: recheck the affected evidence")
+    else:
+        out("Declared inputs match. Check coverage and the original result independently.")
+    return 0
+
+
 def packet_main():
     task_opts = ("task", "reason", "by", "tier", "host") if cmd == "check" else ("task", "reason", "by", "tier")
     opts, rest = take_opts(args, task_opts)
     task = opts.get("task")
+    if cmd == "handoff":
+        if not task or len(rest) != 1 or len(opts) != 1:
+            raise SeatsError("handoff needs one seat and --task <id>")
+        handoff(task, seat_from_arg(rest[0]))
+        return 0
     if cmd == "open-packet":
         if rest or opts:
             raise SeatsError("open-packet takes no arguments")
@@ -1244,6 +1529,8 @@ def packet_main():
         project = project_doc()
         occupants, doc = effective(task, project)
         has_packet = bool(task) and task_folder(task).is_dir()
+        if has_packet:
+            check_mode(task, seat, host)
         if task and not has_packet:
             where = f"the project roster (no packet {task} yet)"
         else:
@@ -1251,6 +1538,8 @@ def packet_main():
         occ = occupants[seat]
         if occ.get("host") == host:
             out(f"ok: @{seat} sits on {host} for {where}")
+            if has_packet:
+                handoff(task, seat)
             return 0
         if occ.get("host") == "codex":
             there = f"open it with .codex/codex-mode.sh @{seat}" + (f" --task {task}" if task else "")
@@ -1276,6 +1565,8 @@ def packet_main():
     if cmd == "resolve":
         if len(rest) != 1:
             raise SeatsError("resolve requires exactly one seat or route (see --help)")
+        if os.environ.get("AGENT_SEAT_LAUNCH") in ("manual", "coordinator"):
+            check_mode(task)
         seat = seat_from_arg(rest[0])
         occupants, _ = effective(task, project_doc())
         occ = occupants[seat]
@@ -1357,7 +1648,342 @@ def packet_main():
     raise SeatsError(f"{cmd} does not take --task")
 
 
+# User-led review. Default preview is read-only. Journal commands never launch a model.
+COUNCIL_LEVELS = ("light", "normal", "heavy")
+COUNCIL_MENU = """Council · chọn số hoặc nhập tên
+Loại     1 technical (3 senior cùng chuyên môn) · 2 hybrid (4 vai)
+Lĩnh vực Nhập chuyên môn hoặc - cho hybrid
+Mức      1 light · 2 normal · 3 heavy
+Vòng     1–3, tối đa theo mức. Dừng ngay khi đủ bằng chứng.
+Phiên    1 shared (chung) · 2 independent (độc lập, cần duyệt riêng)
+Ví dụ    1 | Kotlin Coroutines | normal | 2 | 1"""
+
+
+def council_packet(task):
+    folder = checked_packet(task)
+    path = folder / "state.json"
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+        raise SeatsError("missing or unsafe packet state")
+    state, error = read_json(path)
+    if (error or not isinstance(state, dict) or state.get("task_id") != task
+            or state.get("status") not in ("open","closed","awaiting_user")):
+        raise SeatsError("council needs a matching packet")
+    seat = next((k for k, v in SEAT_META.items() if v["phase"] == state.get("phase")), None)
+    if not seat and state.get("phase") != "closed":
+        raise SeatsError("unknown packet phase")
+    kinds = list(ARTIFACTS)
+    refs = [latest_location(folder, k) for k in kinds]
+    decisions = folder / "user-decision.md"
+    sources = ["state.json"]
+    if not decisions.is_symlink() and decisions.is_file():
+        sources.append(decisions.name)
+    return dict(task=task, seat="@" + seat if seat else None, phase=state["phase"],
+                read=sources + [r for r in refs if r],
+                return_to="independent")
+
+
+def council_progress(schedule, events):
+    # Each event describes an outcome supplied by the caller, never proof of a run.
+    status, current, used = "preview", 1, set()
+    for value in events:
+        action, colon, detail = value.partition(":")
+        detail = detail.strip().casefold()
+        if status in ("done", "owner", "retired", "reconfirm"):
+            raise SeatsError("council has stopped; no automatic retries")
+        if action != "next" and colon:
+            raise SeatsError("only next accepts a counterexample or evidence ID")
+        if status == "paused":
+            if action not in ("merge", "replace"):
+                raise SeatsError("paused: choose merge or replace")
+            status = "reconfirm" if action == "merge" else "retired"
+        elif action == "pause":
+            status = "paused"
+        elif action in ("gap", "critical", "stop"):
+            status = "owner"
+        elif status in ("need_counterexample", "need_evidence"):
+            if action != "next" or not detail or detail in used:
+                raise SeatsError("a distinct counterexample or evidence ID is required")
+            if status == "need_evidence" and not re.fullmatch(r"[\w./-]+[:#@-][\w./-]+", detail):
+                raise SeatsError("name a new evidence reference, e.g. test-44 or Store.swift:18")
+            used.add(detail)
+            current += 1
+            status = "review"
+        elif action == "agree":
+            status = "done"
+        elif action == "conflict":
+            status = ("owner" if current == len(schedule) else
+                      "need_counterexample" if current == 1 else "need_evidence")
+        else:
+            raise SeatsError("invalid council event or round transition")
+    return status, current
+
+
+def council_line(value):
+    if not value or not value.strip() or not value.isprintable() or len(value) > 2048:
+        raise SeatsError("expected a nonempty line of at most 2048 characters")
+    return value.strip()
+
+
+def council_submit(record, opts):
+    seat = opts.submit
+    if record["status"] != "review" or seat not in record["pending"]:
+        raise SeatsError("this contribution is not due")
+    reviewer = "shared"
+    if record["format"] == "independent":
+        reviewer = council_line(opts.reviewer)
+        for item in record["findings"]:
+            if (seat == item["seat"]) != (reviewer == item["reviewer"]):
+                raise SeatsError("independent seats require different, consistent reviewer references")
+    elif opts.reviewer:
+        raise SeatsError("shared sessions cannot claim an independent reviewer")
+    if opts.tokens is not None and opts.tokens < 0:
+        raise SeatsError("negative token count")
+    record["findings"].append(dict(seat=seat, reviewer=reviewer, round=record["current_round"],
+                                   finding=council_line(opts.finding), evidence=council_line(opts.evidence),
+                                   tokens=opts.tokens, at=utc_now()))
+    record["pending"].remove(seat)
+    record["reported_tokens"] += opts.tokens or 0
+    record["unmetered"] += int(opts.tokens is None)
+
+
+def council_advance(record, events):
+    if len(events) != 1:
+        raise SeatsError("record one transition at a time")
+    event = council_line(events[0])
+    if event in ("agree", "conflict") and record["pending"]:
+        raise SeatsError("collect all scheduled contributions before deciding")
+    record["events"].append(event)
+    status, current = council_progress(record["schedule"], record["events"])
+    if current != record["current_round"]:
+        record["pending"] = list(record["schedule"][current-1])
+    if status != "review":
+        record["pending"] = []
+    record.update(status=status, current_round=current)
+
+
+def council_journal(opts, plan=None):
+    """Record user-led review contributions. No launch, seat assignment or packet writes."""
+    import secrets
+    import tempfile
+    folder = configured_root()
+    for component in (".agents", "state", "councils"):
+        folder = folder / component
+        if folder.is_symlink():
+            raise SeatsError("refusing a linked council directory")
+    cid = secrets.token_hex(12) if plan else opts.id
+    if not re.fullmatch("[a-f0-9]{24}", cid):
+        raise SeatsError("invalid council id")
+    if plan:
+        folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (cid + ".json")
+    lock_packet(folder)
+    if path.is_symlink() or (plan and path.exists()):
+        raise SeatsError("unsafe council record")
+    if plan:
+        record = dict(plan, schema="council/v1", id=cid, status="review", created=utc_now(),
+                      pending=list(plan["schedule"][0]), events=[], findings=[],
+                      report=None, reported_tokens=0, unmetered=0)
+    else:
+        record, error = read_json(path)
+        if (error or not isinstance(record, dict) or record.get("schema") != "council/v1"
+                or record.get("id") != cid):
+            raise SeatsError("invalid or missing council")
+        if opts.submit:
+            council_submit(record, opts)
+        elif opts.event:
+            council_advance(record, opts.event)
+        elif opts.conclude:
+            if record["report"] or record["status"] not in ("done", "owner"):
+                raise SeatsError("conclude once after agreement or escalation")
+            record["report"] = dict(recommendation=council_line(opts.conclude),
+                                    confidence=council_line(opts.confidence),
+                                    dissent=council_line(opts.dissent),
+                                    rejected=council_line(opts.rejected), at=utc_now())
+    if plan or opts.submit or opts.event or opts.conclude:
+        with tempfile.NamedTemporaryFile("w", dir=folder, delete=False) as f:
+            tmp = pathlib.Path(f.name)
+            try:
+                json.dump(record, f, ensure_ascii=False, indent=2)
+                f.close()
+                os.replace(tmp, path)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+    if opts.json:
+        out(json.dumps(record, ensure_ascii=False))
+    else:
+        out(f"{cid} · {record['status']} · V{record['current_round']} · pending "
+            f"{','.join(record['pending']) or '-'} · reported tokens {record['reported_tokens']} "
+            f"· unknown {record['unmetered']}")
+        out(f".agents/state/councils/{cid}.json")
+        if record["report"]:
+            for field, value in record["report"].items():
+                out(f"{field} · {value}")
+    return 0
+
+
+def council(tokens):
+    import argparse
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            raise SeatsError(message)
+
+    parser = Parser(prog="agent-seats.sh council", allow_abbrev=False,
+                    description="Preview or record a separate user-led review. No model calls or delegation.",
+                    epilog=COUNCIL_MENU, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    for name in ("wizard", "menu", "json"):
+        mode.add_argument("--" + name, action="store_true")
+    for name in ("task", "question", "answer", "profile", "domain", "level", "rounds", "format", "reason"):
+        parser.add_argument("--" + name)
+    parser.add_argument("--start", action="store_true", help="open a separate local journal")
+    parser.add_argument("--id", help="read or update one existing review")
+    parser.add_argument("--submit", choices=tuple("ABCD"))
+    parser.add_argument("--tokens", type=int)
+    for name in ("finding", "evidence", "reviewer", "conclude", "dissent", "rejected"):
+        parser.add_argument("--" + name)
+    parser.add_argument("--confidence", choices=("low", "medium", "high"))
+    parser.add_argument("--user-requested", action="store_true",
+                        help="declare the user's explicit Council request for this question only")
+    parser.add_argument("--risk", choices=("local", "cross", "irreversible"))
+    parser.add_argument("--disputed", action="store_true")
+    parser.add_argument("--event", action="append", default=[],
+                        help="simulate agree, conflict, next:REF, gap, critical, stop, pause, merge or replace")
+    opts = parser.parse_args(tokens)
+    # A person can open a blank wizard directly. Agents and pipelines must
+    # declare the request on each invocation, before reading packet context.
+    # This declaration is not proof of identity or authorization to delegate.
+    direct = sys.stdin.isatty() and (not tokens or tokens == ["--wizard"])
+    if not opts.user_requested and not direct:
+        if opts.json:
+            out(json.dumps({"status": "user_request_required"}))
+            return 1
+        raise SeatsError("Council requires an explicit user request for this question. Continue the current seat.")
+    if opts.id is not None:
+        if any(getattr(opts, name) is not None for name in (
+                "task", "question", "answer", "profile", "domain", "level", "rounds", "format", "reason", "risk"
+        )) or opts.start or opts.menu or opts.wizard or opts.disputed:
+            raise SeatsError("the recorded scope and configuration cannot change")
+        if sum(bool(x) for x in (opts.submit, opts.conclude, opts.event)) > 1:
+            raise SeatsError("choose one journal action")
+    elif opts.submit or opts.conclude is not None or (opts.start and (opts.event or opts.menu)):
+        raise SeatsError("use --id for journal updates")
+    if not opts.submit and any(x is not None for x in (opts.finding, opts.evidence, opts.reviewer, opts.tokens)):
+        raise SeatsError("use --submit for contributions")
+    if not opts.conclude and any(x is not None for x in (opts.confidence, opts.dissent, opts.rejected)):
+        raise SeatsError("use --conclude for the final recommendation")
+    if opts.id is not None:
+        return council_journal(opts)
+    wizard = opts.wizard or direct
+    if opts.menu or tokens == ["--user-requested"]:
+        out(COUNCIL_MENU)
+        return 0
+    packet = council_packet(opts.task) if opts.task is not None else None
+    if opts.answer is not None:
+        fields = [s.strip() for s in opts.answer.split("|")]
+        if len(fields) != 5 or any(v is not None for v in (opts.profile, opts.domain, opts.level, opts.rounds, opts.format)):
+            raise SeatsError("use --answer 'profile | domain | level | rounds | format' or individual options")
+        opts.profile, opts.domain, opts.level, opts.rounds, opts.format = fields
+    if wizard:
+        out(COUNCIL_MENU)
+
+    def field(value, prompt, choices=(), default=""):
+        if value is None and wizard:
+            value = ask(prompt + (f" [{default}]" if default else "") + "> ", default)
+        value = (value or default).strip()
+        if not value.isprintable() and value:
+            raise SeatsError("use a single line of printable text")
+        if not choices or not value:
+            return value
+        for n, option in enumerate(choices, 1):
+            if value.casefold() in (str(n), option):
+                return option
+        raise SeatsError(f"{prompt}: choose " + ", ".join(choices))
+
+    suggested = ("heavy" if opts.risk == "irreversible" else
+                 "normal" if opts.disputed or opts.risk == "cross" else
+                 "light" if opts.risk == "local" else None)
+    question = field(opts.question, "Câu hỏi")
+    profile = field(opts.profile, "Loại 1/2", ("technical", "hybrid"))
+    domain = field(opts.domain, "Chuyên môn") if profile == "technical" else ""
+    if profile == "hybrid" and opts.domain not in ("", "-", None):
+        raise SeatsError("use technical for a shared specialty, or - for hybrid")
+    hint = f" (gợi ý {suggested})" if suggested else ""
+    level = field(opts.level, "Mức 1/2/3" + hint, COUNCIL_LEVELS)
+    maximum = COUNCIL_LEVELS.index(level) + 1 if level else 3
+    rounds = int(field(opts.rounds, "Số vòng tối đa", tuple(str(n) for n in range(1, maximum + 1)), str(maximum)))
+    form = field(opts.format, "Phiên 1/2", ("shared", "independent"), "shared")
+    missing = [k for k, v in (("question", question), ("profile", profile), ("level", level)) if not v]
+    if profile == "technical" and domain in ("", "-"):
+        missing.append("domain")
+    reason = opts.reason
+    if level and suggested and maximum < COUNCIL_LEVELS.index(suggested) + 1:
+        reason = field(reason, "Lý do giảm mức")
+        if not reason:
+            missing.append("reason")
+    if missing:
+        if opts.event:
+            raise SeatsError("complete the council configuration first")
+        if opts.json:
+            out(json.dumps(dict(status="needs_input", missing=missing, suggested=suggested, packet=packet)))
+        else:
+            out("Cần nhập: " + ", ".join(missing) + hint + ". Xem council --user-requested --menu.")
+        return 0
+
+    if profile == "technical":
+        roles = [("Senior · " + domain, focus) for focus in ("thiết kế", "phản ví dụ", "bằng chứng")]
+    else:
+        roles = [("Planner/BA", "phạm vi"), ("Dev Lead", "kiến trúc"), ("QC", "hồi quy"), ("Tester", "bằng chứng")]
+    seats = [dict(id=k, role=r, focus=f) for k, (r, f) in zip("ABCD", roles)]
+    ids = [s["id"] for s in seats]
+    schedule = [ids, ids[:2], ids[-1:]][:rounds]
+    status, current = council_progress(schedule, opts.event)
+    result = dict(schema="council-preview/v0", status=status, question=question, packet=packet,
+                  suggested=suggested, level=level, reason=reason, profile=profile, format=form,
+                  approval_required=form == "independent", seats=seats, rounds=rounds, schedule=schedule,
+                  max_contributions=sum(map(len, schedule)), current_round=current, model_calls=0)
+    if opts.start:
+        return council_journal(opts, result)
+    if opts.json:
+        out(json.dumps(result, ensure_ascii=False))
+        return 0
+    out(f"{question}  [{level} · {form} · tối đa {rounds} vòng]")
+    if packet:
+        out(f"{packet['task']} · {packet['seat']} → {packet['return_to']} | " + ", ".join(packet["read"]))
+    for seat in seats:
+        out(f"{seat['id']}  {seat['role']} — {seat['focus']}")
+    out("Dự kiến: " + " → ".join(f"V{n}: {'+'.join(group)}" for n, group in enumerate(schedule, 1)))
+    if form == "independent":
+        out("Phiên độc lập cần người dùng duyệt riêng. Không tự tạo agent.")
+    guidance = {
+        "preview": "Chỉ mở vòng tiếp theo khi cần.",
+        "review": "Chỉ xét điểm còn tranh luận.",
+        "need_counterexample": "Cần phản ví dụ mới để mở vòng 2.",
+        "need_evidence": "Cần mã bằng chứng mới để mở vòng 3.",
+        "owner": "Dừng và chuyển chủ packet.",
+        "paused": "Chờ người dùng chọn Gộp hoặc Nạp chồng.",
+        "reconfirm": "Xác nhận lại phạm vi sau khi gộp.",
+        "retired": "Dừng phạm vi cũ tại điểm an toàn và giữ bằng chứng.",
+        "done": "Ghi kết luận vào báo cáo Council độc lập.",
+    }
+    out(f"Mô phỏng · {status} · V{current} · 0 lần gọi model. {guidance[status]}")
+    return 0
+
+
 def main():
+    if cmd == "council":
+        return council(args)
+    if cmd == "session":
+        if len(args) != 2 or args[0] != "--host" or args[1] not in ("codex", "claude"):
+            raise SeatsError("session requires --host claude|codex")
+        try:
+            direct_session(args[1])
+        except (SeatsError, OSError, ValueError, TypeError, RuntimeError):
+            out("STOP before packet work. Resolve unreadable or inconsistent state, phase or roster with the user.")
+        return 0
+    if cmd == "basis":
+        return evidence_basis(args)
     if cmd in PACKET_COMMANDS or (cmd in ("show", "set", "resolve", "model-overlap") and "--task" in args):
         return packet_main()
     if cmd == "set" and any(a in ("--reason", "--by") for a in args):
@@ -1553,11 +2179,19 @@ PY
 
 cmd="${1:-}"
 case "$cmd" in
-  show|validate|suggest|wizard|set|init|reset|render|roster-block|resolve|model-info|conflict|model-overlap|roster-check|use|history|check|open-packet|tier-line|close-line)
+  session|council)
+    # Startup reads only the installed project. Ignore inherited seat overrides
+    # and exclude project modules from the Python import path.
+    shift
+    SEATS_FILE="$PROJECT_ROOT/docs/agent-configs/seats.json" LEGACY_PROFILES="$LEGACY_PROFILES" \
+      AGENTS_MD="$PROJECT_ROOT/AGENTS.md" AGENT_SEATS_PROJECT_ROOT="$PROJECT_ROOT" \
+      python3 -I -S -c "$SEATS_PY" "$cmd" "$@"
+    ;;
+  show|validate|suggest|wizard|set|init|reset|render|roster-block|resolve|model-info|conflict|model-overlap|roster-check|use|history|check|handoff|basis|open-packet|tier-line|close-line)
     python3 -c 'import sys' >/dev/null 2>&1 || fail "python3 is required (a working interpreter, not the macOS command-line-tools stub)"
     shift
     SEATS_FILE="$SEATS_FILE" LEGACY_PROFILES="$LEGACY_PROFILES" AGENTS_MD="$AGENTS_MD" \
-      AGENT_SEATS_PROJECT_ROOT="$SEATS_PROJECT_ROOT" \
+      AGENT_SEATS_PROJECT_ROOT="$SEATS_PROJECT_ROOT" SEATS_HOOK="$SCRIPT_DIR/agent-hook.sh" \
       python3 -c "$SEATS_PY" "$cmd" "$@"
     ;;
   -h|--help|help|"")

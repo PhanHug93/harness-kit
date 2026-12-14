@@ -36,8 +36,9 @@ tag or source branch to complete a feature PR.
 | `agent-tech-stack-lib.sh` | Runtime detector library for generated full-workflow projects. | Must match `--workflow full` generated `scripts/agent-tech-stack-lib.sh`. |
 | `agent-hook.sh` | Runtime hook for generated full-workflow projects. | Must match `--workflow full` generated `scripts/agent-hook.sh`. |
 | `agent-guard.sh` | Agent Guard Lite runtime for generated projects. | Must match `--workflow full` generated `scripts/agent-guard.sh`. |
-| `agent-tier.py` | Change-tier program (`suggest`, `set`, `show`, `list`, `close`, `stats`) that `agent-guard.sh tier` runs; it alone writes `.agents/tasks/<id>/tier.json`. | Must match canonical home export and generated target `scripts/agent-tier.py`. |
-| `agent-seats.sh` | Runtime seat assignment, migration, validation, and roster renderer for generated full-workflow projects. | Must match `--workflow full` generated `scripts/agent-seats.sh`. |
+| `agent-resources.py` | Shared verification evidence and resource budgets. | Must match home export and generated `scripts/agent-resources.py`. |
+| `agent-tier.py` | Change tiers, packet modes, coordinator runs, reports and context decisions. Only this program writes `.agents/tasks/<id>/tier.json`. | Must match canonical home export and generated target `scripts/agent-tier.py`. |
+| `agent-seats.sh` | Runtime seat assignment, migration, validation, roster rendering and council previews and independent journals for full projects. | Must match `--workflow full` generated `scripts/agent-seats.sh`. |
 | `agent-onboarding.sh` | Runtime onboarding readiness helper for generated full-workflow projects. | Must match `--workflow full` generated `scripts/agent-onboarding.sh`. |
 | `agent-local-only-check.sh` | Runtime Git hygiene checker that blocks harness-kit generated files from being pushed. | Must match generated target `scripts/agent-local-only-check.sh` and pre-push hook expectations. |
 | `detect-agent-tech-stack.sh` | Runtime detector entrypoint for generated full-workflow projects. | Must match `--workflow full` generated `scripts/detect-agent-tech-stack.sh`. |

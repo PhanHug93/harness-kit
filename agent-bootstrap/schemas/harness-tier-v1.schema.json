@@ -13,6 +13,9 @@
     "base_ref": { "type": ["string", "null"] },
     "start_commit": { "type": "string" },
     "declared": { "$ref": "#/$defs/tierOrNull" },
+    "mode": { "enum": ["pending", "standalone", "orchestrator"] },
+    "coordinator": { "type": "string", "pattern": "^(claude|codex)-[a-f0-9]{64}$" },
+    "scope_id": { "type": "string" },
     "suggested": { "$ref": "#/$defs/tierOrNull" },
     "suggestion_inputs": { "type": "object" },
     "reason": { "type": ["string", "null"] },
@@ -29,7 +32,7 @@
         "additionalProperties": false,
         "properties": {
           "at": { "type": "string" },
-          "event": { "enum": ["suggest", "set", "checkpoint", "close"] },
+          "event": { "enum": ["suggest", "set", "checkpoint", "close", "mode", "retry"] },
           "tier": { "$ref": "#/$defs/tierOrNull" },
           "printed_by": { "type": "string" },
           "recorded_by": { "type": "string" },

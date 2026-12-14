@@ -1929,6 +1929,7 @@ for canonical_file in \
   agent-hook.sh \
   agent-guard.sh \
   agent-tier.py \
+  agent-resources.py \
   agent-seats.sh \
   agent-onboarding.sh \
   agent-local-only-check.sh \
@@ -2060,6 +2061,7 @@ for root_runtime_snapshot in \
   agent-hook.sh \
   agent-guard.sh \
   agent-tier.py \
+  agent-resources.py \
   agent-seats.sh \
   agent-onboarding.sh \
   agent-tech-stack-lib.sh \
@@ -2192,8 +2194,8 @@ import json, sys
 doc = json.load(open(sys.argv[1]))
 assert doc["schema"] == "agent-seats/v1"
 assert set(doc["seats"]) == {"spec", "gate", "build", "verify", "audit", "owner"}
-for seat, model, effort in (("gate", "gpt-6-astra", "ultra"), ("build", "gpt-5.6-luna", "xhigh"), ("verify", "gpt-6-astra", "ultra")):
-    assert doc["seats"][seat]["occupant"] == {"host": "codex", "model": model, "effort": effort, "fallback_model": "gpt-5.6-terra", "fallback_effort": "xhigh"}
+for seat in ("gate", "build", "verify"):
+    assert doc["seats"][seat]["occupant"] == {"host": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "fallback_model": "gpt-5.6-terra", "fallback_effort": "xhigh"}
 assert doc["seats"]["spec"]["occupant"] == {"host": "claude"}
 assert doc["seats"]["audit"]["occupant"] == {"host": "claude"}
 assert doc["seats"]["owner"]["occupant"] == {"host": "human"}
@@ -2459,7 +2461,8 @@ need_not_contains "$(sed -n '1,20p' "$TMP_DIR/.agents/skills/agentmemory-mcp/SKI
 [[ -f "$TMP_DIR/.agents/skills/doubt-driven/SKILL.md" ]] || fail "full bootstrap did not generate doubt-driven skill"
 need_contains "$(cat "$TMP_DIR/.agents/skills/doubt-driven/SKILL.md")" "CLAIM" "doubt-driven procedure"
 need_contains "$(cat "$TMP_DIR/.agents/skills/doubt-driven/SKILL.md")" "addyosmani/agent-skills (MIT)" "doubt-driven attribution"
-need_contains "$(cat "$TMP_DIR/.agents/skills/doubt-driven/SKILL.md")" "a self-review, not an independent one" "doubt-driven names a self-review"
+need_contains "$(cat "$TMP_DIR/.agents/skills/doubt-driven/SKILL.md")" "Label your own work a self-review" "doubt-driven names a self-review"
+need_contains "$(cat "$TMP_DIR/.agents/skills/doubt-driven/SKILL.md")" "independent review stays pending" "self-review leaves the independent gate open"
 need_contains "$(cat "$TMP_DIR/docs/agent-configs/llm-council-agent-workflow.md")" "doubt-driven" "council references doubt-driven"
 need_not_contains "$(cat "$TMP_DIR/AGENTS.md")" "agents must read and apply:" "AGENTS must not eagerly load all workflow docs"
 need_not_contains "$(cat "$TMP_DIR/CLAUDE.md")" "Read \`AGENTS.md\` first, then apply:" "CLAUDE must not eagerly load all workflow docs"
@@ -2778,7 +2781,7 @@ capture_task3_codex_launch() {
   need_contains "$output" "Model source: $expected_source" "$label launch model source"
 }
 
-capture_task3_codex_launch "gate seat" @gate gpt-6-astra default ultra
+capture_task3_codex_launch "gate seat" @gate gpt-6.3-astra default xhigh
 need_contains "$(cat "$TASK3_CAPTURE")" "SEAT LOCK: @gate" "gate seat lock"
 need_contains "$(cat "$TASK3_CAPTURE")" "follow section @gate of docs/agent-configs/agent-mode-contracts.md" "gate seed points to its section"
 need_not_contains "$(cat "$TASK3_CAPTURE")" "MODE LOCK" "gate seed carries no mode lock"
@@ -2789,8 +2792,9 @@ need_contains "$task3_planning_out" "planning: removed: use @spec" "the removed 
 task3_spec_out="$( (unset CODEX_HARNESS_SESSION CODEX_MODEL_OVERRIDE CODEX_USE_FALLBACK; cd "$TMP_DIR" && fixture_workspace env PATH="$TASK3_FAKEBIN:$PATH" CODEX_CAPTURE_FILE="$TASK3_CAPTURE" "$TASK3_CODEX_MODE" @spec) 2>&1 || true)"
 need_contains "$task3_spec_out" "seat @spec is occupied by claude" "@spec held by claude is refused"
 [[ ! -e "$TASK3_CAPTURE" ]] || fail "@spec launched Codex for a claude-held seat"
-capture_task3_codex_launch "build seat" @build gpt-5.6-luna default xhigh
-capture_task3_codex_launch "verify seat" @verify gpt-6-astra default ultra
+capture_task3_codex_launch "build seat" @build gpt-6.3-astra default xhigh
+need_contains "$(cat "$TASK3_CAPTURE")" "model_overlap=gate,verify" "shared default model in build seed"
+capture_task3_codex_launch "verify seat" @verify gpt-6.3-astra default xhigh
 reviewing_seed="$(cat "$TASK3_CAPTURE")"
 severity_rule="Severity names its trigger condition and frequency, or is marked as an estimate."
 need_contains "$reviewing_seed" "follow section @verify of docs/agent-configs/agent-mode-contracts.md" "verify seed points to its section"
@@ -2812,10 +2816,10 @@ with open(p, "w") as f: json.dump(d, f)
 PY_TASK3_CATALOG
 capture_task3_codex_launch "build route override" @build custom-coder CODEX_CODING_MODEL_OVERRIDE xhigh CODEX_CODING_MODEL_OVERRIDE=custom-coder
 capture_task3_codex_launch "global override precedence" @build global-model CODEX_MODEL_OVERRIDE xhigh CODEX_MODEL_OVERRIDE=global-model CODEX_CODING_MODEL_OVERRIDE=custom-coder CODEX_USE_FALLBACK=1
-capture_task3_codex_launch "reasoning override" @build gpt-5.6-luna default high CODEX_REASONING_EFFORT=high
-capture_task3_codex_launch "build on the gate model" @build gpt-6-astra CODEX_CODING_MODEL_OVERRIDE ultra CODEX_CODING_MODEL_OVERRIDE=gpt-6-astra
-need_contains "$(cat "$TASK3_CAPTURE")" "model_overlap=gate" "model overlap seed fact"
-need_contains "$(cat "$TASK3_OUTPUT")" "WARN: model_overlap=gate" "model overlap printed warning"
+capture_task3_codex_launch "reasoning override" @build gpt-6.3-astra default high CODEX_REASONING_EFFORT=high
+capture_task3_codex_launch "build on the gate model" @build gpt-6.3-astra CODEX_CODING_MODEL_OVERRIDE xhigh CODEX_CODING_MODEL_OVERRIDE=gpt-6.3-astra
+need_contains "$(cat "$TASK3_CAPTURE")" "model_overlap=gate,verify" "model overlap seed fact"
+need_contains "$(cat "$TASK3_OUTPUT")" "WARN: model_overlap=gate,verify" "model overlap printed warning"
 need_not_contains "$(cat "$TASK3_CAPTURE")$(cat "$TASK3_OUTPUT")" "authorization=" "launcher never writes an authorization"
 
 write_task3_invalid_profile() {
