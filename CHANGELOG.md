@@ -1,5 +1,68 @@
 # Changelog
 
+## 2026.12.15.1 — Council review fixes for turns, delegation, checks and upgrades
+
+- Claude Code: Esc and exit end the turn (`Interrupt`, `SessionEnd`), and a
+  resumed session ends a turn left by a crash. The next prompt no longer
+  asks for `MERGE:` or `REPLACE:`. A turn that another window of the same
+  session still runs stays open (the kit records the host process of each
+  turn), so a second window asks for the prefix, and its Esc, Stop or exit
+  leave that turn running. When the process list cannot be read, a resume,
+  Esc or exit keeps the turn as before (the next prompt asks). The kit
+  queues events per conversation and decides prompts before looking up the
+  window. A matching Codex turn ID needs no lookup. If the queue fails or
+  expires, tools still check for a pause, and prompts and turn endings use
+  the ordinary lock without ordering. Claude Esc and exit still keep a turn
+  that another window may run. A changed turn token protects a replacement
+  from a late Stop. Hooks clear invalid queue entries when possible.
+- Claude Code: the delegation guard asks in `auto` mode too, so subagents
+  work in the mode most sessions use. `dontAsk` and `bypassPermissions`
+  still refuse.
+- Verification `paths` take common globs: `src/**/*.tsx` covers
+  `src/Button.tsx`, a folder covers its files and `./` the whole project,
+  also below the Git root. A skipped targeted check prints a note.
+- Claude Stop rechecks a failed worker check, also one an earlier release
+  marked, and waits while a seat it started is still running (a reused
+  process id or an ended, unreaped process does not count; an age it cannot read, also from a failed
+  `ps`, counts as running, and a retry waits too). When another seat holds the verification
+  lock, Stop warns and the next Stop verifies the change. A linked state
+  folder, `diff.relative=true`, staged-only changes, a folder name with a
+  leading space and a damaged packet no longer break close-out. A turn record that cannot be written warns instead of blocking.
+- Codex hooks find the nearest kit (a folder with the kit lock, or a Git
+  root with a kit hook) when it sits below the Git root, and block when that
+  kit's hook is missing or not an executable file. Root
+  installs keep the same commands; installs in a subfolder must trust the
+  hooks again with `/hooks`.
+- An update whose apply or migration failed resumes as an update on the next
+  run, so its migrations run. The record keeps the start version of the
+  oldest unfinished update and counts while the installed lock is newer, so
+  a later failed update or its rollback does not lose it. A record that
+  cannot be read, or a record without the installed lock, stops the run
+  until it is fixed or removed.
+- `.claude/settings.json` merges key by key when a line merge fails (a
+  reformatted file). A project's own settings file gains the kit's hooks
+  instead of a candidate. A kit entry that replaces another takes its place;
+  repeated or reordered list entries, an entry with no clear place, or one
+  the project placed against the kit's order, stay a conflict. A linked kit
+  file is never updated or merged (a candidate goes beside it; the preview
+  sees the link, and the lock change it causes; `--reset` still replaces
+  it; `--take-kit all` leaves it and its candidate for review, and the report
+  marks it and says how to merge it by hand). A stale pin through a link
+  says to replace the link first (`--keep-local` refuses links). The run
+  report lists every open item in full (`open`), not only the first few the
+  console shows. A line merge that would repeat a list entry, such as a hook, is no
+  merge. A replaced file keeps its mode, and
+  temporary copies stay private until it is set. A temporary file that
+  cannot be created stops the run with that reason.
+- A `CLAUDE.md` without the `@AGENTS.md` import gains it, with a backup; the
+  upgrade plan shows it as a merge and counts it as a write of a tracked
+  file, also when the preview cannot write it. A pinned file (also a stale pin, or any while the project knowledge
+  is damaged), a link or a read-only file is only reported, and the doctor
+  warns while the import is missing.
+- `release-smoke.sh` runs from inside a Claude Code or Codex session. The
+  tool version check reads through wrapper scripts such as an nvm shim
+  (only the command they run and the variables it uses).
+
 ## 2026.12.14.1 — Packet orchestration, resource budgets and reusable verification across seats
 
 - Prepare the release from its proposed tag with `scripts/release.sh --prepare-tag`.

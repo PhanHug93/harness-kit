@@ -13,7 +13,7 @@ if [[ -n "${AGENT_BOOTSTRAP_STAMP:-}" ]]; then
   fi
   STAMP="$AGENT_BOOTSTRAP_STAMP"
 fi
-AGENT_BOOTSTRAP_VERSION="2026.12.14.1"
+AGENT_BOOTSTRAP_VERSION="2026.12.15.1"
 AGENT_BOOTSTRAP_CHANNEL="stable"
 WORKFLOW_PRESET="infra"
 IGNORE_TARGET=""
@@ -55,6 +55,11 @@ source "$LIB_DIR/onboarding.sh"
 
 warn() {
   printf 'warn: %s\n' "$*" >&2
+}
+
+fail() {
+  echo "ERROR: $*" >&2
+  exit 1
 }
 
 usage() {
@@ -1508,22 +1513,42 @@ def digest(path, root=None):
 
 
 actions = {}
+imports = set()
 with open(plan_log, encoding="utf-8") as handle:
     for line in handle:
         action, rel = line.rstrip("\n").split("\t", 1)
         if rel.startswith(".tools/") or ".generated." in rel:
             continue
+        if action == "import":
+            imports.add(rel)
+            continue
         actions.setdefault(rel, action)
+# The staged copy resolves links; the real run never writes a linked file
+# (a candidate goes beside it) and never adds the import to one. The lock is
+# machine state its writer replaces, so its write stays visible.
+for rel in list(actions):
+    if rel != "docs/agent-configs/agent-bootstrap.lock.json" and os.path.islink(os.path.join(target, rel)):
+        imports.discard(rel)
+        if actions[rel] in ("update", "merge"):
+            actions[rel] = "conflict"
+# The @AGENTS.md line added to a CLAUDE.md is a merge; beside a candidate
+# (a conflict) the file is still written, so the item says so.
+for rel in imports:
+    if actions.get(rel) in ("kept", "unchanged"):
+        actions[rel] = "merge"
 files = []
 for rel in sorted(actions):
     action = actions[rel]
     real = os.path.join(target, rel)
     if action == "create" and (os.path.lexists(real)):
         action = "unsafe"
-    files.append({"path": rel, "action": action,
+    entry = {"path": rel, "action": action,
                   "baseline_sha256": digest(os.path.join(baseline_dir, rel), target),
                   "local_sha256": digest(real, target),
-                  "new_sha256": digest(os.path.join(plan_log + ".new", rel))})
+                  "new_sha256": digest(os.path.join(plan_log + ".new", rel))}
+    if rel in imports:
+        entry["adds_import"] = True
+    files.append(entry)
 print(json.dumps({
     "schema": "agent-bootstrap-upgrade-plan/v1",
     "target": target,
@@ -1817,6 +1842,7 @@ main() {
   else
     write_infra_tool_entrypoints
   fi
+  ensure_claude_import
   write_ignore_block
   harness_journal_finalize
 

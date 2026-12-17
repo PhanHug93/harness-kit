@@ -50,7 +50,8 @@
             "additionalProperties": false,
             "properties": {
               "path": {"$ref": "#/$defs/relpath"},
-              "candidate": {"type": "string"}
+              "candidate": {"type": "string"},
+              "link": {"$ref": "#/$defs/relpath", "description": "The part of the path that is a symbolic link: the kit does not write through it, so the file is merged by hand."}
             }
           }
         },
@@ -100,6 +101,7 @@
         }
       }
     },
+    "open": {"type": "array", "items": {"type": "string"}, "description": "The open items the console lists, in full (the console shows the first few)."},
     "next": {"type": "array", "items": {"type": "string"}},
     "notes": {"type": "array", "items": {"type": "string"}},
     "memory_note": {

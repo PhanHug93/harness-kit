@@ -112,11 +112,13 @@ compute_apply_state() {
   fi
 }
 
-# True when the lock exists and equals its harness baseline copy.
+# True when the lock exists and equals its harness baseline copy. A linked
+# lock (also seen from a preview's staged copy) is rewritten, never merged.
 lock_matches_baseline() {
   local lock="$1" rel base
-  [[ -f "$lock" && ! -L "$lock" ]] || return 1
+  [[ -f "$lock" ]] || return 1
   rel="$(harness_baseline_relpath "$lock")" || return 1
+  ! harness_path_is_link "$lock" "$rel" || return 1
   harness_baseline_readable "$rel" || return 1
   base="$(harness_baseline_file "$rel")"
   cmp -s "$lock" "$base"

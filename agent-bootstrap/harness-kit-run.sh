@@ -269,7 +269,8 @@ def cmd_writes(plan_path, reset):
     if reset == "true":
         actions |= {"kept", "conflict"}
     for item in plan_files(plan_path):
-        if item.get("action") in actions and not (reset == "true" and item["path"] in USER_OWNED):
+        if ((item.get("action") in actions or item.get("adds_import") is True)
+                and not (reset == "true" and item["path"] in USER_OWNED)):
             print(item["path"])
 
 
@@ -448,6 +449,17 @@ def newest_candidate(root, rel):
     return os.path.relpath(os.path.join(folder, found[-1]), root) if found else ""
 
 
+def link_in(root, rel):
+    """The first part of REL that is a symbolic link, or "" for none."""
+    current, parts = root, []
+    for part in rel.split("/"):
+        current = os.path.join(current, part)
+        parts.append(part)
+        if os.path.islink(current):
+            return "/".join(parts)
+    return ""
+
+
 def stamp_of(conflicts):
     stamps = sorted({c["candidate"].rsplit(".generated.", 1)[-1] for c in conflicts if c["candidate"]})
     return stamps[-1] if len(stamps) == 1 else "*"
@@ -480,10 +492,18 @@ def cmd_report(run_dir):
     classes = {}
     source = os.path.join(run_dir, "apply-plan.tsv")
     if os.path.isfile(source):
+        imports = set()
         for action, rel in rows(source, 2):
             if rel.startswith(".tools/") or ".generated." in rel:
                 continue
+            if action == "import":
+                imports.add(rel)
+                continue
             classes.setdefault(rel, action)
+        # The @AGENTS.md line added to a project's own CLAUDE.md is a merge.
+        for rel in imports:
+            if classes.get(rel) in ("kept", "unchanged"):
+                classes[rel] = "merge"
     else:
         for item in plan_files(os.path.join(run_dir, "plan.json")):
             classes.setdefault(item["path"], item.get("action", ""))
@@ -504,7 +524,10 @@ def cmd_report(run_dir):
         counts[action] = counts.get(action, 0) + 1
     conflicts = []
     for rel in sorted(r for r, a in classes.items() if a == "conflict"):
-        conflicts.append({"path": rel, "candidate": newest_candidate(root, rel)})
+        entry = {"path": rel, "candidate": newest_candidate(root, rel)}
+        if link_in(root, rel):
+            entry["link"] = link_in(root, rel)
+        conflicts.append(entry)
     stale = lines(os.path.join(run_dir, "stale-pins.txt"))
     cleared = lines(os.path.join(run_dir, "cleared.txt"))
     files = {"counts": dict(sorted(counts.items())), "conflicts": conflicts,
@@ -555,24 +578,46 @@ def cmd_report(run_dir):
     for entry in migrations["pending"]:
         items.append(("decision %s (%s): %s" % (entry["id"], entry["summary"], entry["accept"]),
                       [entry["accept"], entry["decline"]]))
+    # The kit never writes through a symbolic link, and --resolved and
+    # --take-kit refuse one: a linked file is merged by hand.
+    linked = [c for c in conflicts if c.get("link")]
+    if len(linked) == 1:
+        item = linked[0]
+        where = ("%s is a symbolic link" % q(item["path"]) if item["link"] == item["path"]
+                 else "%s goes through the symbolic link %s" % (q(item["path"]), q(item["link"])))
+        items.append(("conflict %s, which the kit does not write through: merge its kit version (%s) into the "
+                      "linked file by hand, or replace the link with a regular copy and run %s again"
+                      % (where, item["candidate"] or "written beside it when the run applies", cmd), []))
+    elif linked:
+        items.append(("%d conflicts go through symbolic links, which the kit does not write through (\"link\" in "
+                      "the report's conflicts): merge each kit version into the linked file by hand, or replace the "
+                      "links with regular copies and run %s again" % (len(linked), cmd), []))
+    plain = [c for c in conflicts if c not in linked]
     conflict_cmds = []
-    if len(conflicts) > 5:
+    if len(plain) > 5:
         conflict_cmds.append("%s --take-kit all" % cmd)
-    for item in conflicts:
+    for item in plain:
         conflict_cmds += ["%s --resolved %s" % (cmd, q(item["path"])), "%s --take-kit %s" % (cmd, q(item["path"]))]
-    if len(conflicts) > 2:
+    if len(plain) > 2:
         text = ("%d conflicts (kit versions in *.generated.%s, listed in the report): keep yours with %s --resolved PATH, "
-                "or take the kit's with --take-kit PATH" % (len(conflicts), stamp_of(conflicts), cmd))
-        if len(conflicts) > 5:
-            text += "; --take-kit all takes every one (keeps backups; undo with --rollback <its stamp>)"
+                "or take the kit's with --take-kit PATH" % (len(plain), stamp_of(plain), cmd))
+        if len(plain) > 5:
+            text += ("; --take-kit all takes every one%s (keeps backups; undo with --rollback <its stamp>)"
+                     % (" but the linked files" if linked else ""))
         items.append((text, conflict_cmds))
     else:
-        for item in conflicts:
+        for item in plain:
             rel = q(item["path"])
             items.append(("conflict %s (kit version: %s): keep yours with %s --resolved %s, or --take-kit %s"
                           % (rel, item["candidate"] or "none", cmd, rel, rel),
                           ["%s --resolved %s" % (cmd, rel), "%s --take-kit %s" % (cmd, rel)]))
     for rel in stale:
+        if link_in(root, rel):
+            # --keep-local refuses a path through a link.
+            items.append(("stale pin %s (edited after --keep-local) goes through the symbolic link %s: replace the "
+                          "link with a regular copy, then re-pin with %s --keep-local %s"
+                          % (q(rel), q(link_in(root, rel)), cmd, q(rel)), []))
+            continue
         items.append(("stale pin %s (edited after --keep-local): re-pin with %s --keep-local %s" % (rel, cmd, q(rel)),
                       ["%s --keep-local %s" % (cmd, q(rel))]))
     if failed and applied:
@@ -612,7 +657,7 @@ def cmd_report(run_dir):
     report = {"schema": "harness-kit-run-report/v1", "mode": env["R_MODE"], "from": env.get("R_FROM", ""),
               "to": env["R_TO"], "stamp": stamp, "result": result, "plan_only": plan_only,
               "verify_skipped": verify_skipped, "phases": phases, "files": files,
-              "migrations": migrations, "verify": verify, "next": nexts,
+              "migrations": migrations, "verify": verify, "open": [text for text, _ in items], "next": nexts,
               "notes": lines(os.path.join(run_dir, "notes.txt")), "memory_note": "\n".join(memo)}
     if reason:
         report["reason"] = reason
@@ -865,6 +910,18 @@ migration_meta_kind() {
     export TARGET_DIR KIT_DIR STAMP JOURNAL_DIR
     _mig_exec "$(migration_file "$1")" meta 2>/dev/null | cut -f3
   ) || true
+}
+
+# path_has_link PATH: some part of the project path is a symbolic link.
+path_has_link() {
+  local current="$TARGET" part
+  local -a parts
+  IFS=/ read -r -a parts <<<"$1"
+  for part in "${parts[@]}"; do
+    current="$current/$part"
+    [ ! -L "$current" ] || return 0
+  done
+  return 1
 }
 
 # check_user_path OPTION PATH [file]: a project file, not harness or Git state,
@@ -1129,8 +1186,34 @@ begin_run() {
   RUN_STARTED=true
 }
 
+# An update records where it started before apply moves the lock, and clears
+# it once its migrations ran. While the installed lock is newer than that start,
+# a rerun after a failure, an interrupt or a rollback of a later update is still
+# the update from the start version, not a reinstall that skips its migrations.
+# A rollback to the start version (or older) leaves a record that no longer
+# counts, and an unreadable lock never runs as an update, so nothing is lost.
+# A record that exists but cannot be read (status 2) stops the run: it may
+# hold the only trace of migrations still to run.
+pending_update_file() { printf '%s/%s/pending-update\n' "$TARGET" "$STATE_REL"; }
+pending_update_record() { # prints the recorded start version, if any
+  local file version
+  file="$(pending_update_file)"
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  { [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ]; } || return 2
+  version="$(cat "$file" 2>/dev/null)" || return 2
+  is_version "$version" || return 2
+  printf '%s\n' "$version"
+}
+pending_update_from() { # LOCK-VERSION
+  local version
+  version="$(pending_update_record)" || return 2
+  if [ -n "$version" ] && is_version "$1" && [[ "$(_mig_key "$version")" < "$(_mig_key "$1")" ]]; then
+    printf '%s\n' "$version"
+  fi
+}
+
 preflight() {
-  local lock_state lock_version lock_workflow
+  local lock_state lock_version lock_workflow pending_from pending_bad=false
   start_phase preflight
   IFS='|' read -r lock_state lock_version lock_workflow <<<"$(py lock "$TARGET")"
   FROM=""
@@ -1150,9 +1233,22 @@ preflight() {
       ;;
     *) MODE=unknown ;; # the lock could not be read at all: never run as an update
   esac
+  pending_from="$(pending_update_from "$FROM")" || { pending_from=""; pending_bad=true; }
+  if [ -n "$pending_from" ] && [[ "$(_mig_key "$pending_from")" < "$(_mig_key "$KIT_VERSION")" ]] &&
+    { [ "$MODE" = reinstall ] || { [ "$MODE" = update ] && [[ "$(_mig_key "$pending_from")" < "$(_mig_key "$FROM")" ]]; }; }; then
+    printf 'the update from %s did not finish; this run completes it\n' "$pending_from" >>"$RUN_DIR/notes.txt"
+    FROM="$pending_from"
+    MODE=update
+  fi
   # Generation does not read the lock's preset, so it is always passed.
   [ -n "$WORKFLOW" ] || WORKFLOW="${lock_workflow:-full}"
   print_mode_line
+  if [ "$MODE" = install ] && { [ "$pending_bad" = true ] || [ -n "$(pending_update_record 2>/dev/null || true)" ]; }; then
+    refuse preflight "the installed lock docs/agent-configs/agent-bootstrap.lock.json is missing, but $STATE_REL/pending-update records an update that did not finish; restore the lock from Git or a backup, or remove that record to install afresh"
+  fi
+  if [ "$pending_bad" = true ] && { [ "$MODE" = update ] || [ "$MODE" = reinstall ]; }; then
+    refuse preflight "cannot read $STATE_REL/pending-update, the record of an unfinished update; fix its permissions or content (a kit version), or remove it if no update was left unfinished"
+  fi
   if [ "$MODE" = unknown ]; then
     refuse preflight "the installed lock docs/agent-configs/agent-bootstrap.lock.json has no valid kit version (${FROM:-none}); restore it from Git or a backup, or remove it to install afresh"
   fi
@@ -1328,7 +1424,7 @@ stage() {
   for rel in ${KEEPS[@]+"${KEEPS[@]}"}; do
     gen_args+=(--keep "$rel")
   done
-  if ! bash "$GENERATOR" "${gen_args[@]}" >"$RUN_DIR/plan.json" 2>"$RUN_DIR/stage.log"; then
+  if ! AGENT_BOOTSTRAP_PLAN_FORCED="$RESET" bash "$GENERATOR" "${gen_args[@]}" >"$RUN_DIR/plan.json" 2>"$RUN_DIR/stage.log"; then
     fail_phase stage "the upgrade plan failed (see ${RUN_DIR#"$TARGET"/}/stage.log)"
   fi
   if [ "$RESET" = true ]; then
@@ -1402,7 +1498,12 @@ take_kit_step() {
   : >"$RUN_DIR/take-kit.tsv"
   if [ "$TAKE_ALL" = true ]; then
     while IFS= read -r rel; do
-      [ -n "$rel" ] && list+=("$rel")
+      [ -n "$rel" ] || continue
+      # A linked file keeps its link and its candidate for review, as an
+      # explicit --take-kit of it is refused: the link may hold project
+      # content the kit's version does not.
+      path_has_link "$rel" && continue
+      list+=("$rel")
     done < <(py conflicts "$RUN_DIR/apply-plan.tsv")
   fi
   for rel in ${TAKE_KIT[@]+"${TAKE_KIT[@]}"}; do
@@ -1451,6 +1552,13 @@ take_kit_step() {
 apply_phase() {
   local args=() rel i src reason
   start_phase apply
+  if [ "$MODE" = update ]; then
+    local pending
+    pending="$(pending_update_file)"
+    # FROM is already the oldest unfinished start (preflight resumed it).
+    { printf '%s\n' "$FROM" >"$pending.tmp.$$" && mv -f "$pending.tmp.$$" "$pending"; } ||
+      fail_phase apply "could not record the update start in $STATE_REL/pending-update"
+  fi
   APPLY_STARTED=true
   : >"$RUN_DIR/reset-preserved.txt"
   : >"$RUN_DIR/resolved.txt"
@@ -1571,6 +1679,7 @@ migrate_phase() {
   if [ "$rc" -ne 0 ]; then
     fail_phase migrate "a migration failed (see ${RUN_DIR#"$TARGET"/}/migrate.log)"
   fi
+  rm -f "$(pending_update_file)"
   test_hook migrate
   if grep -Fxq pending < <(cut -f2 "$RUN_DIR/migrations.tsv"); then
     phase_set migrate "needs review" "$((SECONDS - PHASE_T0))"

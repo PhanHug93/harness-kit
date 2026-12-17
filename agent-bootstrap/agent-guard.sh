@@ -2246,11 +2246,17 @@ commands = load_commands()
 verification = None
 if not os.environ.get("BASELINE_KEY"):
     import runpy
+    resources = {}
     try:
         resources = runpy.run_path(os.environ["VERIFY_RESOURCES"])
         verification = resources["Verification"](root, os.environ["VERIFY_TASK"], report_path,
                                                   scope, os.environ["VERIFY_REFRESH"] == "true")
     except (ValueError, OSError) as exc:
+        if isinstance(exc, resources.get("Busy", ())):
+            # Strict callers still fail on exit 4; a Stop hook only warns.
+            print(f"agent-guard: warn: {exc}", file=sys.stderr)
+            write_report("unverified", {"error": str(exc)})
+            sys.exit(4)
         write_error_report(str(exc))
         sys.exit(2)
 
@@ -2304,6 +2310,7 @@ for index, (command, declared_class) in enumerate(commands, 1):
     if verification and scope == "fast" and klass == "targeted" and not verification.affected(target_paths[index]):
         summary["skipped"] += 1
         results.append(dict(command=command, source=source, status="skipped", reason="unaffected", **{"class": klass}))
+        print(f"agent-guard: note: skipped targeted check, no changed file matches its paths: {command}", file=sys.stderr)
         continue
     if verification:
         prior = verification.lookup(command, klass)

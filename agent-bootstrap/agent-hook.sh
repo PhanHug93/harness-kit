@@ -677,15 +677,28 @@ session_instructions() {
   fi
 }
 
+# SessionStart: clear a turn left active by a conversation that ended without
+# Stop or Interrupt, so its first prompt is not paused. Never blocks.
+reset_turn() {
+  [[ "$WORKFLOW_PRESET" == full && "$2" == *'"hook_event_name"'* && -d "$PROJECT_ROOT/.agents/state/turns" ]] || return 0
+  # A warning (a damaged turn record) stays on stderr; the start never fails.
+  printf '%s' "$2" | python3 -I -S "$SCRIPT_DIR/agent-tier.py" context "$1" >/dev/null || true
+}
+
 codex_session_start() {
   # A launcher supplies the chosen seat, packet and preflight already.
   [[ "${CODEX_HARNESS_SESSION:-}" != 1 ]] || return 0
   local context input
-  if [[ ! -t 0 && -z "${CODEX_THREAD_ID:-}" ]]; then
+  if [[ ! -t 0 ]]; then
+    # Read the payload even when Codex already set CODEX_THREAD_ID: a resume
+    # must still end the turn a crash left open.
     input="$(cat || true)"
-    CODEX_THREAD_ID="$(hook_input_field "$input" session_id)"
-    export CODEX_THREAD_ID
+    if [[ -z "${CODEX_THREAD_ID:-}" ]]; then
+      CODEX_THREAD_ID="$(hook_input_field "$input" session_id)"
+      export CODEX_THREAD_ID
+    fi
   fi
+  reset_turn codex "${input:-}"
   # Run the launcher's checks in a separate process so a failed requirement
   # becomes a stop instruction instead of terminating the startup hook.
   if "$SCRIPT_DIR/agent-hook.sh" codex-preflight direct >/dev/null 2>&1; then
@@ -712,6 +725,7 @@ claude_session_start() {
     input="$(cat || true)"
   fi
   claude_anchor_env "$input"
+  reset_turn claude "$input"
   if [[ "$CLAUDE_ANCHOR_MINTED" == "true" && -n "${CLAUDE_ENV_FILE:-}" ]]; then
     printf 'export AGENT_HOST_SESSION_ID=%s\nexport AGENT_WORKSPACE_CONTEXT=%s\n' \
       "$AGENT_HOST_SESSION_ID" "$AGENT_WORKSPACE_CONTEXT" >>"$CLAUDE_ENV_FILE" 2>/dev/null || true
@@ -765,7 +779,7 @@ if sid:
             sys.exit(1)
 tool = request.get("tool_input")
 if (request.get("tool_name") not in ("Agent", "Task")
-        or request.get("permission_mode") not in ("default", "acceptEdits", "plan")
+        or request.get("permission_mode") not in ("default", "acceptEdits", "plan", "auto")
         or "agent_id" in request or not isinstance(tool, dict)
         or tool.get("run_in_background", False) is not False or "resume" in tool):
     sys.exit(1)
@@ -913,16 +927,18 @@ doctor() {
 # Reuse only a specific worker report for its own Claude conversation. Both
 # sides of verification and Stop must cover the same tree and check inputs.
 seat_verify() {
-  local stage="$1" run="$2" report="${3:-}" rc="${4:-}" snapshot status
+  local stage="$1" run="$2" report="${3:-}" rc="${4:-}" snapshot status state_dir
   [[ "$run" =~ ^[a-f0-9]{24}$ ]] || return 1
   resolve_hook_state_dir || return 1
+  # The guard prints a physical path (TMPDIR is /private/var/... on macOS).
+  state_dir="$(cd "$HOOK_STATE_DIR" 2>/dev/null && pwd -P)" || return 1
   snapshot="$HOOK_STATE_DIR/sessions/run-$run.snapshot"
   if [[ "$stage" == before-seat-verify ]]; then
     python3 -I -S "$SCRIPT_DIR/agent-tier.py" worker-check || return 1
     change_map write "$snapshot"
     return
   fi
-  [[ "$report" == "$HOOK_STATE_DIR/seat-$run-verify.json" && -f "$report" && ! -L "$report" ]] || return 1
+  [[ "$report" == "$state_dir/seat-$run-verify.json" && -f "$report" && ! -L "$report" ]] || return 1
   change_map same "$snapshot" || return 1
   status="$(python3 -I -S - "$report" "$rc" <<'PY'
 import json, sys
@@ -946,6 +962,12 @@ PY
   set_session_snapshot "${CLAUDE_CODE_SESSION_ID:-${AGENT_HOST_SESSION_ID:-}}" || return 0
   [[ -f "$SESSION_SNAPSHOT" && ! -L "$SESSION_SNAPSHOT" ]] || return 0
   local mark="$SESSION_SNAPSHOT.worker"
+  # Stop reuses only a pass. It checks any other result again, so a passing
+  # retry or a transient error does not keep the turn blocked.
+  if [[ "$status" != pass ]]; then
+    rm -f "$mark"
+    return 0
+  fi
   # A pinned digest also detects replacement of the report after close-out.
   (umask 077; printf '%s %s %s %s %s %s\n' "$run" "$(hash_text <"$report")" "$(hash_text <"$snapshot")" \
     "$AGENT_ORCH_PARENT" "$AGENT_VERIFY_TASK" "${AGENT_ORCH_GENERATION:-}" >"$mark.tmp.$$" &&
@@ -963,10 +985,36 @@ worker_report() {
   snapshot="$HOOK_STATE_DIR/sessions/run-$run.snapshot"
   [[ -f "$path" && ! -L "$path" && -f "$snapshot" && ! -L "$snapshot" ]] || return 1
   [[ "$digest" == "$(hash_text <"$path")" && "$map_digest" == "$(hash_text <"$snapshot")" ]] || return 1
+  # Only a pass is reused, also from a mark an earlier release wrote.
+  python3 -I -S -c 'import json, sys; sys.exit(json.load(open(sys.argv[1], encoding="utf-8")).get("status") != "pass")' \
+    "$path" 2>/dev/null || return 1
   AGENT_VERIFY_TASK="$task" change_map same "$snapshot" || return 1
   printf '%s\n' "$path"
 }
 
+
+# Prints the seat a background launch from this Claude conversation is still
+# running, if any (a live pid in a packet's orchestration.json).
+running_seat() {
+  python3 -I -S -B - "$PROJECT_ROOT/.agents/tasks" "$1" "$SCRIPT_DIR/agent-tier.py" <<'PY' 2>/dev/null
+import hashlib, importlib.util, json, pathlib, sys
+# -B above: loading agent-tier.py must not leave scripts/__pycache__ behind.
+spec = importlib.util.spec_from_file_location("agent_tier", sys.argv[3])
+tier = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tier)
+key = "claude-" + hashlib.sha256(sys.argv[2].encode()).hexdigest()
+for path in sorted(pathlib.Path(sys.argv[1]).glob("*/orchestration.json")):
+    try:
+        runs = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        continue
+    for run in runs if isinstance(runs, list) else []:
+        if (isinstance(run, dict) and run.get("status") == "running" and run.get("coordinator") == key
+                and tier.launcher_alive(run) is not False):
+            print("@" + str(run.get("seat")))
+            sys.exit(0)
+PY
+}
 
 close_out() {
   # Claude Code Stop hook. Verify only when the paths changed since this
@@ -986,11 +1034,19 @@ close_out() {
   claude_anchor_env "$input"
   if [[ "$WORKFLOW_PRESET" == full && "$input" == *'"hook_event_name"'* && -d "$PROJECT_ROOT/.agents/state/turns" ]]; then
     local turn_status
-    turn_status="$(printf '%s' "$input" | python3 -I -S "$SCRIPT_DIR/agent-tier.py" context claude)" || exit 2
+    # Recording the end of a turn never blocks Stop: a block here repeats forever.
+    turn_status="$(printf '%s' "$input" | python3 -I -S "$SCRIPT_DIR/agent-tier.py" context claude)" ||
+      echo "agent-hook: warn: could not record the end of this turn" >&2
     [[ "$turn_status" != paused ]] || exit 0
   fi
   [[ "$(hook_input_field "$input" stop_hook_active)" == "true" ]] && exit 0
   session="$(hook_input_field "$input" session_id)"
+  local running
+  if [[ "$WORKFLOW_PRESET" == full && -n "$session" ]] && running="$(running_seat "$session")" && [[ -n "$running" ]]; then
+    # The tree is still changing. Keep the snapshot so the next Stop checks it.
+    echo "agent-hook: $running is still running for this conversation; this Stop skips verification. Report its result when it ends." >&2
+    exit 0
+  fi
   if ! command -v python3 >/dev/null 2>&1 || ! set_session_snapshot "$session" ||
     [[ ! -f "$SESSION_SNAPSHOT" ]]; then
     echo "agent-hook: close-out skipped (no session snapshot); run scripts/agent-guard.sh pre-final --run-verify" >&2
@@ -1033,6 +1089,10 @@ if counts or status in ("fail", "error"):
     detail = ", ".join("{} {}".format(n, s) for s, n in sorted(counts.items()))
     print("block {}{}".format(status, " (" + detail + ")" if detail else ""))
     print("-")
+elif status == "unverified" and "verification busy" in str(doc.get("error") or ""):
+    # Another seat holds the packet lock: nothing ran, so the next Stop checks again.
+    print("busy")
+    print("-")
 elif status in ("pass", "unverified"):
     print(status)
     tier = doc.get("tier")
@@ -1062,8 +1122,13 @@ PY
   # Warnings: on stderr, and as systemMessage JSON on stdout, the only way
   # Claude Code shows a hook's message to the user when the hook exits 0.
   notes=()
+  local keep_snapshot=false
   case "$verdict" in
     pass) ;;
+    busy)
+      keep_snapshot=true
+      notes+=("warn: verification is busy: another seat is verifying this checkout. The next Stop verifies this change.")
+      ;;
     unverified)
       notes+=("warn: close-out verification unverified (no verification command ran); fill verification[] in docs/superpowers/specs/project-tech-stack.json; report $report")
       ;;
@@ -1099,6 +1164,7 @@ PY
     python3 -I -S -c 'import json, sys; print(json.dumps({"systemMessage": " ".join("agent-hook: " + note for note in sys.argv[1:])}))' \
       "${notes[@]}" || true
   fi
+  [[ "$keep_snapshot" == false ]] || exit 0
   change_map write "$snapshot" ||
     echo "agent-hook: warn: could not advance the session snapshot; the next close-out re-verifies" >&2
   exit 0

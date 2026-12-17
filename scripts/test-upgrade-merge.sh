@@ -320,6 +320,30 @@ item = {entry["path"]: entry for entry in json.loads(sys.argv[1])["files"]}[sys.
 assert item["action"] == sys.argv[3], item
 PY
 }
+# A linked settings file is never replaced, even when it matches the
+# baseline: the preview and the run give a candidate and the link stays.
+linkbase="$TMP_ROOT/json-linked-base"
+mkdir -p "$linkbase"
+generate "$KIT_V1" "$linkbase" >/dev/null
+mv "$linkbase/$SETTINGS_REL" "$linkbase/my-settings.json"
+chmod 600 "$linkbase/my-settings.json"
+cp -p "$linkbase/my-settings.json" "$TMP_ROOT/linkbase-before"
+ln -s ../my-settings.json "$linkbase/$SETTINGS_REL"
+settings_plan "$linkbase" conflict
+generate "$KIT_V3" "$linkbase" >/dev/null
+[[ -L "$linkbase/$SETTINGS_REL" ]] || fail "a linked settings file matching the baseline must stay a link"
+cmp -s "$linkbase/my-settings.json" "$TMP_ROOT/linkbase-before" || fail "the link target must stay as it is"
+ls "$linkbase/$SETTINGS_REL".generated.* >/dev/null 2>&1 || fail "the kit change goes to a candidate beside the link"
+# A read-only kit file the kit updates keeps its mode.
+readonly_kit="$TMP_ROOT/readonly-kit-file"
+mkdir -p "$readonly_kit"
+generate "$KIT_V1" "$readonly_kit" >/dev/null
+chmod 400 "$readonly_kit/$UPDATE_REL"
+generate "$KIT_V2" "$readonly_kit" >/dev/null
+grep -q 'Kit v2 python.' "$readonly_kit/$UPDATE_REL" || fail "a read-only unmodified kit file must be updated"
+[[ "$(ls -l "$readonly_kit/$UPDATE_REL" | cut -c1-10)" == "-r--------" ]] ||
+  fail "an updated read-only file must keep its mode: $(ls -l "$readonly_kit/$UPDATE_REL")"
+chmod 600 "$readonly_kit/$UPDATE_REL"
 # a. A local edit away from the kit change: merged, valid JSON, no candidate.
 jsonmerge="$TMP_ROOT/json-merge"
 mkdir -p "$jsonmerge"
@@ -359,9 +383,9 @@ generate "$KIT_V3" "$jsonbad" >/dev/null
 [[ -n "$(find "$jsonbad/.claude" -name 'settings.json.generated.*' -print -quit)" ]] ||
   fail "a merge that is not valid JSON must leave a candidate"
 cmp -s "$jsonbad/$SETTINGS_REL" "$TMP_ROOT/settings-bad" || fail "a settings.json that is not JSON must stay as it is"
-# d. A clean merge that repeats a key: the project added "permissions" at the
-# top, "kit v4" adds one at the end. A parser keeps the last one only, so the
-# project's rules would be lost without a word: a candidate, the local file stays.
+# d. A line merge that repeats a key: the project added "permissions" at the
+# top, "kit v4" adds one at the end. A parser would keep the last one only, so
+# the line merge is refused and the parsed merge keeps both sides' rules.
 KIT_V4="$TMP_ROOT/kit-v4"
 cp -R "$KIT_V1" "$KIT_V4"
 python3 -B - "$KIT_V4/lib/writers-docs.sh" <<'PY' || fail "cannot make kit v4"
@@ -377,11 +401,160 @@ mkdir -p "$jsondup"
 generate "$KIT_V1" "$jsondup" >/dev/null
 settings_edit "$jsondup" '  "hooks": {' '  "permissions": { "deny": ["Read(./.env)"] },'$'\n''  "hooks": {'
 cp "$jsondup/$SETTINGS_REL" "$TMP_ROOT/settings-dup"
-settings_plan "$jsondup" conflict "$KIT_V4"
+settings_plan "$jsondup" merge "$KIT_V4"
 generate "$KIT_V4" "$jsondup" >/dev/null
-[[ -n "$(find "$jsondup/.claude" -name 'settings.json.generated.*' -print -quit)" ]] ||
-  fail "a merge that repeats a key must leave a candidate"
-cmp -s "$jsondup/$SETTINGS_REL" "$TMP_ROOT/settings-dup" || fail "a settings.json merge that repeats a key must keep the local file"
+[[ -z "$(find "$jsondup/.claude" -name 'settings.json.generated.*' -print -quit)" ]] ||
+  fail "a parsed merge of both permissions must not leave a candidate"
+python3 -B -c 'import json, sys
+assert json.load(open(sys.argv[1]))["permissions"] == {"deny": ["Read(./.env)"], "allow": ["Bash(git status)"]}' \
+  "$jsondup/$SETTINGS_REL" || fail "both permission rules must survive: $(cat "$jsondup/$SETTINGS_REL")"
+# f. A tool reformatted the file (jq, format-on-save) and the project added a
+# rule: every line differs from the baseline, so the parsed merge takes it.
+jsonfmt="$TMP_ROOT/json-fmt"
+mkdir -p "$jsonfmt"
+generate "$KIT_V1" "$jsonfmt" >/dev/null
+python3 -B - "$jsonfmt/$SETTINGS_REL" <<'PY' || fail "cannot reformat settings.json"
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+doc["permissions"] = {"allow": ["Bash(npm test)"]}
+open(sys.argv[1], "w", encoding="utf-8").write(json.dumps(doc, indent=4) + "\n")
+PY
+settings_plan "$jsonfmt" merge
+generate "$KIT_V3" "$jsonfmt" >/dev/null
+[[ -z "$(find "$jsonfmt/.claude" -name 'settings.json.generated.*' -print -quit)" ]] ||
+  fail "a reformatted settings.json must merge without a candidate"
+python3 -B - "$jsonfmt/$SETTINGS_REL" <<'PY' || fail "the reformatted merge must hold both changes: $(cat "$jsonfmt/$SETTINGS_REL")"
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["permissions"] == {"allow": ["Bash(npm test)"]}, doc
+commands = [hook for event in doc["hooks"].values() for group in event for hook in group["hooks"]]
+assert [hook["timeout"] for hook in commands if hook["command"].endswith("close-out")] == [420], commands
+PY
+# g. An install into a project that has its own settings.json (no kit hooks,
+# no baseline): the kit's hooks join the project's settings.
+jsonown="$TMP_ROOT/json-own"
+mkdir -p "$jsonown/.claude"
+printf '{\n  "permissions": { "allow": ["Bash(npm test)"] },\n  "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "echo mine" }] }] }\n}\n' \
+  >"$jsonown/$SETTINGS_REL"
+generate "$KIT_V1" "$jsonown" >/dev/null
+[[ -z "$(find "$jsonown/.claude" -name 'settings.json.generated.*' -print -quit)" ]] ||
+  fail "a project's own settings.json must take the kit's hooks without a candidate"
+python3 -B - "$jsonown/$SETTINGS_REL" <<'PY' || fail "the project's settings and the kit hooks must both stay: $(cat "$jsonown/$SETTINGS_REL")"
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["permissions"] == {"allow": ["Bash(npm test)"]}, doc
+stop = [hook["command"] for group in doc["hooks"]["Stop"] for hook in group["hooks"]]
+assert stop[0] == "echo mine" and any(c.endswith("close-out") for c in stop), stop
+assert any(h["command"].endswith("claude-pretool") for g in doc["hooks"]["PreToolUse"] for h in g["hooks"]), doc
+PY
+# The next kit change merges into it once more: the project's hook stays and no
+# kit hook is doubled.
+generate "$KIT_V3" "$jsonown" >/dev/null
+[[ -z "$(find "$jsonown/.claude" -name 'settings.json.generated.*' -print -quit)" ]] ||
+  fail "the second upgrade of a merged project settings file must not leave a candidate"
+python3 -B - "$jsonown/$SETTINGS_REL" <<'PY' || fail "the second upgrade must keep the project's hook once: $(cat "$jsonown/$SETTINGS_REL")"
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+stop = [(hook["command"], hook.get("timeout")) for group in doc["hooks"]["Stop"] for hook in group["hooks"]]
+assert stop[0] == ("echo mine", None) and [t for c, t in stop if c.endswith("close-out")] == [420], stop
+for event, groups in doc["hooks"].items():
+    commands = [h["command"] for g in groups for h in g["hooks"]]
+    # PreToolUse runs the pretool hook once per matcher group.
+    assert event == "PreToolUse" or len(commands) == len(set(commands)), (event, commands)
+PY
+# A permission that names the kit's hook script is not a kit hook.
+jsonperm="$TMP_ROOT/json-perm"
+mkdir -p "$jsonperm/.claude"
+printf '{\n  "permissions": { "allow": ["Read(./scripts/agent-hook.sh)"] }\n}\n' >"$jsonperm/$SETTINGS_REL"
+generate "$KIT_V1" "$jsonperm" >/dev/null
+[[ -z "$(find "$jsonperm/.claude" -name 'settings.json.generated.*' -print -quit)" ]] ||
+  fail "a permission naming the hook script must not make the project's settings a kit file"
+# Lists the parsed merge cannot settle: a repeated entry or a kit reorder is a
+# conflict; an entry the kit adds lands beside its neighbour in the kit's list.
+(
+  # shellcheck source=/dev/null
+  source "$KIT_V1/lib/core.sh"
+  lists="$TMP_ROOT/json-lists"
+  mkdir -p "$lists"
+  merge_case() { # base local new: prints the merged list "x", or conflict
+    printf '%s\n' "$1" >"$lists/base"
+    printf '%s\n' "$2" >"$lists/local"
+    printf '%s\n' "$3" >"$lists/new"
+    if harness_json_struct_merge "$lists/local" "$lists/base" "$lists/new" "$lists/merged"; then
+      python3 -B -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))["x"]))' "$lists/merged"
+    else
+      printf 'conflict\n'
+    fi
+  }
+  [[ "$(merge_case '{"x":["a","b"]}' '{"x":["a","a","b","u"]}' '{"x":["b"]}')" == conflict ]] ||
+    fail "a repeated list entry must be a conflict"
+  [[ "$(merge_case '{"x":["a","b"]}' '{"x":["a","u","b"]}' '{"x":["b","a"]}')" == conflict ]] ||
+    fail "a list the kit reordered must be a conflict"
+  [[ "$(merge_case '{"x":["a","b"]}' '{"x":["a","u","b"]}' '{"x":["A2","b"]}')" == '["A2", "u", "b"]' ]] ||
+    fail "a replaced kit entry keeps its place"
+  [[ "$(merge_case '{"x":["k360"]}' '{"x":["k360","mine"]}' '{"x":["k420"]}')" == '["k420", "mine"]' ]] ||
+    fail "a replaced kit entry stays ahead of the project entry that followed it"
+  [[ "$(merge_case '{"x":["a","b"]}' '{"x":["a","b","u"]}' '{"x":["a","b","c"]}')" == '["a", "b", "c", "u"]' ]] ||
+    fail "an added kit entry follows its neighbour"
+  # No clear place: two replaced entries with a project entry between them,
+  # an added entry whose neighbours are gone, kit entries the project reordered.
+  [[ "$(merge_case '{"x":["a","b"]}' '{"x":["a","u","b"]}' '{"x":["x","y"]}')" == conflict ]] ||
+    fail "replaced entries around a project entry must be a conflict"
+  [[ "$(merge_case '{"x":["a","b","c"]}' '{"x":["b","u","c"]}' '{"x":["x","a","b","c"]}')" == conflict ]] ||
+    fail "an added entry without its neighbour must be a conflict"
+  [[ "$(merge_case '{"x":["a","b"]}' '{"x":["b","u","a"]}' '{"x":["a","x","b"]}')" == conflict ]] ||
+    fail "kit entries the project reordered must be a conflict"
+  # Kit entries the kit deletes go wherever they stand; an entry the project
+  # already has keeps the kit's order for the next one.
+  [[ "$(merge_case '{"x":["a","b"]}' '{"x":["a","u","b"]}' '{"x":[]}')" == '["u"]' ]] ||
+    fail "deleted kit entries around a project entry leave the project entry"
+  [[ "$(merge_case '{"x":["c"]}' '{"x":["c","f"]}' '{"x":["c","f","s"]}')" == '["c", "f", "s"]' ]] ||
+    fail "an added entry follows the one before it in the kit's list"
+  # A clean line merge that repeats an entry (a hook would run twice) is no
+  # merge; a project's own repeated entry stays as it is.
+  python3 -B - "$lists" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+first = {"hooks": [{"type": "command", "command": "first"}]}
+close = {"hooks": [{"type": "command", "command": "close-out"}]}
+second = {"hooks": [{"type": "command", "command": "second"}]}
+for name, items in (("lbase", [close]), ("llocal", [first, close]), ("lnew", [close, first, second])):
+    (d / name).write_text(json.dumps({"hooks": {"Stop": items}}, indent=2) + "\n")
+(d / "obase").write_text('{\n  "x": [\n    "d",\n    "d"\n  ]\n}\n')
+(d / "olocal").write_text('{\n  "x": [\n    "d",\n    "d"\n  ]\n}\n')
+(d / "onew").write_text('{\n  "x": [\n    "d",\n    "d"\n  ],\n  "y": 1\n}\n')
+PY
+  ! harness_json_merge "$lists/llocal" "$lists/lbase" "$lists/lnew" "$lists/lmerged" ||
+    fail "a line merge that repeats a hook entry must not merge: $(cat "$lists/lmerged")"
+  harness_json_merge "$lists/olocal" "$lists/obase" "$lists/onew" "$lists/omerged" ||
+    fail "a project's own repeated entry must not stop a line merge"
+  # The project already placed an entry the kit adds elsewhere: the kit's order
+  # cannot hold, so it is a conflict (a candidate), as before list merging.
+  [[ "$(merge_case '{"x":["c"]}' '{"x":["f","c"]}' '{"x":["c","f","s"]}')" == conflict ]] ||
+    fail "an entry the project placed against the kit's order must be a conflict"
+) || exit 1
+# A temporary copy is private from the start: with chmod failing, a private
+# file the kit replaces never becomes readable.
+(
+  # shellcheck source=/dev/null
+  source "$KIT_V1/lib/core.sh"
+  fail() { printf 'upgrade-merge-test: FAIL: %s\n' "$*" >&2; exit 1; }
+  private="$TMP_ROOT/private-temp"
+  mkdir -p "$private"
+  TARGET_DIR="$(cd "$private" && pwd -P)"
+  FORCE=true BACKUP=false DRY_RUN=false CANDIDATE_ON_CONFLICT=false STAMP=20261215-000002 WORKFLOW_PRESET=full
+  umask 022
+  printf 'old\n' >"$TARGET_DIR/secret.md"
+  chmod 600 "$TARGET_DIR/secret.md"
+  # shellcheck disable=SC2329  # called by write_file
+  chmod() { return 1; }
+  printf 'new\n' | write_file "$TARGET_DIR/secret.md"
+  unset -f chmod
+  [[ "$(cat "$TARGET_DIR/secret.md")" == new ]] || fail "the private file must be replaced"
+  [[ "$(ls -l "$TARGET_DIR/secret.md" | cut -c1-10)" == "-rw-------" ]] ||
+    fail "a failed chmod must leave the replaced file private: $(ls -l "$TARGET_DIR/secret.md")"
+) || exit 1
 # e. The same inside an object, asked of the merge helper itself.
 (
   # shellcheck source=/dev/null
@@ -400,6 +573,183 @@ assert json.load(open(sys.argv[1]))["hooks"] == {"mine": True, "a": 1, "b": 2, "
     fail "a merge that repeats a key inside an object must be refused: $(cat "$dup/merged")"
   fi
 ) || exit 1
+
+# h. A project's own CLAUDE.md (no @AGENTS.md import) is kept on install and
+# gains the import line once, with a backup; --rollback takes it back out.
+ownmd="$TMP_ROOT/own-claude-md"
+mkdir -p "$ownmd"
+printf '# Our rules\n\nRead AGENTS.md first.\n' >"$ownmd/CLAUDE.md"
+own_out="$(generate "$KIT_V1" "$ownmd")"
+[[ "$(sed -n '1p' "$ownmd/CLAUDE.md")" == "@AGENTS.md" ]] || fail "a project's CLAUDE.md must gain the import: $(cat "$ownmd/CLAUDE.md")"
+grep -qx '# Our rules' "$ownmd/CLAUDE.md" || fail "the project's CLAUDE.md text must stay"
+ls "$ownmd"/CLAUDE.md.bak.* >/dev/null 2>&1 || fail "the import must keep a backup of CLAUDE.md"
+bash "$KIT_V1/bootstrap-multi-agent-project.sh" --target "$ownmd" --rollback "$(upgrade_id "$own_out")" >/dev/null 2>&1 ||
+  fail "rollback of the import run failed"
+[[ "$(cat "$ownmd/CLAUDE.md")" == "$(printf '# Our rules\n\nRead AGENTS.md first.')" ]] ||
+  fail "rollback must restore the project's CLAUDE.md: $(cat "$ownmd/CLAUDE.md")"
+generate "$KIT_V1" "$ownmd" >/dev/null
+generate "$KIT_V1" "$ownmd" >/dev/null
+[[ "$(grep -c '^@AGENTS.md$' "$ownmd/CLAUDE.md")" -eq 1 ]] || fail "the import is added once"
+# A private CRLF file keeps its mode and line endings; a private settings file
+# merged with the kit's hooks keeps its mode too.
+crlf="$TMP_ROOT/crlf-claude-md"
+mkdir -p "$crlf/.claude"
+printf '# Ours\r\nrule\r\n' >"$crlf/CLAUDE.md"
+printf '{"permissions": {"allow": ["Bash(ls)"]}}\n' >"$crlf/$SETTINGS_REL"
+chmod 600 "$crlf/CLAUDE.md" "$crlf/$SETTINGS_REL"
+generate "$KIT_V1" "$crlf" >/dev/null
+[[ "$(head -n 1 "$crlf/CLAUDE.md")" == $'@AGENTS.md\r' ]] || fail "the import must follow CRLF line endings"
+for file in "$crlf/CLAUDE.md" "$crlf/$SETTINGS_REL"; do
+  [[ "$(ls -l "$file" | cut -c1-10)" == "-rw-------" ]] || fail "a private file must stay private: $(ls -l "$file")"
+done
+# A pinned CLAUDE.md or a link is only reported.
+pinned="$TMP_ROOT/pinned-claude-md"
+mkdir -p "$pinned"
+printf '# Pinned\n' >"$pinned/CLAUDE.md"
+need_contains "$(generate "$KIT_V1" "$pinned" --keep CLAUDE.md)" "CLAUDE.md does not import AGENTS.md" "a pinned CLAUDE.md is reported"
+[[ "$(cat "$pinned/CLAUDE.md")" == "# Pinned" ]] || fail "a pinned CLAUDE.md must stay as it is"
+linked="$TMP_ROOT/linked-claude-md"
+mkdir -p "$linked"
+printf '# Linked\n' >"$linked/mine.md"
+ln -s mine.md "$linked/CLAUDE.md"
+generate "$KIT_V1" "$linked" >/dev/null
+[[ -L "$linked/CLAUDE.md" && "$(cat "$linked/mine.md")" == "# Linked" ]] || fail "a linked CLAUDE.md must stay a link to an unchanged file"
+plan="$(bash "$KIT_V1/bootstrap-multi-agent-project.sh" --target "$linked" --upgrade-plan --json)"
+python3 - "$plan" <<'PY' || fail "a linked CLAUDE.md must not be planned as gaining the import: $plan"
+import json, sys
+item = {entry["path"]: entry for entry in json.loads(sys.argv[1])["files"]}["CLAUDE.md"]
+assert "adds_import" not in item and item["action"] != "merge", item
+PY
+# Any linked kit file, not only settings: a kit change goes to a candidate.
+linkmd="$TMP_ROOT/linked-kit-file"
+mkdir -p "$linkmd"
+generate "$KIT_V1" "$linkmd" >/dev/null
+mv "$linkmd/$UPDATE_REL" "$linkmd/mine-python.md"
+ln -s "$(python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], os.path.dirname(sys.argv[2])))' "$linkmd/mine-python.md" "$linkmd/$UPDATE_REL")" "$linkmd/$UPDATE_REL"
+cp "$linkmd/mine-python.md" "$TMP_ROOT/mine-python-before"
+generate "$KIT_V2" "$linkmd" >/dev/null
+[[ -L "$linkmd/$UPDATE_REL" ]] || fail "a linked kit file the kit changes must stay a link"
+cmp -s "$linkmd/mine-python.md" "$TMP_ROOT/mine-python-before" || fail "the linked kit file's target must stay as it is"
+ls "$linkmd/$UPDATE_REL".generated.* >/dev/null 2>&1 || fail "a linked kit file gets a candidate beside it"
+# The preview sees a link as the real run does. A linked AGENTS.md the kit
+# changes gets a candidate before the lock is written, so the lock records a
+# pending candidate: the plan lists that lock write, and the gate counts it.
+kit_v3="$TMP_ROOT/kit-v3"
+cp -R "$KIT_V1" "$kit_v3"
+sed -i.orig 's/^## Startup Context Budget$/## Startup Context Budget (v3)/' "$kit_v3/lib/writers-docs.sh"
+linkagents="$TMP_ROOT/linked-agents-md"
+mkdir -p "$linkagents"
+generate "$KIT_V1" "$linkagents" >/dev/null
+mv "$linkagents/AGENTS.md" "$linkagents/our-agents.md"
+ln -s our-agents.md "$linkagents/AGENTS.md"
+[[ "$(sed -n 's/.*"apply_state": "\([^"]*\)".*/\1/p' "$linkagents/docs/agent-configs/agent-bootstrap.lock.json")" == complete ]] ||
+  fail "the linked AGENTS.md fixture must start with no pending candidate"
+plan="$(bash "$kit_v3/bootstrap-multi-agent-project.sh" --target "$linkagents" --workflow full --upgrade-plan --json)"
+python3 - "$plan" <<'PY' || fail "a linked file's candidate and the lock it changes must be in the plan: $plan"
+import json, sys
+items = {entry["path"]: entry for entry in json.loads(sys.argv[1])["files"]}
+assert items["AGENTS.md"]["action"] == "conflict", items["AGENTS.md"]
+assert items["docs/agent-configs/agent-bootstrap.lock.json"]["action"] != "unchanged", items["docs/agent-configs/agent-bootstrap.lock.json"]
+PY
+generate "$kit_v3" "$linkagents" >/dev/null
+[[ -L "$linkagents/AGENTS.md" ]] || fail "a linked AGENTS.md must stay a link"
+grep -q '"apply_state": "pending"' "$linkagents/docs/agent-configs/agent-bootstrap.lock.json" ||
+  fail "the real run records the pending candidate, as the plan said"
+# A read-only CLAUDE.md, or one pinned before and edited since (a stale pin),
+# is only reported too.
+readonly_md="$TMP_ROOT/readonly-claude-md"
+mkdir -p "$readonly_md"
+printf '# Read only\n' >"$readonly_md/CLAUDE.md"
+chmod 400 "$readonly_md/CLAUDE.md"
+need_contains "$(generate "$KIT_V1" "$readonly_md")" "CLAUDE.md does not import AGENTS.md" "a read-only CLAUDE.md is reported"
+[[ "$(cat "$readonly_md/CLAUDE.md")" == "# Read only" ]] || fail "a read-only CLAUDE.md must stay as it is"
+chmod 600 "$readonly_md/CLAUDE.md"
+stale="$TMP_ROOT/stale-pin-claude-md"
+mkdir -p "$stale/.tools/agent-state"
+printf '# Pinned, then edited\n' >"$stale/CLAUDE.md"
+printf '{"files": {"CLAUDE.md": {"resolution": {"kind": "keep-local", "local_sha256": "%064d"}}}}\n' 0 \
+  >"$stale/.tools/agent-state/project-knowledge.json"
+need_contains "$(generate "$KIT_V1" "$stale")" "CLAUDE.md does not import AGENTS.md" "a stale-pinned CLAUDE.md is reported"
+[[ "$(cat "$stale/CLAUDE.md")" == "# Pinned, then edited" ]] || fail "a stale-pinned CLAUDE.md must stay as it is"
+# Damaged project knowledge may hold a pin: the file stays as it is.
+damaged="$TMP_ROOT/damaged-knowledge-claude-md"
+mkdir -p "$damaged/.tools/agent-state"
+printf '# Ours\n' >"$damaged/CLAUDE.md"
+for knowledge in '{"files": {' '{}' '{"files": {}}'; do
+  printf '%s' "$knowledge" >"$damaged/.tools/agent-state/project-knowledge.json"
+  need_contains "$(generate "$KIT_V1" "$damaged")" "CLAUDE.md does not import AGENTS.md" "CLAUDE.md beside damaged knowledge is reported"
+  [[ "$(cat "$damaged/CLAUDE.md")" == "# Ours" ]] || fail "CLAUDE.md beside damaged knowledge ($knowledge) must stay as it is"
+done
+# A linked settings file is never merged: the link and its target stay.
+linkset="$TMP_ROOT/linked-settings"
+mkdir -p "$linkset/.claude"
+printf '{"permissions": {"allow": ["Bash(ls)"]}}\n' >"$linkset/my-settings.json"
+ln -s ../my-settings.json "$linkset/$SETTINGS_REL"
+generate "$KIT_V1" "$linkset" >/dev/null
+[[ -L "$linkset/$SETTINGS_REL" && "$(cat "$linkset/my-settings.json")" == '{"permissions": {"allow": ["Bash(ls)"]}}' ]] ||
+  fail "a linked settings file must stay a link to an unchanged file"
+ls "$linkset/$SETTINGS_REL".generated.* >/dev/null 2>&1 || fail "a linked settings file gets a candidate beside it"
+# The preview names the change: a kit CLAUDE.md without the import is a merge.
+plainmd="$TMP_ROOT/plain-claude-md"
+mkdir -p "$plainmd"
+generate "$KIT_V1" "$plainmd" >/dev/null
+python3 -B - "$plainmd/CLAUDE.md" <<'PY'
+import sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines(keepends=True)
+open(path, "w", encoding="utf-8").write("".join(line for line in lines if line.strip() != "@AGENTS.md"))
+PY
+settings_plan_rel() { # target rel action
+  local plan
+  plan="$(bash "$KIT_V1/bootstrap-multi-agent-project.sh" --target "$1" --upgrade-plan --json)"
+  python3 - "$plan" "$2" "$3" <<'PY' || fail "$2 in $1 must be planned as $3: $plan"
+import json, sys
+item = {entry["path"]: entry for entry in json.loads(sys.argv[1])["files"]}[sys.argv[2]]
+assert item["action"] == sys.argv[3], item
+PY
+}
+settings_plan_rel "$plainmd" CLAUDE.md merge
+# A project's own CLAUDE.md beside the kit's (a conflict) still gains the
+# import: the plan flags the write so the runner counts it.
+ownplan="$TMP_ROOT/own-plan-claude-md"
+mkdir -p "$ownplan"
+printf '# Ours\n' >"$ownplan/CLAUDE.md"
+plan="$(bash "$KIT_V1/bootstrap-multi-agent-project.sh" --target "$ownplan" --upgrade-plan --json)"
+python3 - "$plan" <<'PY' || fail "an own CLAUDE.md must be flagged as gaining the import: $plan"
+import json, sys
+item = {entry["path"]: entry for entry in json.loads(sys.argv[1])["files"]}["CLAUDE.md"]
+assert item.get("adds_import") is True, item
+PY
+[[ "$(cat "$ownplan/CLAUDE.md")" == "# Ours" ]] || fail "a preview must not add the import"
+# The plan lists the import even when the preview cannot write it (here its
+# temporary file fails), so the gate still sees the real run's write.
+noimport="$TMP_ROOT/no-import-temp-bin"
+mkdir -p "$noimport"
+cat >"$noimport/mktemp" <<EOF
+#!/bin/sh
+case "\$*" in *CLAUDE.md.tmp.*) exit 1 ;; esac
+exec "$(command -v mktemp)" "\$@"
+EOF
+chmod +x "$noimport/mktemp"
+plan="$(PATH="$noimport:$PATH" bash "$KIT_V1/bootstrap-multi-agent-project.sh" --target "$ownplan" --upgrade-plan --json)"
+python3 - "$plan" <<'PY' || fail "a preview whose import write fails must still flag the import: $plan"
+import json, sys
+item = {entry["path"]: entry for entry in json.loads(sys.argv[1])["files"]}["CLAUDE.md"]
+assert item.get("adds_import") is True, item
+PY
+# A temporary file that cannot be created stops the run with its reason.
+notemp="$TMP_ROOT/no-temp-bin"
+mkdir -p "$notemp" "$TMP_ROOT/no-temp-target"
+cat >"$notemp/mktemp" <<EOF
+#!/bin/sh
+case "\$*" in *.tmp.XXXXXX) exit 1 ;; esac
+exec "$(command -v mktemp)" "\$@"
+EOF
+chmod +x "$notemp/mktemp"
+RC=0
+notemp_out="$(PATH="$notemp:$PATH" bash "$KIT_V1/bootstrap-multi-agent-project.sh" --target "$TMP_ROOT/no-temp-target" 2>&1)" || RC=$?
+[[ "$RC" -eq 1 && "$notemp_out" == *"ERROR: cannot create a temporary file beside"* && "$notemp_out" != *"command not found"* ]] ||
+  fail "a failed temporary file must stop the run with its reason: rc=$RC $(tail -n 3 <<<"$notemp_out")"
 
 # The local-only ignore block follows the kit: a stale block in the exclude
 # file is refreshed in place (lines around it untouched, a current block is

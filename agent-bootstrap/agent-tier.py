@@ -1352,7 +1352,7 @@ def lock_seconds():
 
 
 @contextlib.contextmanager
-def packet_lock(packet, *, required=False):
+def packet_lock(packet, *, required=False, poll=0.05, turn_deadline=None):
     """One tier command per packet at a time; waits up to LOCK_SECONDS. With
     no file locks here, it warns and runs unlocked."""
     fd = None
@@ -1384,10 +1384,12 @@ def packet_lock(packet, *, required=False):
                             raise TierError("cannot obtain an exclusive packet lock") from exc
                         warn(f"this file system has no file locks ({exc.strerror}); running without a lock")
                         break
+                    if turn_deadline is not None and turn_clock() >= turn_deadline:
+                        raise TurnExpired("turns folder stayed locked")
                     if time.monotonic() >= deadline:
                         raise TierError(f"another tier command still holds {display(packet)} after {wait:g} s; try again")
-                    time.sleep(0.05)
-        yield
+                    time.sleep(poll)
+        yield fd
     finally:
         if fd is not None:
             os.close(fd)
@@ -1864,60 +1866,406 @@ def op_context(args):
     if not isinstance(payload, dict):
         raise TierError("invalid context event")
     event = payload.get("hook_event_name")
+    if event in ("Stop", "StopFailure", "Interrupt", "SessionEnd", "SessionStart"):
+        # These events cannot hold work back, and Codex repeats a blocked Stop.
+        try:
+            context_event(args, payload, event)
+        except (TierError, OSError, ValueError, RecursionError) as exc:
+            warn(f"turn state not recorded: {exc}. Check the turns folder before continuing.")
+        return
+    context_event(args, payload, event)
+
+
+# One write per ticket. The offset, never the pid or clock, gives the
+# order. Each ticket has its own delimiters: a short write or a crashed
+# publisher cannot hide the next ticket. Retire it by changing + to -.
+TURN_SLOT = re.compile(rb"^\+([0-9]{1,10}) ([0-9]{1,20}) ((?:claude|codex)-[0-9a-f]{64})$", re.M)
+TURN_WAIT_NS = 1_100_000_000  # one ps timeout plus scheduling and local I/O
+TURN_POLL = 0.002
+QUEUE = ".turn-queue"
+DRAINING = QUEUE + ".old"
+MAX_QUEUE_BYTES = 1024 * 1024
+
+
+class TurnExpired(TierError):
+    """The event lost its place in the queue."""
+
+
+def turn_clock():
+    # A common origin even on versions of Python where monotonic() on
+    # macOS measures time since this interpreter started.
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
+def pending_turns(fd, size):
+    # A corrupt (possibly sparse) file must not dictate a pread allocation.
+    if size > MAX_QUEUE_BYTES:
+        raise TierError("turn queue too large")
+    data = os.pread(fd, size, 0)
+    if len(data) != size:
+        raise TierError("incomplete turn queue")
+    now = turn_clock()
+    for match in TURN_SLOT.finditer(data):
+        pid, expires = int(match[1]), int(match[2])
+        if pid and now < expires <= now + TURN_WAIT_NS:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except (OSError, OverflowError):
+                pass  # unknown pid visibility: the deadline still applies
+            yield match[3]
+
+
+def private_queue(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600
+            and info.st_size <= MAX_QUEUE_BYTES)
+
+
+@contextlib.contextmanager
+def queue_file(name, *, directory=None, append=False):
+    # Avoid even opening a planted device. Recheck the actual fd below.
+    with contextlib.suppress(FileNotFoundError):
+        if not private_queue(os.lstat(name, dir_fd=directory)):
+            raise TierError(f"{os.path.basename(name)} is not a private, writable queue")
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    if append:
+        flags |= os.O_CREAT | os.O_APPEND
+    fd = os.open(name, flags, 0o600, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        if append and not info.st_nlink:
+            yield None  # retired between open and fstat
+        elif not private_queue(info):
+            raise TierError("expected a private, writable turn queue")
+        else:
+            yield fd
+    finally:
+        # A failed close must never replace a decision (or its error).
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def heal_queues(directory):
+    """Only under the turns lock. Operate on entries relative to that open
+    directory, never on link targets or the contents of an unexpected dir."""
+    for name in (QUEUE, DRAINING):
+        with contextlib.suppress(OSError, TierError):
+            info = os.lstat(name, dir_fd=directory)
+            if private_queue(info):
+                try:
+                    with queue_file(name, directory=directory):
+                        continue
+                except PermissionError:
+                    pass
+            if stat.S_ISDIR(info.st_mode):
+                os.rename(name, ".displaced-" + secrets.token_hex(12),
+                          src_dir_fd=directory, dst_dir_fd=directory)
+            else:
+                os.unlink(name, dir_fd=directory)
+
+
+class TurnTicket:
+    """While the directory is locked, the old batch precedes the current
+    batch. Within each batch, one O_APPEND write assigns the place in line.
+    Keep that place across process discovery, never the directory lock."""
+
+    def __init__(self, folder, key, event):
+        self.folder = folder
+        self.key = key.encode()
+        self.event = event
+        self.started = turn_clock()
+        self.expires = self.started + TURN_WAIT_NS
+        self.error = None
+
+    @contextlib.contextmanager
+    def register(self):
+        """No locks before admission. An append to a file that was retired
+        during publication is provisional: withdraw it and retry immediately."""
+        import fcntl
+        if not os.access(self.folder, os.W_OK):
+            raise TierError("turns folder is read-only")
+        path = os.path.join(self.folder, QUEUE)
+        record = b"\n+%d %d %s\n" % (os.getpid(), self.expires, self.key)
+        while turn_clock() < self.expires:
+            with queue_file(path, append=True) as fd:
+                if fd is None:
+                    continue
+                if os.write(fd, record) != len(record):
+                    raise TierError("short turn queue write")
+                # File position belongs to this open description. Clear
+                # O_APPEND because Linux applies it even to pwrite.
+                self.fd = fd
+                self.record = record
+                self.offset = os.lseek(fd, 0, os.SEEK_CUR) - len(record)
+                fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_APPEND)
+                try:
+                    current = os.path.samestat(os.fstat(fd), os.lstat(path))
+                except FileNotFoundError:
+                    current = False
+                try:
+                    if current:
+                        yield
+                        return
+                finally:
+                    with contextlib.suppress(OSError, TierError):
+                        self.validate()
+                        os.pwrite(fd, b"-", self.offset + 1)
+                    if current:
+                        # Never wait on exit. The next hook can reap us too.
+                        with contextlib.suppress(OSError, TierError):
+                            with packet_lock(self.folder, required=True, turn_deadline=0) as directory:
+                                self.retire(directory)
+        raise TurnExpired("turn queue kept rotating")
+
+    def validate(self):
+        info = os.fstat(self.fd)
+        if (not private_queue(info) or self.offset < 0
+                or os.pread(self.fd, len(self.record), self.offset) != self.record):
+            raise TierError("turn ticket was damaged")
+        return info
+
+    def retire(self, directory):
+        """Rename BEFORE checking for the last publisher. A confirmed append
+        racing cleanup stays visible in old. Never replace a live batch."""
+        for name in (DRAINING, QUEUE):
+            with contextlib.suppress(FileNotFoundError):
+                with queue_file(name, directory=directory) as fd:
+                    if name == QUEUE:
+                        # Reuse short runs of completed tool tickets. A new
+                        # append can only make us postpone cleanup here.
+                        size = os.fstat(fd).st_size
+                        if (self.event == "PreToolUse" and size < 4096
+                                and b"+" not in os.pread(fd, size, 0)):
+                            return
+                        os.rename(name, DRAINING, src_dir_fd=directory, dst_dir_fd=directory)
+                    if any(pending_turns(fd, os.fstat(fd).st_size)):
+                        return
+                    os.unlink(DRAINING, dir_fd=directory)
+
+    def first(self, directory):
+        info = self.validate()
+        with contextlib.suppress(FileNotFoundError):
+            with queue_file(DRAINING, directory=directory) as previous:
+                old = os.fstat(previous)
+                if os.path.samestat(old, info):
+                    return self.key not in pending_turns(self.fd, self.offset)
+                if self.key in pending_turns(previous, old.st_size):
+                    return False
+        if not os.path.samestat(info, os.lstat(QUEUE, dir_fd=directory)):
+            raise TierError("turn queue was replaced")
+        return self.key not in pending_turns(self.fd, self.offset)
+
+    @contextlib.contextmanager
+    def lock(self):
+        """Check eligibility under the same lock as the state change.
+        The deadline that lets others skip us also fences us out on wakeup."""
+        while True:
+            with packet_lock(self.folder, required=True, turn_deadline=self.expires, poll=TURN_POLL) as directory:
+                if turn_clock() >= self.expires:
+                    raise TurnExpired("turn ticket expired")
+                if self.first(directory):
+                    yield
+                    return
+            time.sleep(TURN_POLL)
+
+    @contextlib.contextmanager
+    def decision(self):
+        """Catch only admission failures. Never replay a state change, or
+        swallow an actual tool refusal, when the queue is unavailable."""
+        with contextlib.ExitStack() as stack:
+            if self.error is None:
+                try:
+                    stack.enter_context(self.lock())
+                except (OSError, TierError) as exc:
+                    self.error = exc
+                else:
+                    yield True
+                    return
+
+            expired = isinstance(self.error, TurnExpired)
+            advice = ("Wait for other hooks to finish before sending more input." if expired else
+                      "If this repeats, check space and permissions in .agents/state/turns.")
+            warn(f"Processing {self.event} without turn ordering ({self.error}). {advice}")
+            if self.event == "PreToolUse":
+                if not expired:
+                    with contextlib.suppress(OSError, TierError):
+                        with packet_lock(self.folder, required=True, turn_deadline=0) as directory:
+                            heal_queues(directory)
+                yield False  # the original read-only check needs no lock
+                return
+
+            # Count queue time against the short host timeouts, especially
+            # Codex Interrupt (3 s). Other events use the plain packet wait.
+            deadline = None
+            if self.event in ("Interrupt", "SessionEnd"):
+                budget = 2_400_000_000 if self.key.startswith(b"codex-") else 4_400_000_000
+                deadline = self.started + budget
+            with packet_lock(self.folder, required=True, turn_deadline=deadline) as directory:
+                heal_queues(directory)
+                yield False
+
+
+def check_tool(key):
+    check_parent()
+    if turn_state(key).get("paused"):
+        raise TierError("paused for the user's MERGE or REPLACE decision. Do not retry")
+
+
+def context_event(args, payload, event):
     key = session_key(args.host, payload.get("session_id"))
     path = turn_path(key)
-    if event == "PreToolUse":
-        check_parent()
-        if turn_state(key).get("paused"):
-            raise TierError("paused for the user's MERGE or REPLACE decision. Do not retry")
-        return
-    if event not in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt", "SessionEnd"):
-        raise TierError("unknown context event")
     folder = os.path.dirname(path)
-    os.makedirs(folder, exist_ok=True)
-    with packet_lock(folder, required=True):
-        state = turn_state(key)
-        turn = payload.get("turn_id") or ""
-        if event != "UserPromptSubmit":
-            if state.get("active") and (not turn or not state.get("turn") or turn == state["turn"]):
-                state["active"] = False
-                write_json(path, state)
-            if state.get("paused") and event == "Stop" and args.host == "claude":
-                # Consumed by the Claude Stop adapter. Defer verification until
-                # the user has resolved the request and the next turn stops.
-                print("paused")
-            return
-        if state.get("active") or state.get("paused"):
-            prompt = payload.get("prompt") or ""
-            match = re.match(r"^\s*(MERGE|GỘP|REPLACE|NẠP CHỒNG)\s*:\s*(?=\S)", prompt, re.I)
-            if not state.get("paused") or not match:
-                state["paused"] = True
-                write_json(path, state)
-                print(json.dumps({"decision": "block", "reason":
-                      "Tạm dừng. Gửi lại yêu cầu mới với MERGE: để gộp hoặc REPLACE: để dừng phạm vi cũ "
-                      "tại điểm an toàn và thay bằng phạm vi mới. Không lưu nội dung tin nhắn."}, ensure_ascii=False))
-                return
-            state["generation"] = secrets.token_hex(12)
-            if match[1].upper() in ("REPLACE", "NẠP CHỒNG"):
-                state["scope"] = state["generation"]
-                note = ("REPLACE. Stop prior scope at a safe point. Preserve work and evidence. "
-                        "Confirm the new packet scope and tier before any dispatch.")
-            else:
-                note = ("MERGE. Incorporate this addition into the current scope. Recheck tier, "
-                        "affected evidence and any in-flight work before continuing.")
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
-                              "additionalContext": note + " Never repeat a running seat."}}))
+    if event not in ("PreToolUse", "UserPromptSubmit", "Stop", "StopFailure", "Interrupt", "SessionEnd", "SessionStart"):
+        raise TierError("unknown context event")
+    if event == "PreToolUse":
+        if not os.path.exists(folder):
+            return check_tool(key)
+    else:
+        os.makedirs(folder, exist_ok=True)
+
+    ticket = TurnTicket(folder, key, event)
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(ticket.register())
+        except (OSError, TierError) as exc:
+            ticket.error = exc
+        if event == "PreToolUse":
+            with ticket.decision():
+                check_tool(key)
+        elif event == "UserPromptSubmit":
+            with ticket.decision() as ordered:
+                token = prompt_event(path, key, payload, event)
+            if token and ordered:
+                record_owner(path, key, token, ticket)
         else:
-            prompt = payload.get("prompt")
-            if isinstance(prompt, str) and len(prompt) >= 4096:
-                fingerprint = hashlib.sha256((key + prompt).encode()).hexdigest()
-                if fingerprint in state.get("recent", []):
-                    print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
-                        "additionalContext": "Duplicate large input. Compare scope and prior evidence before "
-                                             "repeating work or dispatching a seat."}}))
-                state["recent"] = (state.get("recent", []) + [fingerprint])[-4:]
-        state.update(active=True, paused=False, turn=turn)
+            terminal_event(args, payload, event, path, key, ticket)
+
+
+def terminal_event(args, payload, event, path, key, ticket):
+    turn = payload.get("turn_id") or ""
+
+    def finish(state, *, stale=False):
+        if (stale or state.get("paused")) and event == "Stop" and args.host == "claude":
+            print("paused")  # Claude defers verification to the next Stop
+
+    # Even before the first lock, we may be suspended past our deadline
+    # and wake after a REPLACE. Only use this snapshot on fallback.
+    seen = turn_token(turn_state(key))
+    lookup = False
+    rows = None
+    while True:
+        with ticket.decision() as ordered:
+            state = turn_state(key)
+            token = turn_token(state)
+            if (lookup or not ordered) and token != seen:
+                finish(state, stale=bool(token))
+                return
+            if event == "SessionStart":
+                # Resume is a new feature. On fallback leave the marker
+                # alone, just as on hosts without the resume hook.
+                applies = ordered and payload.get("source") != "compact"
+            else:
+                applies = not turn or not state.get("turn") or turn == state["turn"]
+            own = args.host == "codex" and event != "SessionStart" and turn and turn == state.get("turn")
+            if not state.get("active") or not applies:
+                finish(state)
+                return
+            if not ordered or own or lookup or not valid_owner(state.get("owner")):
+                # On fallback, Claude Esc and exit (no hook before this
+                # release) still keep a turn another live window may own.
+                forced = own or (not ordered and not (args.host == "claude" and event in ("Interrupt", "SessionEnd")))
+                if forced or not turn_kept(state, event, rows):
+                    state["active"] = False
+                    write_turn(path, state)
+                finish(state)
+                return
+            seen = token
+        # Keep the ticket, never the lock, across process discovery.
+        lookup = True
+        try:
+            rows = process_table(ticket.expires)
+        except Exception:  # noqa: BLE001 - a lookup never blocks a hook
+            rows = None
+
+
+def turn_token(state):
+    token = state.get("token")
+    return token if isinstance(token, str) else None
+
+
+def write_turn(path, state):
+    """If only the original marker fits, keep the decision. write_json
+    publishes atomically, so retrying the write cannot replay the event."""
+    try:
         write_json(path, state)
+    except OSError as exc:
+        if exc.errno not in (errno.EFBIG, errno.ENOSPC, errno.EDQUOT) or not state.keys() & {"token", "owner"}:
+            raise
+        state.pop("owner", None)
+        state.pop("token", None)
+        write_json(path, state)
+        warn("Saved the turn without window tracking. Check free space and file limits.")
+
+
+def prompt_event(path, key, payload, event):
+    """Decide a prompt under the lock. Return a token only if a new turn
+    was accepted and its window can be tracked."""
+    state = turn_state(key)
+    turn = payload.get("turn_id") or ""
+    if state.get("active") or state.get("paused"):
+        prompt = payload.get("prompt") or ""
+        match = re.match(r"^\s*(MERGE|GỘP|REPLACE|NẠP CHỒNG)\s*:\s*(?=\S)", prompt, re.I)
+        if not state.get("paused") or not match:
+            state["paused"] = True
+            write_turn(path, state)
+            print(json.dumps({"decision": "block", "reason":
+                  "Tạm dừng. Gửi lại yêu cầu mới với MERGE: để gộp hoặc REPLACE: để dừng phạm vi cũ "
+                  "tại điểm an toàn và thay bằng phạm vi mới. Không lưu nội dung tin nhắn."}, ensure_ascii=False))
+            return
+        state["generation"] = secrets.token_hex(12)
+        if match[1].upper() in ("REPLACE", "NẠP CHỒNG"):
+            state["scope"] = state["generation"]
+            note = ("REPLACE. Stop prior scope at a safe point. Preserve work and evidence. "
+                    "Confirm the new packet scope and tier before any dispatch.")
+        else:
+            note = ("MERGE. Incorporate this addition into the current scope. Recheck tier, "
+                    "affected evidence and any in-flight work before continuing.")
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
+                          "additionalContext": note + " Never repeat a running seat."}}))
+    else:
+        prompt = payload.get("prompt")
+        if isinstance(prompt, str) and len(prompt) >= 4096:
+            fingerprint = hashlib.sha256((key + prompt).encode()).hexdigest()
+            recent = state.get("recent")
+            if not string_list(recent):
+                recent = []
+            if fingerprint in recent:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
+                    "additionalContext": "Duplicate large input. Compare scope and prior evidence before "
+                                         "repeating work or dispatching a seat."}}))
+            state["recent"] = (recent + [fingerprint])[-4:]
+    token = secrets.token_hex(8)
+    state.update(active=True, paused=False, turn=turn, owner=None, token=token)
+    write_turn(path, state)
+    return turn_token(state)
+
+
+def record_owner(path, key, token, ticket):
+    """Record the window (host process) that runs the turn TOKEN started.
+    Never fails the prompt: without it the owner stays unknown."""
+    try:
+        owner = recorded_owner(process_table(ticket.expires))
+        if not owner:
+            return
+        with ticket.lock():
+            state = turn_state(key)
+            if turn_token(state) == token and state.get("owner") is None:
+                state["owner"] = owner
+                write_json(path, state)
+    except Exception:  # noqa: BLE001 - the decision is already made
+        return
 
 
 def print_mode(record):
@@ -1945,6 +2293,147 @@ def read_runs(packet):
         raise TierError("invalid orchestration history")
     return runs
 
+
+def ps_output(*args, expires=None):
+    """Even a killed ps may not exit. Neither run() nor Popen.__exit__
+    bounds that last wait, so own the pipe and the reap deadline here."""
+    timeout = 1 if expires is None else min(1, (expires - turn_clock()) / 1e9 - 0.05)
+    if timeout <= 0:
+        return None
+    try:
+        proc = subprocess.Popen(["ps", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, errors="replace", env=dict(os.environ, LC_ALL="C"))
+        try:
+            output, _ = proc.communicate(timeout=timeout)
+            return output if proc.returncode == 0 else None
+        finally:
+            proc.stdout.close()
+            if proc.returncode is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=0.1)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def process_table(expires=None):
+    """All processes as {pid: (ppid, age in seconds, command name, zombie)},
+    from one bounded ps call. None when ps fails."""
+    output = ps_output("-A", "-o", "pid=,ppid=,etime=,stat=,comm=", expires=expires)
+    if not output:
+        return None
+    rows = {}
+    for line in output.splitlines():
+        parts = line.split(None, 4)
+        match = len(parts) == 5 and re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)", parts[2])
+        if match and parts[0].isdigit() and parts[1].isdigit():
+            days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+            rows[int(parts[0])] = (int(parts[1]), ((days * 24 + hours) * 60 + minutes) * 60 + seconds,
+                                   os.path.basename(parts[4].strip()).lstrip("-"), parts[3].startswith("Z"))
+    return rows or None
+
+
+WRAPPERS = ("sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "tcsh", "csh", "nu", "xonsh",
+            "pwsh", "busybox", "env", "timeout", "nice", "nohup", "uv", "uvx")
+
+
+def host_process(rows):
+    """The host running this hook, as {"pid", "start"}: the nearest ancestor
+    that is not a shell, Python or a launcher wrapper; None when ps cannot
+    tell."""
+    pid = os.getppid()
+    for _ in range(16):
+        if not rows or pid not in rows:
+            return None
+        parent, age, name, _ = rows[pid]
+        if name not in WRAPPERS and not name.startswith("python"):
+            return {"pid": pid, "start": round(time.time() - age)}
+        pid = parent
+    return None
+
+
+def valid_owner(owner):
+    """An owner record this kit wrote: a positive integer pid and a finite
+    start time. Anything else is an unknown owner."""
+    return (isinstance(owner, dict) and type(owner.get("pid")) is int and 0 < owner["pid"] <= 2**31 - 1
+            and type(owner.get("start")) in (int, float) and 0 <= owner["start"] <= sys.float_info.max)
+
+
+def process_alive(owner, rows):
+    """True: that process still runs (same pid, start within 10 seconds).
+    False: it ended (a zombie too), or its pid now belongs to a later process.
+    None: unknown."""
+    if not valid_owner(owner):
+        return None
+    try:
+        os.kill(owner["pid"], 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    if not rows or owner["pid"] not in rows:
+        return None
+    if rows[owner["pid"]][3]:
+        return False
+    return abs(time.time() - rows[owner["pid"]][1] - owner["start"]) <= 10
+
+
+def turn_kept(state, event, rows):
+    """Whether this event leaves the active turn open because another window
+    of the same conversation may run it. A resume, Esc or exit keeps it
+    unless its owner is known to be gone (or is this window): when in doubt
+    the next prompt asks for MERGE or REPLACE. Stop ends it unless another
+    live window is known to own it (Stop always ended a turn)."""
+    try:
+        me = host_process(rows)
+        owner = state.get("owner")
+        if valid_owner(owner) and me and owner["pid"] == me["pid"]:
+            return False
+        alive = process_alive(owner, rows)
+    except Exception:  # noqa: BLE001 - a lookup never blocks a hook
+        me, alive = None, None
+    if event in ("SessionStart", "Interrupt", "SessionEnd"):
+        return alive is not False
+    return alive is True and me is not None
+
+
+def recorded_owner(rows):
+    try:
+        return host_process(rows)
+    except Exception:  # noqa: BLE001 - a lookup never blocks a prompt
+        return None
+
+
+def launcher_alive(run):
+    """True: the launcher of a running record still runs (its pid exists and
+    started no later than the record). False: it ended (a zombie too), or the
+    pid was reused (that process started after the record). None: the age is
+    unknown."""
+    pid = run.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    started = run.get("start_time")
+    if not isinstance(started, (int, float)):
+        return None
+    output = ps_output("-o", "etime=,stat=", "-p", str(pid))
+    if not output:
+        return None
+    out = output.split()
+    match = out and re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)", out[0])
+    if not match:
+        return None
+    if len(out) > 1 and out[1].startswith("Z"):
+        return False
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    # A minute of slack absorbs clock corrections between the two readings.
+    return time.time() - (((days * 24 + hours) * 60 + minutes) * 60 + seconds) <= started + 60
 
 def ensure_idle(runs):
     if any(r["status"] == "running" for r in runs):
@@ -1992,7 +2481,6 @@ def op_mode(args):
         record["history"].append(history_entry("mode", record["declared"], args.by, answer=args.choice))
         write_json(path, record)
     print_mode(record)
-
 
 
 # The launcher supplies the already resolved model. Check it against the live
@@ -2168,12 +2656,10 @@ def op_turn(args):
                         or next(r for r in reversed(runs) if r["seat"] == run["seat"]) is not run):
                     raise TierError("resolve the context decision and use the latest run of this seat")
                 if run["status"] == "running":
-                    try:
-                        os.kill(run["pid"], 0)
-                    except ProcessLookupError:
-                        run["status"] = "interrupted"
-                    else:
+                    # Retry only once the launcher has surely ended.
+                    if launcher_alive(run) is not False:
                         raise TierError("the launcher is still running")
+                    run["status"] = "interrupted"
                 ensure_idle(runs)
                 run["retry_approved"] = True
                 record["history"].append(history_entry("retry", record["declared"], "user",
@@ -2225,7 +2711,6 @@ def op_turn(args):
     print(output)
     if args.command == "turn-end" and run["status"] != "complete":
         raise TierError("seat blocked. Inspect its evidence and ask before retrying")
-
 
 
 def op_set(args):

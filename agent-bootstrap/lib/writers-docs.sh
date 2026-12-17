@@ -496,6 +496,72 @@ tool_surface_write() {
   } | write_file "$path"
 }
 
+# Claude Code reads AGENTS.md only through an @AGENTS.md import when CLAUDE.md
+# exists. A CLAUDE.md without it gets that one line, with a backup and a
+# journal entry for --rollback, its mode and line endings kept. A file pinned
+# with --keep-local (also a stale pin, or any while the project knowledge is
+# damaged), a link or a read-only file is only reported.
+claude_md_pinned() {
+  [[ -n "$1" ]] && harness_path_is_pinned "$1" && return 0
+  python3 -I -S - "${DETECT_ROOT:-$TARGET_DIR}/.tools/agent-state/project-knowledge.json" "${LIB_DIR:-}" <<'PY' 2>/dev/null
+import importlib.util
+import json
+import os
+import sys
+
+try:
+    handle = open(sys.argv[1], encoding="utf-8")
+except FileNotFoundError:
+    sys.exit(1)
+except OSError:
+    sys.exit(0)
+try:
+    with handle:
+        doc = json.load(handle)
+    valid = isinstance(doc, dict) and isinstance(doc.get("files"), dict)
+    if valid and sys.argv[2]:
+        # The shape the knowledge tool accepts; it refuses any other later.
+        spec = importlib.util.spec_from_file_location("knowledge", os.path.join(sys.argv[2], "knowledge.py"))
+        knowledge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(knowledge)
+        valid = knowledge._valid(doc)
+    if not valid:
+        sys.exit(0)
+    entry = doc["files"].get("CLAUDE.md") or {}
+    pinned = (entry.get("resolution") or {}).get("kind") == "keep-local"
+except (OSError, ValueError, AttributeError, RecursionError):
+    # A damaged record may hold a pin: leave the file alone.
+    sys.exit(0)
+sys.exit(0 if pinned else 1)
+PY
+}
+
+ensure_claude_import() {
+  local path="$TARGET_DIR/CLAUDE.md" tmp="" eol=$'\n'
+  [[ "$DRY_RUN" != "true" ]] || return 0
+  [[ "$FORCE" == "true" || "$CANDIDATE_ON_CONFLICT" == "true" ]] || return 0
+  [[ -e "$path" || -L "$path" ]] || return 0
+  ! grep -Eq '^[[:space:]]*@AGENTS\.md[[:space:]]*$' "$path" 2>/dev/null || return 0
+  if harness_path_is_link "$path" CLAUDE.md || [[ ! -w "$path" ]] || claude_md_pinned "$path"; then
+    log "warn: CLAUDE.md does not import AGENTS.md, so Claude Code skips the kit rules; add the line @AGENTS.md"
+    return 0
+  fi
+  bootstrap_existing_file_is_eligible "$path" || return 0
+  backup_existing "$path" || return 0
+  harness_journal_add update CLAUDE.md "$path"
+  # Logged before the write: a preview whose write fails still shows it, so
+  # the tracked-file gate never misses the real run's write.
+  harness_plan_log import "$path"
+  [[ "$(head -n 1 "$path")" != *$'\r' ]] || eol=$'\r\n'
+  if tmp="$(mktemp "$path.tmp.XXXXXX")" && { printf '@AGENTS.md%s%s' "$eol" "$eol"; cat "$path"; } >"$tmp" &&
+    harness_copy_mode "$path" "$tmp" && mv -f "$tmp" "$path"; then
+    log "Added the @AGENTS.md import to CLAUDE.md: Claude Code reads AGENTS.md only through it (pin CLAUDE.md with --keep-local to opt out)."
+  else
+    [[ -z "$tmp" ]] || rm -f "$tmp"
+    log "warn: could not add the @AGENTS.md import to CLAUDE.md; add the line yourself"
+  fi
+}
+
 write_infra_tool_entrypoints() {
   write_codex_hooks
   tool_surface_write "$TARGET_DIR/CLAUDE.md" <<'EOF'
@@ -1411,6 +1477,8 @@ EOF
     ],
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-context", "onFailure": "block"}]}],
     "StopFailure": [{"hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-context", "onFailure": "block"}]}],
+    "Interrupt": [{"hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-context", "timeout": 5}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh claude-context", "timeout": 5}]}],
     "SessionStart": [
 	      {
 	        "hooks": [
@@ -1597,32 +1665,57 @@ for remediation after seeing the doctor result.
 EOF
 }
 
+# Codex runs a hook in the session directory, which may be below the project.
+# At the Git root the commands stay byte for byte (Codex trusts a hook by its
+# hash). A project below the Git root or outside Git finds its own kit from the
+# session directory. Prints the JSON-escaped command; $2 is the exit status
+# when no kit is found (2 blocks the tool call or prompt).
+codex_hook_command() {
+  if [[ "$CODEX_HOOK_AT_ROOT" == true && "$1" == codex-pretool ]]; then
+    printf '%s' "sh -c 'exec \\\"\$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\\\" codex-pretool'"
+  elif [[ "$CODEX_HOOK_AT_ROOT" == true ]]; then
+    printf '%s' "sh -c 'root=\$(git rev-parse --show-toplevel) && exec \\\"\$root/scripts/agent-hook.sh\\\" $1'"
+  else
+    # The nearest folder with a kit lock is the boundary (no JSON is read, so
+    # no escaping can hide it; a kit without its own Codex hooks counts too),
+    # and so is a Git root with a kit hook (a nested repository whose lock is
+    # gone keeps its own guard): a hook there that is not an executable file
+    # blocks, it never falls through to an outer kit with other protected paths.
+    printf '%s' "sh -c 'd=\$PWD; until [ -f \\\"\$d/docs/agent-configs/agent-bootstrap.lock.json\\\" ] || { [ -e \\\"\$d/.git\\\" ] && [ -f \\\"\$d/scripts/agent-hook.sh\\\" ]; }; do [ \\\"\$d\\\" != / ] || { echo \\\"agent-hook: no kit hooks above \$PWD\\\" >&2; exit $2; }; d=\$(dirname \\\"\$d\\\"); done; [ -f \\\"\$d/scripts/agent-hook.sh\\\" ] && [ -x \\\"\$d/scripts/agent-hook.sh\\\" ] || { echo \\\"agent-hook: \$d/scripts/agent-hook.sh is missing or not executable\\\" >&2; exit $2; }; exec \\\"\$d/scripts/agent-hook.sh\\\" $1'"
+  fi
+}
+
 # Keep the edit guard at index 0 in full installations. The deny command
 # runs even outside the Git root and needs neither the packet nor Python.
 write_codex_hooks() {
-  local edit="" start="" before=""
+  local edit="" start="" before="" here top
+  CODEX_HOOK_AT_ROOT=false
+  here="$(cd "${DETECT_ROOT:-$TARGET_DIR}" && pwd -P)"
+  if top="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null)" && [[ "$(cd "$top" && pwd -P)" == "$here" ]]; then
+    CODEX_HOOK_AT_ROOT=true
+  fi
   if workflow_enabled; then
-    IFS= read -r -d '' edit <<'JSON' || true
+    IFS= read -r -d '' edit <<JSON || true
       {
-        "matcher": "^(apply_patch|Edit|Write)$",
+        "matcher": "^(apply_patch|Edit|Write)\$",
         "hooks": [
-          { "type": "command", "command": "sh -c 'exec \"$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\" codex-pretool'", "timeout": 30 }
+          { "type": "command", "command": "$(codex_hook_command codex-pretool 2)", "timeout": 30 }
         ]
       },
 JSON
-    IFS= read -r -d '' before <<'JSON' || true
+    IFS= read -r -d '' before <<JSON || true
 ,
-      {"matcher": ".*", "hooks": [{"type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-context'", "timeout": 10}]}
+      {"matcher": ".*", "hooks": [{"type": "command", "command": "$(codex_hook_command codex-context 2)", "timeout": 10}]}
 JSON
-    IFS= read -r -d '' start <<'JSON' || true
+    IFS= read -r -d '' start <<JSON || true
 ,
-    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-context'", "timeout": 10}]}],
-    "Stop": [{"hooks": [{"type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-context'", "timeout": 10}]}],
-    "Interrupt": [{"hooks": [{"type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-context'", "timeout": 3}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "$(codex_hook_command codex-context 2)", "timeout": 10}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "$(codex_hook_command codex-context 1)", "timeout": 10}]}],
+    "Interrupt": [{"hooks": [{"type": "command", "command": "$(codex_hook_command codex-context 1)", "timeout": 3}]}],
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" codex-session-start'", "timeout": 30 }
+          { "type": "command", "command": "$(codex_hook_command codex-session-start 1)", "timeout": 30 }
         ]
       }
     ]

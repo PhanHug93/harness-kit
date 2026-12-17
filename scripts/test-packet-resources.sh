@@ -9,6 +9,7 @@ bash "$root/agent-bootstrap/bootstrap-multi-agent-project.sh" --workflow full --
 cd "$work/demo"
 python3 -I -S - <<'PY'
 import concurrent.futures
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -96,6 +97,12 @@ assert sum(bool(r["results"][0].get("reused")) for r in rows)==1
 configure(check("base"),check("src","targeted",paths=["src/**"]),check("other","targeted",paths=["other/**"]),check("full","full"))
 assert [x["status"] for x in verify()["results"]] == ["pass","pass","skipped","skipped"]
 assert [x["status"] for x in verify("--verify-scope","full")["results"]] == ["pass"]*4
+# Folder names, "./" and an empty "**/" match like .gitignore; a miss is reported.
+configure(check("base"),check("deep","targeted",paths=["src/**/a"]),check("dir","targeted",paths=["src/"]),
+          check("bare","targeted",paths=["./src"]),check("miss","targeted",paths=["other/"]),
+          check("all","targeted",paths=["./"]),check("long","targeted",paths=["a/**/b/**/c/**/d/**/e/**/*.x"]))
+assert [x["status"] for x in verify()["results"]] == ["pass","pass","pass","pass","skipped","pass","pass"]
+assert "no changed file matches its paths: sh check.sh miss" in run(guard,"pre-final","--task","demo","--run-verify")
 assert not verify(AGENT_VERIFY_ENVIRONMENT="")["results"][0].get("reused")
 assert not verify(AGENT_VERIFY_ENVIRONMENT="")["results"][0].get("reused")
 configure(check("base"))
@@ -123,5 +130,91 @@ assert "tokens=24" in tier("report",task="linked")
 tier("budget","--tokens","-1","--reason","invalid",ok=False)
 tier("budget","--share-with","linked","--reason","cycle",ok=False)
 tier("usage","--host","codex","--request","req3","--input","1","--cached","2","--output","0",ok=False)
+# A damaged packet elsewhere does not turn every close-out into an error.
+broken = Path(".agents/tasks/broken")
+broken.mkdir()
+for damage in ("{", "[" * 10000):
+    (broken / "state.json").write_text(damage)
+    out = run(guard, "pre-final", "--run-verify", "--advisory", AGENT_GUARD_VERIFY_REPORT_NAME="broken-report.json")
+    assert json.loads((state / "broken-report.json").read_text())["status"] == "pass", out
+(broken / "state.json").unlink()
+broken.rmdir()
+# Another seat holds the checkout: unverified (Stop warns), and strict runs still fail.
+busy = dict(HARNESS_KIT_TEST_HOOKS="1", AGENT_GUARD_TEST_VERIFY_LOCK_SECONDS="0.5")
+held = os.open(".", os.O_RDONLY)
+fcntl.flock(held, fcntl.LOCK_EX)
+out = run(guard, "pre-final", "--task", "demo", "--run-verify", "--advisory",
+          AGENT_GUARD_VERIFY_REPORT_NAME="busy-report.json", **busy)
+assert json.loads((state / "busy-report.json").read_text())["status"] == "unverified" and "busy" in out, out
+strict = subprocess.run([guard, "pre-final", "--task", "demo", "--run-verify"], env=dict(env, **busy),
+                        capture_output=True, text=True, timeout=50)
+assert strict.returncode == 4, (strict.returncode, strict.stderr[-400:])
+# A Stop that finds the only open packet busy keeps the change: the next Stop
+# verifies it (here the check fails, so that Stop blocks).
+def claude_hook(event, data, ok=True, **settings):
+    cmd = json.loads(Path(".claude/settings.json").read_text())["hooks"][event][0]["hooks"][0]["command"]
+    r = subprocess.run(["sh", "-c", cmd], input=json.dumps(dict(data, hook_event_name=event)), capture_output=True,
+                       text=True, timeout=120, env=dict(env, CLAUDE_PROJECT_DIR=os.getcwd(), **settings))
+    assert (r.returncode == 0) == ok, (event, r.returncode, r.stdout[-300:], r.stderr[-600:])
+    return r.stdout + r.stderr
+others = {p: p.read_text() for p in Path(".agents/tasks").glob("*/state.json") if p.parent.name != "demo"}
+for path, text in others.items():
+    path.write_text(json.dumps(dict(json.loads(text), status="closed")))
+claude_hook("SessionStart", {"session_id": "busy-stop", "source": "startup"})
+Path("src/a").write_text("edit while another seat verifies")
+out = claude_hook("Stop", {"session_id": "busy-stop"}, **busy)
+assert "verification is busy" in out and "fill verification" not in out, out
+os.close(held)
+Path("../fail").touch()
+claude_hook("Stop", {"session_id": "busy-stop"}, ok=False)
+Path("../fail").unlink()
+for path, text in others.items():
+    path.write_text(text)
+# A project below the Git root: git diff names files from the Git root, check
+# paths are project-relative.
+resources = __import__("runpy").run_path("scripts/agent-resources.py")
+# A check path counts as written and without its outer spaces.
+matches = resources["path_matches"]
+assert matches(" src/a", " src/a") and matches(" src/a", " src/**") and matches("src/a", " src/a ")
+assert not matches("src/b", " src/a")
+mono = (Path.cwd().parent / "mono").resolve()
+(mono / "app/lib").mkdir(parents=True)
+(mono / "app/lib/x").write_text("1")
+(mono / "app/app/lib").mkdir(parents=True)
+(mono / "app/app/lib/z").write_text("1")
+(mono / "app/app/lib/s").write_text("1")
+(mono / " sp/lib").mkdir(parents=True)
+(mono / " sp/lib/q").write_text("1")
+git = lambda *a: subprocess.run(["git", "-C", str(mono), "-c", "user.name=T", "-c", "user.email=t@example.invalid", *a],
+                                check=True, capture_output=True, text=True).stdout.strip()
+git("init", "-q")
+git("add", "-A")
+git("commit", "-qm", "base")
+(mono / "app/.agents/tasks/t").mkdir(parents=True)
+(mono / "app/.agents/tasks/t/state.json").write_text(json.dumps({"task_id": "t", "status": "open", "base_commit": git("rev-parse", "HEAD")}))
+(mono / "app/lib/x").write_text("2")
+(mono / "app/new.txt").write_text("n")
+(mono / "app/app/lib/z").write_text("2")
+# A change only in the index: staged, then the file put back.
+(mono / "app/app/lib/s").write_text("2")
+git("add", "app/app/lib/s")
+(mono / "app/app/lib/s").write_text("1")
+# A project folder whose name starts with a space.
+(mono / " sp/.agents/tasks/t").mkdir(parents=True)
+(mono / " sp/.agents/tasks/t/state.json").write_text(json.dumps({"task_id": "t", "status": "open", "base_commit": git("rev-parse", "HEAD")}))
+(mono / " sp/lib/q").write_text("2")
+for relative in ("false", "true"):
+    # diff.relative=true must not strip the project prefix twice.
+    git("config", "diff.relative", relative)
+    probe = resources["Verification"](mono / "app", "t", mono / "app/r.json", "fast", False)
+    probe.snapshot()
+    assert {"lib/x", "new.txt", "app/lib/z", "app/lib/s"} <= probe.changed, (relative, probe.changed)
+    assert "lib/z" not in probe.changed and "lib/s" not in probe.changed, (relative, probe.changed)
+    assert probe.affected(["lib/"]) and probe.affected(["app/lib/"]) and not probe.affected(["other/"])
+    os.close(probe.lock)
+    spaced = resources["Verification"](mono / " sp", "t", mono / " sp/r.json", "fast", False)
+    spaced.snapshot()
+    assert "lib/q" in spaced.changed, (relative, spaced.changed)
+    os.close(spaced.lock)
 print("packet resources: ok")
 PY
