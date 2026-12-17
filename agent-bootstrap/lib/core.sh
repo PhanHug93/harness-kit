@@ -416,6 +416,8 @@ write_file() {
   elif bootstrap_existing_file_is_eligible "$path" && [[ "$FORCE" != "true" ]]; then
     upgrade_action="candidate"
     if [[ "$CANDIDATE_ON_CONFLICT" == "true" ]]; then
+      # mktemp: a new file only its owner can read (a merge of private settings).
+      merged_tmp="$(mktemp)"
       upgrade_action="$(harness_upgrade_decision "$path" "$baseline_rel" "$input_tmp" "$merged_tmp")"
     fi
     plan_action="$upgrade_action"
@@ -461,11 +463,23 @@ write_file() {
   fi
   # Atomic write: stage in the same dir, then rename into place so an abort
   # mid-write (e.g. --force --no-backup) cannot truncate an existing file.
-  tmp="${final_path}.tmp.$$"
+  # A new file only its owner can read, beside the target: private content
+  # never sits in a readable file, and the rename stays atomic.
+  tmp="$(mktemp "${final_path}.tmp.XXXXXX")" || {
+    rm -f "$input_tmp" "$merged_tmp"
+    fail "cannot create a temporary file beside $final_path"
+  }
   if [[ "$upgrade_action" == "merge" ]]; then
     cat "$merged_tmp" > "$tmp"
   else
     cat "$input_tmp" > "$tmp"
+  fi
+  # Keep the mode of a file being replaced (a private 0600 settings file); a
+  # new file gets the usual mode. A failed chmod leaves it private.
+  if [[ -f "$final_path" && ! -L "$final_path" ]]; then
+    harness_copy_mode "$final_path" "$tmp"
+  else
+    harness_default_mode "$tmp"
   fi
   if [[ "$upgrade_action" != "candidate" ]]; then
     harness_baseline_record "$baseline_rel" "$input_tmp"
@@ -695,7 +709,8 @@ harness_fill_workflow_placeholder() {
 
 harness_json_merge() {
   # path base new merged: true when the three-way merge is clean and its
-  # result parses as JSON with no key twice in one object; $merged then holds
+  # result parses as JSON with no key twice in one object and no list entry
+  # repeated more often than on either side (a hook would run twice); $merged then holds
   # it. The merge works on lines: when both sides add the same key in
   # different places it repeats the key, and a parser would keep the last one
   # and drop the other side's value without a word.
@@ -715,7 +730,199 @@ def once(pairs):
     return dict(pairs)
 
 
-json.load(open(sys.argv[1], encoding="utf-8"), object_pairs_hook=once)' "$merged" >/dev/null 2>&1
+def load(name):
+    return json.load(open(name, encoding="utf-8"), object_pairs_hook=once)
+
+
+def lists(doc, path=()):
+    # Lists reached through object keys, by key path.
+    if isinstance(doc, dict):
+        for key, value in doc.items():
+            yield from lists(value, path + (key,))
+    elif isinstance(doc, list):
+        yield path, doc
+
+
+def at(doc, path):
+    for key in path:
+        if not isinstance(doc, dict) or key not in doc:
+            return []
+        doc = doc[key]
+    return doc if isinstance(doc, list) else []
+
+
+merged = load(sys.argv[1])
+sides = [load(name) for name in sys.argv[2:]]
+text = lambda item: json.dumps(item, sort_keys=True)
+for path, items in lists(merged):
+    counts = {}
+    for item in items:
+        counts[text(item)] = counts.get(text(item), 0) + 1
+    for item, count in counts.items():
+        if count > 1 and all(count > [text(x) for x in at(side, path)].count(item) for side in sides):
+            raise ValueError("an entry is repeated")' "$merged" "$path" "$new" >/dev/null 2>&1
+}
+
+harness_json_struct_merge() {
+  # path base new merged: a three-way merge of the parsed JSON when the line
+  # merge cannot (a tool reformatted the file). An empty base stands for an
+  # empty object: the kit's entries are added to a project's own file. Objects
+  # merge by key; lists keep local entries, drop what the kit removed and add
+  # what the kit added in its place or beside its neighbour; a value both sides changed
+  # differently, a list entry the kit changed that the project changed or
+  # removed, a repeated list entry or a list the kit reordered is a conflict.
+  # $merged then holds the result, indented by two spaces.
+  local path="$1" base="$2" new="$3" merged="$4"
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -I -S - "$path" "$base" "$new" "$merged" <<'PY' 2>/dev/null
+import difflib
+import json
+import sys
+
+MISSING = object()
+
+
+class Conflict(Exception):
+    pass
+
+
+def once(pairs):
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("a key is repeated")
+    return dict(pairs)
+
+
+def load(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle, object_pairs_hook=once)
+
+
+def merge(base, local, new):
+    if local == new:
+        return local
+    if local == base:
+        return new
+    if new == base:
+        return local
+    if isinstance(local, dict) and isinstance(new, dict) and (base is MISSING or isinstance(base, dict)):
+        base = {} if base is MISSING else base
+        out = {}
+        for key in list(local) + [key for key in new if key not in local]:
+            value = merge(base.get(key, MISSING), local.get(key, MISSING), new.get(key, MISSING))
+            if value is not MISSING:
+                out[key] = value
+        return out
+    if isinstance(local, list) and isinstance(new, list) and (base is MISSING or isinstance(base, list)):
+        base = [] if base is MISSING else base
+        if any(lst.count(item) > 1 for lst in (base, local, new) for item in lst):
+            # Repeated entries leave no way to tell whose copy goes.
+            raise Conflict
+        if [item for item in base if item in new] != [item for item in new if item in base]:
+            # The kit reordered entries.
+            raise Conflict
+        if any(item not in local for item in base if item not in new):
+            # The kit changed an entry the project changed or removed too.
+            raise Conflict
+        out = list(local)
+        if base and [item for item in out if item in base] != [item for item in base if item in out]:
+            # The project reordered kit entries: no place for the kit's change.
+            raise Conflict
+        key = lambda item: json.dumps(item, sort_keys=True)
+        blocks = difflib.SequenceMatcher(None, [key(i) for i in base], [key(i) for i in new], autojunk=False)
+        for tag, b1, b2, n1, n2 in blocks.get_opcodes():
+            if tag == "equal":
+                continue
+            if tag == "delete":
+                for item in base[b1:b2]:
+                    out.remove(item)
+                continue
+            if tag == "replace":
+                # The kit's new entries take the place of the ones they
+                # replace, which must still stand together.
+                spots = [out.index(item) for item in base[b1:b2]]
+                if spots != list(range(spots[0], spots[0] + len(spots))):
+                    raise Conflict
+                at = spots[0]
+            elif not base:
+                # The project's own list: the kit's entries follow it.
+                at = len(out)
+            elif b1 > 0 and base[b1 - 1] in out:
+                at = out.index(base[b1 - 1]) + 1
+            elif b1 < len(base) and base[b1] in out:
+                at = out.index(base[b1])
+            else:
+                # Both neighbours are gone: no place to put it.
+                raise Conflict
+            del out[at:at + b2 - b1]
+            # In the kit's order; an entry the project already has is passed
+            # over, and the next one follows it.
+            for item in new[n1:n2]:
+                if item in out:
+                    at = out.index(item) + 1
+                else:
+                    out.insert(at, item)
+                    at += 1
+        if [item for item in out if item in new] != [item for item in new if item in out]:
+            # A place the project chose contradicts the kit's order.
+            raise Conflict
+        return out
+    raise Conflict
+
+
+path, base, new, merged = sys.argv[1:5]
+try:
+    local_doc, new_doc = load(path), load(new)
+    base_doc = load(base) if base else {}
+    if not all(isinstance(doc, dict) for doc in (local_doc, new_doc, base_doc)):
+        raise Conflict
+    result = merge(base_doc, local_doc, new_doc)
+except (OSError, ValueError, RecursionError, Conflict):
+    sys.exit(1)
+with open(merged, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+PY
+}
+
+harness_default_mode() {
+  # path: the mode a new file gets under the current umask.
+  chmod "$(printf '%o' "$((0666 & ~$(umask)))")" "$1" 2>/dev/null || true
+}
+
+harness_copy_mode() {
+  # from to: give "to" the permission bits of "from" (best effort; GNU stat,
+  # then BSD stat, and no python3 for each written file).
+  local mode
+  mode="$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null)" || return 0
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || return 0
+  chmod "$mode" "$2" 2>/dev/null || true
+}
+
+harness_settings_runs_kit() {
+  # path: a hook command of this Claude settings file runs the kit's hook
+  # (a permission rule that names the script does not count).
+  python3 -I -S - "$1" <<'PY' 2>/dev/null
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    doc = json.load(handle)
+events = doc.get("hooks") if isinstance(doc, dict) else None
+commands = [hook.get("command") for groups in (events.values() if isinstance(events, dict) else [])
+            if isinstance(groups, list) for group in groups if isinstance(group, dict)
+            for hook in (group.get("hooks") or []) if isinstance(hook, dict)]
+sys.exit(0 if any("scripts/agent-hook.sh" in str(command) for command in commands) else 1)
+PY
+}
+
+# True when PATH (RELPATH in the project) is a link. A preview generates into
+# a staged copy whose links are resolved, so it asks the real tree: the preview
+# then makes the same decisions (and the same lock) as the real run. The
+# preview of a --reset run does not: that run replaces links.
+harness_path_is_link() { # path relpath
+  [[ -L "$1" ]] && return 0
+  [[ "${AGENT_BOOTSTRAP_PLAN_FORCED:-}" != true && -n "${2:-}" && -n "${DETECT_ROOT:-}" &&
+    "$DETECT_ROOT" != "$TARGET_DIR" && -L "$DETECT_ROOT/$2" ]]
 }
 
 harness_upgrade_decision() {
@@ -723,18 +930,34 @@ harness_upgrade_decision() {
   # three-way merge in $4) or candidate (conflict, or no usable baseline).
   local path="$1" relpath="$2" new="$3" merged="$4" base
   if [[ -z "$relpath" ]] || ! harness_baseline_readable "$relpath"; then
+    # A project's own Claude settings, never written by the kit: add the kit's
+    # entries to it. A file with kit hooks but no baseline (an older install)
+    # still gets a candidate.
+    if [[ "$relpath" == ".claude/settings.json" ]] && ! harness_path_is_link "$path" "$relpath" &&
+      ! harness_settings_runs_kit "$path" &&
+      harness_json_struct_merge "$path" "" "$new" "$merged"; then
+      printf 'merge\n'
+      return 0
+    fi
     printf 'candidate\n'
     return 0
   fi
   base="$(harness_baseline_file "$relpath")"
-  if cmp -s "$path" "$base"; then
+  if harness_path_is_link "$path" "$relpath"; then
+    # A link is never replaced or merged (the write would cut it): a kit
+    # change goes to a candidate beside it.
+    if cmp -s "$new" "$base"; then printf 'kept\n'; else printf 'candidate\n'; fi
+  elif cmp -s "$path" "$base"; then
     printf 'update\n'
   elif cmp -s "$new" "$base"; then
     # The kit output did not change: local edits are kept, JSON included.
     printf 'kept\n'
-  elif [[ "$relpath" == ".claude/settings.json" ]] && harness_json_merge "$path" "$base" "$new" "$merged"; then
+  elif [[ "$relpath" == ".claude/settings.json" ]] &&
+    { harness_json_merge "$path" "$base" "$new" "$merged" ||
+      harness_json_struct_merge "$path" "$base" "$new" "$merged"; }; then
     # Projects edit this file by hand (their own hooks, permissions), and
-    # the kit changes it too: a clean merge that is still JSON is taken.
+    # the kit changes it too: a clean merge that is still JSON is taken. A
+    # file a tool reformatted is merged by its parsed structure.
     printf 'merge\n'
   elif [[ "$relpath" == *.json ]]; then
     # Structured (often machine-owned) files are never merged line by line:

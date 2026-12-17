@@ -195,7 +195,7 @@ for event in hooks:
     for group in hooks[event]:
         for hook in group["hooks"]:
             print(event + "\t" + hook["command"])' "$target/.claude/settings.json")"
-[[ "$(grep -c . <<<"$settings_commands")" -eq 8 ]] || fail "settings.json: eight hook commands expected: $settings_commands"
+[[ "$(grep -c . <<<"$settings_commands")" -eq 10 ]] || fail "settings.json: ten hook commands expected: $settings_commands"
 while IFS=$'\t' read -r event command; do
   case "$event" in
     PreToolUse) input="$(python3 -I -S -c 'import json, sys; print(json.dumps({"session_id": "sub1", "tool_name": "Edit", "tool_input": {"file_path": sys.argv[1]}}))' "$target/AGENTS.md")" ;;
@@ -568,5 +568,107 @@ has "$(cat "$hooks")" "echo user-hook" "an update keeps the user's own Codex hoo
 ls "$hooks".generated.* >/dev/null 2>&1 || fail "an update writes the kit's .codex/hooks.json as a candidate"
 ! shopt -q nocasematch || fail "lexical: nocasematch must be restored"
 ! instructions_lexical "$work/outside/notes.md" || fail "lexical: a plain outside file"
+
+# 12. A kit below the Git root: Codex runs hooks in the session directory, so
+#     each command finds its own kit from there. At the Git root the commands
+#     stay byte for byte (Codex trusts a hook by its hash).
+outer="$work/outer"
+git init -q "$outer"
+mkdir -p "$outer/kit/sub"
+bash "$ROOT_DIR/scripts/bootstrap-multi-agent-project.sh" --target "$outer/kit" --workflow full >/dev/null
+sub_hooks="$(cat "$outer/kit/.codex/hooks.json")"
+hasnt "$sub_hooks" "show-toplevel" "a kit below the Git root"
+rooted="$work/rooted"
+git init -q "$rooted"
+bash "$ROOT_DIR/scripts/bootstrap-multi-agent-project.sh" --target "$rooted" --workflow full >/dev/null
+root_guard="$(python3 -I -S -c 'import json, sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$rooted/.codex/hooks.json")"
+[[ "$root_guard" == "sh -c 'exec \"\$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\" codex-pretool'" ]] ||
+  fail "a kit at the Git root must keep the trusted guard command byte for byte: $root_guard"
+guard_cmd="$(python3 -I -S -c 'import json, sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$outer/kit/.codex/hooks.json")"
+for case in "protected:$outer/kit/.github/workflows/x.yml:2" "plain:$outer/kit/src/new.txt:0"; do
+  IFS=: read -r name path want <<<"$case"
+  input="$(python3 -I -S -c 'import json, sys; print(json.dumps({"session_id": "c9", "hook_event_name": "PreToolUse", "tool_name": "apply_patch", "cwd": sys.argv[2], "tool_input": {"command": "*** Begin Patch\n*** Add File: " + sys.argv[1] + "\n+x\n*** End Patch\n"}}))' "$path" "$outer/kit/sub")"
+  RC=0
+  (cd "$outer/kit/sub" && printf '%s' "$input" | env CLAUDE_CONFIG_DIR="$claude_home" CODEX_HOME="$codex_home" \
+    sh -c "$guard_cmd" >/dev/null 2>"$work/sub-$name.err") || RC=$?
+  [[ "$RC" -eq "$want" ]] || fail "kit below the Git root, $name: rc=$RC err=$(cat "$work/sub-$name.err")"
+done
+# Another tool's .codex/hooks.json (no kit lock) that names agent-hook.sh,
+# with its own script of that name, is not a boundary: the kit guards.
+mkdir -p "$outer/kit/sub/.codex" "$outer/kit/sub/scripts"
+printf '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo agent-hook.sh off"}]}]}}\n' \
+  >"$outer/kit/sub/.codex/hooks.json"
+printf '#!/bin/sh\nexit 0\n' >"$outer/kit/sub/scripts/agent-hook.sh"
+chmod +x "$outer/kit/sub/scripts/agent-hook.sh"
+input="$(python3 -I -S -c 'import json, sys; print(json.dumps({"session_id": "c9", "hook_event_name": "PreToolUse", "tool_name": "apply_patch", "cwd": sys.argv[2], "tool_input": {"command": "*** Begin Patch\n*** Add File: " + sys.argv[1] + "\n+x\n*** End Patch\n"}}))' "$outer/kit/.github/workflows/y.yml" "$outer/kit/sub")"
+RC=0
+(cd "$outer/kit/sub" && printf '%s' "$input" | env CLAUDE_CONFIG_DIR="$claude_home" CODEX_HOME="$codex_home" \
+  sh -c "$guard_cmd" >/dev/null 2>"$work/sub-other.err") || RC=$?
+[[ "$RC" -eq 2 ]] || fail "another tool's hooks.json must not stop the walk: rc=$RC err=$(cat "$work/sub-other.err")"
+rm -rf "$outer/kit/sub/.codex" "$outer/kit/sub/scripts"
+RC=0
+(cd "$work/outside" && sh -c "$guard_cmd" </dev/null >/dev/null 2>"$work/sub-none.err") || RC=$?
+[[ "$RC" -eq 2 ]] || fail "no kit above the session directory must block: rc=$RC"
+has "$(cat "$work/sub-none.err")" "no kit hooks above" "a missing kit is reported"
+# A kit nested in another kit: the inner one is the boundary. With its hook
+# missing the edit is blocked; it never falls through to the outer kit.
+mkdir -p "$outer/kit/inner"
+bash "$ROOT_DIR/scripts/bootstrap-multi-agent-project.sh" --target "$outer/kit/inner" --workflow full >/dev/null
+# Equal JSON with escaped slashes ("scripts\/agent-hook.sh") marks the same boundary.
+python3 -I -S - "$outer/kit/inner/.codex/hooks.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+text = json.dumps(doc).replace("/", "\\/")
+assert json.loads(text) == doc
+open(sys.argv[1], "w").write(text)
+PY
+chmod -x "$outer/kit/inner/scripts/agent-hook.sh"
+for path in "$outer/kit/inner/.github/workflows/x.yml" "$outer/kit/inner/AGENTS.md"; do
+  input="$(python3 -I -S -c 'import json, sys; print(json.dumps({"session_id": "c9", "hook_event_name": "PreToolUse", "tool_name": "apply_patch", "cwd": sys.argv[2], "tool_input": {"command": "*** Begin Patch\n*** Update File: " + sys.argv[1] + "\n@@\n-a\n+b\n*** End Patch\n"}}))' "$path" "$outer/kit/inner")"
+  RC=0
+  (cd "$outer/kit/inner" && printf '%s' "$input" | env CLAUDE_CONFIG_DIR="$claude_home" CODEX_HOME="$codex_home" \
+    sh -c "$guard_cmd" >/dev/null 2>"$work/inner.err") || RC=$?
+  [[ "$RC" -eq 2 ]] || fail "a nested kit without its hook must block $path: rc=$RC err=$(cat "$work/inner.err")"
+  has "$(cat "$work/inner.err")" "inner/scripts/agent-hook.sh is missing or not executable" "the nested kit's missing hook is reported"
+done
+chmod +x "$outer/kit/inner/scripts/agent-hook.sh"
+# A folder in place of the hook blocks too (exit 2, not 126).
+mv "$outer/kit/inner/scripts/agent-hook.sh" "$work/inner-hook"
+mkdir "$outer/kit/inner/scripts/agent-hook.sh"
+RC=0
+(cd "$outer/kit/inner" && printf '%s' "$input" | sh -c "$guard_cmd" >/dev/null 2>"$work/inner.err") || RC=$?
+[[ "$RC" -eq 2 ]] || fail "a folder in place of the nested hook must block: rc=$RC err=$(cat "$work/inner.err")"
+rmdir "$outer/kit/inner/scripts/agent-hook.sh"
+mv "$work/inner-hook" "$outer/kit/inner/scripts/agent-hook.sh"
+# A nested kit without its own Codex hooks is still the boundary: its lock
+# marks it, and its guard protects its files.
+mv "$outer/kit/inner/.codex/hooks.json" "$work/inner-hooks.json"
+RC=0
+(cd "$outer/kit/inner" && printf '%s' "$input" | env CLAUDE_CONFIG_DIR="$claude_home" CODEX_HOME="$codex_home" \
+  sh -c "$guard_cmd" >/dev/null 2>"$work/inner.err") || RC=$?
+[[ "$RC" -eq 2 ]] || fail "a nested kit without Codex hooks must guard its files: rc=$RC err=$(cat "$work/inner.err")"
+has "$(cat "$work/inner.err")" "protected path" "the nested kit's own guard decides"
+mv "$work/inner-hooks.json" "$outer/kit/inner/.codex/hooks.json"
+# A nested Git repository whose kit lost its lock keeps its own guard: a Git
+# root with a kit hook is a boundary too, as before the walk looked for locks.
+git -C "$outer/kit/inner" init -q
+mv "$outer/kit/inner/docs/agent-configs/agent-bootstrap.lock.json" "$work/inner-lock.json"
+RC=0
+(cd "$outer/kit/inner" && printf '%s' "$input" | env CLAUDE_CONFIG_DIR="$claude_home" CODEX_HOME="$codex_home" \
+  sh -c "$guard_cmd" >/dev/null 2>"$work/inner.err") || RC=$?
+[[ "$RC" -eq 2 ]] || fail "a nested Git repository whose kit lost its lock must guard its files: rc=$RC err=$(cat "$work/inner.err")"
+has "$(cat "$work/inner.err")" "patch blocked by agent-guard" "the nested repository's own guard decides"
+mv "$work/inner-lock.json" "$outer/kit/inner/docs/agent-configs/agent-bootstrap.lock.json"
+rm -rf "$outer/kit/inner/.git"
+sub_doctor() { (cd "$outer/kit" && bash scripts/verify-ai-deps.sh </dev/null 2>&1) || true; }
+doctor_out="$(sub_doctor)"
+has "$doctor_out" "ok    Codex PreToolUse guards apply_patch" "the verifier accepts a kit below the Git root"
+hasnt "$doctor_out" "Context pause hook missing or changed (codex-" "the verifier accepts the context hooks below the Git root"
+# A link to Git-root commands is judged from the kit's own folder.
+ln -sf "$rooted/.codex/hooks.json" "$outer/kit/.codex/hooks.json"
+doctor_out="$(sub_doctor)"
+has "$doctor_out" "does not guard apply_patch" "the verifier rejects Git-root commands below the Git root"
+has "$doctor_out" "Context pause hook missing or changed (codex-UserPromptSubmit)" \
+  "the verifier rejects Git-root context hooks below the Git root"
 
 echo "edit-guard-hosts: ok"

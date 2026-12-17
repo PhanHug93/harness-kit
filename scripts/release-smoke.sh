@@ -141,8 +141,13 @@ smoke_codex() {
 python3 -c 'import json, os, sys; json.dump(sys.argv[1:], open(os.environ["CODEX_CAPTURE_FILE"], "w"))' "$@"
 EOF
   chmod +x "$WORK/stand-in/codex"
-  if ! (cd "$proj" && HOME="$WORK/home" PATH="$WORK/stand-in:$PATH" CODEX_CAPTURE_FILE="$WORK/argv.json" CODEX_SKIP_CLOSEOUT=1 \
-    bash .codex/codex-mode.sh @gate --full-flow </dev/null >"$WORK/launch.out" 2>&1) || [[ ! -s "$WORK/argv.json" ]]; then
+  # The launcher refuses to start inside another host's session. Here it only
+  # starts the stand-in, so a smoke run from Claude Code or Codex clears those
+  # markers for this one call.
+  if ! (cd "$proj" && env -u CLAUDE_CODE_SESSION_ID -u CLAUDECODE -u CODEX_THREAD_ID -u CODEX_HARNESS_SESSION \
+    -u AGENT_ORCH_PARENT HOME="$WORK/home" PATH="$WORK/stand-in:$PATH" CODEX_CAPTURE_FILE="$WORK/argv.json" \
+    CODEX_SKIP_CLOSEOUT=1 bash .codex/codex-mode.sh @gate --full-flow </dev/null >"$WORK/launch.out" 2>&1) ||
+    [[ ! -s "$WORK/argv.json" ]]; then
     fail "Codex: the launcher did not start (.codex/codex-mode.sh @gate --full-flow): $(tail_of "$WORK/launch.out")"
     return 0
   fi

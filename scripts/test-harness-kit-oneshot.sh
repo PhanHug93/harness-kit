@@ -424,6 +424,22 @@ assert any(n.endswith("--keep-local .claude/commands/spec.md") and "--to " in n 
 PY
 [[ "$(project_state "$c1")" == "$before" ]] || fail "case 11: --plan wrote outside .harness-kit/ and .tools/"
 [[ "$(sha_of "$c1/.tools/agent-state/project-knowledge.json")" == "$know_before" ]] || fail "--plan changed project knowledge"
+# A stale pin that goes through a link offers no --keep-local (it refuses links)
+# and says what to do instead.
+mv "$c1/.claude/commands/spec.md" "$c1/spec-target.md"
+ln -s ../../spec-target.md "$c1/.claude/commands/spec.md"
+RC=0
+json="$(cd "$c1" && bash "$ENTRY" --source-dir "$ROOT_DIR" --plan --json --ignore-target gitignore 2>"$TMP_ROOT/hk.err")" || RC=$?
+schema_check "$json"
+python3 -I -B - "$json" <<'PY' || fail "case 11: a linked stale pin must offer no --keep-local: $json"
+import json, sys
+report = json.loads(sys.argv[1])
+assert report["files"]["stale_pins"] == [".claude/commands/spec.md"], report["files"]
+assert not any("--keep-local .claude/commands/spec.md" in n for n in report["next"]), report["next"]
+assert any("stale pin .claude/commands/spec.md" in t and "symbolic link" in t for t in report["open"]), report["open"]
+PY
+rm "$c1/.claude/commands/spec.md"
+mv "$c1/spec-target.md" "$c1/.claude/commands/spec.md"
 
 # 3 --reset (failing on purpose after apply): the kit wins, the patch is
 # backed up, recorded resolutions and pins are cleared, project-owned files
@@ -591,8 +607,9 @@ printf 'one\n' >"$TMP_ROOT/mig-target/facts.txt"
   done
 ) || exit 1
 
-# A failed migration is retried: the next run (now a reinstall, since apply
-# moved the lock) selects it again and applies it once the cause is gone.
+# A failed migration is retried: the next run (still the unfinished update,
+# though apply moved the lock) selects it again and applies it once the cause
+# is gone.
 printf '%s\n' "$NEWER_VERSION" >"$kit2/agent-bootstrap/VERSION"
 sed -i.orig "s/^AGENT_BOOTSTRAP_VERSION=\"[^\"]*\"/AGENT_BOOTSTRAP_VERSION=\"$NEWER_VERSION\"/" "$kit2/agent-bootstrap/bootstrap-multi-agent-project.sh"
 cat >"$kit2/agent-bootstrap/migrations/next-zz-flaky.sh" <<'EOF'
@@ -620,7 +637,7 @@ RC=0
 OUT="$(bash "$kit2/agent-bootstrap/harness-kit-run.sh" --target "$c1" --skip-verify 2>"$TMP_ROOT/hk.err")" || RC=$?
 REPORT="$c1/$(printf '%s\n' "$OUT" | sed -n 's/^report: //p' | tail -n 1)"
 expect 0 "the retried migration"
-[[ "$(sed -n '1p' <<<"$OUT")" == "mode: reinstall $NEWER_VERSION" && -f "$c1/flaky.done" ]] ||
+[[ "$(sed -n '1p' <<<"$OUT")" == "mode: update $VERSION -> $NEWER_VERSION" && -f "$c1/flaky.done" ]] ||
   fail "a failed migration must be retried by the next run: $OUT"
 [[ "$(jget "$REPORT" '[m["id"] for m in d["migrations"]["applied"]]')" == "['next-zz-flaky']" ]] ||
   fail "the retried migration must be applied: $(jget "$REPORT" 'd["migrations"]')"
@@ -688,6 +705,9 @@ compgen -G "$c4/.claude/commands/codex/rescue.md.generated.*" >/dev/null && fail
 c6="$TMP_ROOT/c6"
 new_repo "$c6"
 old_install "$c6"
+# Its CLAUDE.md already imports AGENTS.md: adding the import to a tracked
+# CLAUDE.md on main is refused (case 20), and this case is about decisions.
+{ printf '@AGENTS.md\n\n'; cat "$c6/CLAUDE.md"; } >"$c6/CLAUDE.md.tmp" && mv "$c6/CLAUDE.md.tmp" "$c6/CLAUDE.md"
 git -C "$c6" add -A
 git -C "$c6" add -f AGENTS.md CLAUDE.md
 git_c "$c6" commit -qm "legacy: tracked harness files"
@@ -777,6 +797,158 @@ assert len(plan_only) == 9, names
 assert "20200101-000000" in names and "20200101-000001" not in names, names
 assert len(applied) == 2, names
 PY
+
+# 12 an update that fails after apply moved the lock is still that update on
+# the next run, so the migrations of its versions run (they ran nothing before).
+c12="$TMP_ROOT/c12"
+new_repo "$c12"
+old_install "$c12"
+RC=0
+OUT="$(cd "$c12" && HARNESS_KIT_TEST_HOOKS=1 HARNESS_KIT_TEST_FAIL=apply bash "$ENTRY" --source-dir "$ROOT_DIR" --skip-verify 2>"$TMP_ROOT/hk.err")" || RC=$?
+REPORT="$c12/$(printf '%s\n' "$OUT" | sed -n 's/^report: //p' | tail -n 1)"
+expect 1 "case 12 an update failing in apply"
+[[ "$(cat "$c12/.tools/agent-state/pending-update")" == "2026.09.07.1" ]] ||
+  fail "case 12: the update start must be recorded: $(cat "$c12/.tools/agent-state/pending-update")"
+pending12="$c12/.tools/agent-state/pending-update"
+# A partial rollback keeps the newer lock (edited after the run), so the
+# record still counts.
+c12p="$TMP_ROOT/c12-partial"
+cp -R "$c12" "$c12p"
+printf '\n' >>"$c12p/docs/agent-configs/agent-bootstrap.lock.json"
+hk "$c12p" --rollback "$(basename "$(find "$c12p/.tools/agent-state/upgrades" -mindepth 1 -maxdepth 1 -type d | head -1)")"
+[[ "$RC" -eq 3 && "$(cat "$c12p/.tools/agent-state/pending-update")" == "2026.09.07.1" ]] ||
+  fail "case 12: a partial rollback must keep the record: rc=$RC $(cat "$c12p/.tools/agent-state/pending-update" 2>&1)"
+# A second update that fails too keeps the first start, and its rollback
+# (back to the first destination) leaves that update to finish.
+kit12="$TMP_ROOT/kit12"
+mkdir -p "$kit12"
+cp -R "$ROOT_DIR/agent-bootstrap" "$kit12/"
+printf '%s\n' "$NEWER_VERSION" >"$kit12/agent-bootstrap/VERSION"
+sed -i.orig "s/^AGENT_BOOTSTRAP_VERSION=\"[^\"]*\"/AGENT_BOOTSTRAP_VERSION=\"$NEWER_VERSION\"/" "$kit12/agent-bootstrap/bootstrap-multi-agent-project.sh"
+RC=0
+OUT="$(HARNESS_KIT_TEST_HOOKS=1 HARNESS_KIT_TEST_FAIL=apply bash "$kit12/agent-bootstrap/harness-kit-run.sh" --target "$c12" --skip-verify 2>&1)" || RC=$?
+[[ "$RC" -eq 1 && "$(sed -n '1p' <<<"$OUT")" == "mode: update 2026.09.07.1 -> $NEWER_VERSION" &&
+  "$(cat "$pending12")" == "2026.09.07.1" ]] ||
+  fail "case 12: the second failed update must resume the first start: rc=$RC $OUT $(cat "$pending12")"
+hk "$c12" --rollback "$(sed -n 's|^report: .*/\([0-9-]*\)/report.json.*|\1|p' <<<"$OUT")"
+[[ "$RC" -eq 0 && "$(cat "$pending12")" == "2026.09.07.1" ]] ||
+  fail "case 12: rolling back the second update must keep the first start: rc=$RC $(cat "$pending12" 2>&1)"
+# A record that cannot be read may hold the only trace of the unfinished
+# update: the run stops, and the record and the lock stay as they are.
+# A lock removed after the failure leaves only the record: the run stops too.
+c12d="$TMP_ROOT/c12-damaged"
+lock12rel=docs/agent-configs/agent-bootstrap.lock.json
+for damage in content extra mode nolock; do
+  rm -rf "$c12d"
+  cp -R "$c12" "$c12d"
+  expected="cannot read .tools/agent-state/pending-update"
+  case "$damage" in
+    content) printf 'not a version\n' >"$c12d/.tools/agent-state/pending-update" ;;
+    extra) printf '2026.09.07.1 bad\n2026.12.15.1\n' >"$c12d/.tools/agent-state/pending-update" ;;
+    mode)
+      [[ "$(id -u)" != 0 ]] || continue
+      chmod 000 "$c12d/.tools/agent-state/pending-update"
+      ;;
+    nolock)
+      rm "$c12d/$lock12rel"
+      expected="records an update that did not finish"
+      ;;
+  esac
+  lock12="$(sha_of "$c12d/$lock12rel" 2>/dev/null || true)"
+  hk "$c12d" --skip-verify
+  refused "case 12: a damaged record ($damage)" "$expected"
+  [[ -e "$c12d/.tools/agent-state/pending-update" &&
+    "$(sha_of "$c12d/$lock12rel" 2>/dev/null || true)" == "$lock12" ]] ||
+    fail "case 12: a damaged record ($damage) and the lock must stay"
+  chmod 600 "$c12d/.tools/agent-state/pending-update"
+done
+hk "$c12" --skip-verify
+[[ "$(sed -n '1p' <<<"$OUT")" == "mode: update 2026.09.07.1 -> $VERSION" ]] ||
+  fail "case 12: an unfinished update must run again as that update: $OUT"
+[[ "$(jget "$REPORT" 'len(d["migrations"]["applied"]) > 0')" == True ]] ||
+  fail "case 12: the migrations of the unfinished update must run: $(jget "$REPORT" 'd["migrations"]')"
+[[ ! -e "$c12/.tools/agent-state/pending-update" ]] || fail "case 12: a finished update must clear its start record"
+# A record not older than the installed lock (a rollback to the start) is
+# ignored.
+printf '%s\n' "$VERSION" >"$c12/.tools/agent-state/pending-update"
+hk "$c12" --skip-verify
+[[ "$(sed -n '1p' <<<"$OUT")" == "mode: reinstall $VERSION" ]] ||
+  fail "case 12: a record at the installed version must not turn a reinstall into an update: $OUT"
+
+# 21 a linked lock tracked on main: the lock writer replaces it, so the plan
+# shows that write of a tracked file and the run is refused.
+c21="$TMP_ROOT/c21"
+new_repo "$c21"
+hk "$c21" --skip-verify
+lock21=docs/agent-configs/agent-bootstrap.lock.json
+mv "$c21/$lock21" "$c21/$lock21.real"
+ln -s agent-bootstrap.lock.json.real "$c21/$lock21"
+git -C "$c21" add -f "$lock21"
+git_c "$c21" commit -qm "linked lock"
+RC=0
+OUT="$(bash "$kit12/agent-bootstrap/harness-kit-run.sh" --target "$c21" --skip-verify 2>"$TMP_ROOT/hk.err")" || RC=$?
+refused "case 21: a linked lock tracked on main" "main is protected"
+[[ -L "$c21/$lock21" ]] || fail "case 21: a refused run must leave the linked lock as it is"
+
+# 22 --reset replaces a linked kit file, so it writes no candidate: a lock
+# that records an earlier candidate changes, and on main that tracked write
+# is refused, as before the preview learned about links.
+c22="$TMP_ROOT/c22"
+new_repo "$c22"
+hk "$c22" --skip-verify
+kit22="$TMP_ROOT/kit22"
+mkdir -p "$kit22"
+cp -R "$ROOT_DIR/agent-bootstrap" "$kit22/"
+sed -i.orig 's/^## Startup Context Budget$/## Startup Context Budget (kit22)/' "$kit22/agent-bootstrap/lib/writers-docs.sh"
+mv "$c22/AGENTS.md" "$c22/our-agents.md"
+ln -s our-agents.md "$c22/AGENTS.md"
+bash "$kit22/agent-bootstrap/bootstrap-multi-agent-project.sh" --target "$c22" --workflow full >/dev/null 2>&1
+ls "$c22"/AGENTS.md.generated.* >/dev/null 2>&1 || fail "case 22: a linked AGENTS.md the kit changes gets a candidate"
+rm -f "$c22"/AGENTS.md.generated.*
+grep -q '"apply_state": "pending"' "$c22/$lock21" || fail "case 22: the lock must record the earlier candidate"
+git -C "$c22" add -f "$lock21"
+git_c "$c22" commit -qm "pending lock"
+RC=0
+OUT="$(bash "$kit22/agent-bootstrap/harness-kit-run.sh" --target "$c22" --reset --skip-verify 2>"$TMP_ROOT/hk.err")" || RC=$?
+refused "case 22: --reset with a linked kit file and a tracked lock on main" "main is protected"
+[[ -L "$c22/AGENTS.md" ]] || fail "case 22: a refused run must leave the link as it is"
+# --take-kit all leaves a linked file and its candidate for review (an
+# explicit --take-kit of it is refused): the link may hold project content.
+git -C "$c22" checkout -q -b feature/c22
+printf '\nOur own rule.\n' >>"$c22/our-agents.md"
+cp "$c22/our-agents.md" "$TMP_ROOT/c22-ours"
+RC=0
+OUT="$(bash "$kit22/agent-bootstrap/harness-kit-run.sh" --target "$c22" --take-kit all --skip-verify 2>"$TMP_ROOT/hk.err")" || RC=$?
+if [[ ! -L "$c22/AGENTS.md" ]] || ! cmp -s "$c22/our-agents.md" "$TMP_ROOT/c22-ours"; then
+  fail "case 22: --take-kit all must leave a linked file as it is: rc=$RC $OUT"
+fi
+ls "$c22"/AGENTS.md.generated.* >/dev/null 2>&1 || fail "case 22: the linked file keeps its candidate for review: $OUT"
+[[ "$RC" -eq 3 && "$OUT" == *"AGENTS.md"* ]] || fail "case 22: the linked file is reported for review: rc=$RC $OUT"
+# The report says how to merge it by hand and offers no command that refuses it.
+[[ "$OUT" == *"AGENTS.md is a symbolic link"* ]] || fail "case 22: the report must say the file is a link: $OUT"
+reports22=("$c22"/.tools/agent-state/upgrades/*/report.json)
+report22="${reports22[${#reports22[@]}-1]}"
+python3 - "$report22" "$OUT" <<'PY' || fail "case 22: the report must not offer a command that refuses a linked file: $OUT"
+import json, sys
+report = json.load(open(sys.argv[1]))
+bad = [c for c in report["next"] if c.endswith(("--resolved AGENTS.md", "--take-kit AGENTS.md"))]
+bad += [w for w in ("--resolved AGENTS.md", "--take-kit AGENTS.md") if w in sys.argv[2] or w in report["memory_note"]]
+linked = [c for c in report["files"]["conflicts"] if c["path"] == "AGENTS.md"]
+bad += [] if linked and linked[0].get("link") == "AGENTS.md" else ["no link in the report's conflict"]
+bad += [] if any("AGENTS.md is a symbolic link" in t for t in report["open"]) else ["no open item for the link"]
+sys.exit(1 if bad else 0)
+PY
+
+# 20 the @AGENTS.md import into a project's own tracked CLAUDE.md is a write
+# of a tracked file: refused on main.
+c20="$TMP_ROOT/c20"
+new_repo "$c20"
+printf '# Our rules\n' >"$c20/CLAUDE.md"
+git -C "$c20" add CLAUDE.md
+git_c "$c20" commit -qm "own CLAUDE.md"
+hk "$c20" --skip-verify
+refused "case 20: an import into a tracked CLAUDE.md on main" "main is protected"
+[[ "$(cat "$c20/CLAUDE.md")" == "# Our rules" ]] || fail "case 20: a refused run must leave CLAUDE.md as it is"
 
 leftover="$(find "$TMPDIR" -mindepth 1 -maxdepth 1 -print)"
 [[ -z "$leftover" ]] || fail "previews left scratch files behind: $leftover"

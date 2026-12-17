@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The agentmemory and CodeGraph version checks read package.json and never run
-# the tool; each prints one line only when the installed copy is older than its
+# The agentmemory and CodeGraph version checks read package.json (through a
+# wrapper script, too) and never run the tool; each prints one line only when the installed copy is older than its
 # tested version or unreadable, and never changes an exit status. The Codex
 # doctor relays the lines; the docs name the same versions.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -88,6 +88,27 @@ fake_cg newer 9.0.0
 fake_cg other 9.9.9 some-other-package
 [[ "$(cg_check "$TMP_ROOT/cg-other/bin")" == "codegraph: could not read its version;"* ]] ||
   fail "an unreadable codegraph version printed no line"
+# A wrapper script (an nvm shim in ~/.local/bin) is read, never run.
+mkdir -p "$TMP_ROOT/cg-wrap/bin"
+printf '#!/bin/sh\nNODE_BIN="%s"\nexport PATH="${NODE_BIN}:${PATH}"\nexec "${NODE_BIN}/codegraph" "$@"\n' \
+  "$TMP_ROOT/cg-old/bin" >"$TMP_ROOT/cg-wrap/bin/codegraph"
+chmod +x "$TMP_ROOT/cg-wrap/bin/codegraph"
+[[ "$(cg_check "$TMP_ROOT/cg-wrap/bin")" == "codegraph 0.9.7 is older than"* ]] ||
+  fail "a wrapper script must lead to the real version: $(cg_check "$TMP_ROOT/cg-wrap/bin")"
+# A quoted path with a space, after an inline comment, a message and an
+# unused variable that name a newer copy.
+mv "$TMP_ROOT/cg-old" "$TMP_ROOT/cg old"
+printf '#!/bin/sh
+true # exec "%s/codegraph"
+echo %s/codegraph is newer >/dev/null
+NEWER="%s"
+OLD="%s"
+exec "${OLD}/codegraph" "$@"
+' "$TMP_ROOT/cg-newer/bin" "$TMP_ROOT/cg-newer/bin" "$TMP_ROOT/cg-newer/bin" "$TMP_ROOT/cg old/bin" \
+  >"$TMP_ROOT/cg-wrap/bin/codegraph"
+[[ "$(cg_check "$TMP_ROOT/cg-wrap/bin")" == "codegraph 0.9.7 is older than"* ]] ||
+  fail "a quoted wrapper path must be read and a comment ignored: $(cg_check "$TMP_ROOT/cg-wrap/bin")"
+mv "$TMP_ROOT/cg old" "$TMP_ROOT/cg-old"
 [[ ! -e "$TMP_ROOT/ran" ]] || fail "the check ran codegraph"
 grep -Fq "@colbymchenry/codegraph@$cg_tested" "$ROOT_DIR/README.md" || fail "README installs another CodeGraph version"
 

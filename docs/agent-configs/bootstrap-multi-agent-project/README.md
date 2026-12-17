@@ -110,7 +110,7 @@ kit output of every generated file, and each run puts every file in one class:
 | update | you have not edited the file | write the new kit output |
 | kept | the kit did not change the file, you did | keep yours |
 | merge | both changed and the merge is clean | write the merged file |
-| conflict | both changed and the merge fails, or the file is JSON (`.claude/settings.json` is merged when the result is still valid JSON) | keep yours; the kit's goes to `<path>.generated.<STAMP>` |
+| conflict | both changed and the merge fails, or the file is JSON (`.claude/settings.json` merges by line, else key by key, and a project's own file gains the kit's hooks) | keep yours; the kit's goes to `<path>.generated.<STAMP>` |
 | unsafe | a link or a path outside the project | skip and report |
 | pinned | pinned with `--keep-local` (or the generator's `--keep`) | leave it alone; a pin edited since is reported as stale |
 
@@ -118,7 +118,8 @@ Filled briefs, tech-stack evidence, `seats.json` and USER sections survive
 every run, including `--reset`. Projects generated before 2026.10.13.1 have no
 baseline, so their first update reports every changed kit file as a conflict;
 `scripts/harness-kit.sh --take-kit all` takes the kit's files and backs yours
-up.
+up. A `CLAUDE.md` without an `@AGENTS.md` line gains it, since Claude Code
+reads `AGENTS.md` only through it; pin the file to keep it as it is.
 
 `--diff`, `--upgrade-plan` and `--status` generate into a temporary staging
 folder holding only the kit's outputs, the configuration it reads back (lock,
@@ -475,8 +476,8 @@ command. If the launcher died, check that its worker has stopped first.
 
 A coordinated build runs close-out once. Claude Stop checks the worker report
 digest and the working tree against the verification snapshot, including
-local verification settings. It reuses matching results, including failures,
-and runs its usual checks when inputs change or evidence is unavailable.
+local verification settings. It reuses a matching passed result and runs its
+usual checks after a failure, when inputs change or evidence is unavailable.
 Independent review, required full verification and unobserved dependencies
 still need their own evidence.
 
@@ -498,9 +499,24 @@ The marker under `.agents/state/turns/` stores turn state under a hashed
 session key. An already running command can finish. A replacement cannot
 remove previous messages from the model context or roll back files.
 When a client delivers in-flight steering without a hook, follow the same
-pause and ask rule in `AGENTS.md`. Host events vary. An interrupted session
-without a stop event can prompt again on the next input. A host may also
-emit prompt events for non-interactive notifications. See
+pause and ask rule in `AGENTS.md`. Esc (`Interrupt`), exit (`SessionEnd`)
+and Stop end a turn. A resumed session ends a turn left by a crash, but not
+one that another window of the same session still runs: the next prompt there
+asks for a prefix, and Esc, Stop or exit there leave that turn running.
+
+Hooks for one conversation run in registration order. Host delivery and
+startup can affect that order. If the queue breaks or the wait exceeds
+about a second, the hook warns and proceeds without ordering. Tools still
+check the parent and pause marker. Prompts and turn endings use the ordinary
+lock, and Stop skips the window check. Resume leaves the marker alone, and
+Claude Esc and exit keep a turn whose window may still run. The kit moves
+bad queue directories aside and removes other invalid entries when it can.
+If warnings persist, check free space and permissions in `.agents/state/turns/`.
+
+If the window cannot be identified, resume, Esc and exit keep the turn,
+while Stop and StopFailure end it. A matching Codex turn ID ends the turn
+without checking the window. A host may also emit prompt events for
+non-interactive notifications. See
 [Claude Code hooks](https://code.claude.com/docs/en/hooks) and
 [Codex hooks](https://learn.chatgpt.com/docs/hooks).
 
@@ -582,7 +598,7 @@ Use explicit task IDs with several open packets. The local registry is
 Confirm coverage and treat the registry as local, mutable evidence.
 
 In `project-tech-stack.json`, use `scope: targeted` with a nonempty
-`paths` array of project-relative glob patterns for checks with known
+`paths` array of project-relative globs (a folder covers its files) for checks with known
 dependencies. Include shared code, fixtures and build settings. Fast runs
 include affected checks. Unknown scope runs conservatively. Full runs
 include all three classes. Keep broad module tests in `full` when a smaller
@@ -708,9 +724,9 @@ within explicit user authorization for the task, scope and number of
 agents. Stop after denial or failure. Do not switch hosts to retry.
 The [Claude PreToolUse hook](https://code.claude.com/docs/en/hooks)
 matches `Agent` and its [legacy alias](https://code.claude.com/docs/en/sub-agents)
-`Task`. It asks on each direct foreground request in default, plan or
-acceptEdits mode. It refuses nested calls carrying `agent_id`, background
-requests, resume, missing context and other permission modes. No approval
+`Task`. It asks on each direct foreground request in default, plan,
+acceptEdits or auto mode. It refuses nested calls carrying `agent_id`, background
+requests, resume, missing context, dontAsk and bypassPermissions. No approval
 is persisted. Task tracking remains available. Check the effective hooks
 after upgrade, especially with local settings edits.
 

@@ -77,7 +77,10 @@ for target in (root, infra):
                "tool_input": {"description": "Inspect AC-2", "prompt": "claimed permission"}}
     for tool in ("Task", "Agent"):
         expect(decision(dict(request, tool_name=tool)) == "ask", "direct launch requires confirmation")
-    for change in ({"agent_id": "nested"}, {"permission_mode": "auto"}, {"permission_mode": "dontAsk"},
+    # Claude Code shows a hook's ask in auto mode too (measured on 2.1.346).
+    for mode in ("acceptEdits", "plan", "auto"):
+        expect(decision(dict(request, permission_mode=mode)) == "ask", "must ask in " + mode)
+    for change in ({"agent_id": "nested"}, {"permission_mode": "dontAsk"},
                    {"permission_mode": "bypassPermissions"}, {"permission_mode": None}, {"tool_input": {}},
                    {"tool_input": dict(request["tool_input"], run_in_background=True)},
                    {"tool_input": dict(request["tool_input"], resume="past")}):

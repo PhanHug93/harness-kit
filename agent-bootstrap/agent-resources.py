@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import fnmatch
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,17 @@ def save(path, data):
                 tmp.unlink()
 
 
+class Busy(ValueError):
+    """Another process verifies this checkout: unverified, not an error."""
+
+
+def lock_wait():
+    if os.environ.get("HARNESS_KIT_TEST_HOOKS") == "1":
+        with contextlib.suppress(ValueError):
+            return float(os.environ.get("AGENT_GUARD_TEST_VERIFY_LOCK_SECONDS", 30))
+    return 30
+
+
 def valid_task(task):
     return isinstance(task, str) and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", task)
 
@@ -56,7 +68,11 @@ def packet_state(root, task):
         return None
     path = local(root, ".agents", "tasks", task, "state.json")
     if path.is_file():
-        state = json.loads(path.read_text())
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError, RecursionError):
+            # One damaged packet must not block every close-out.
+            return None
         if isinstance(state, dict) and state.get("task_id") == task:
             return state
     return None
@@ -88,6 +104,36 @@ def valid_patterns(patterns):
         for p in patterns)
 
 
+def _variants(pattern):
+    # Each "**/" may also stand for no folder at all.
+    parts = re.split(r"(?:(?<=/)|^)\*\*/", pattern)
+    if len(parts) > 5:
+        yield pattern
+        yield "".join(parts)
+        return
+    for keep in itertools.product((True, False), repeat=len(parts) - 1):
+        yield parts[0] + "".join(("**/" if flag else "") + part for flag, part in zip(keep, parts[1:]))
+
+
+def path_matches(name, pattern):
+    """Over-match on purpose: a wrong match runs one more check, a miss skips one.
+    A pattern counts as written and without its outer spaces (" src/a" may be
+    a real name)."""
+    return any(_path_matches(name, p) for p in {pattern, pattern.strip()})
+
+
+def _path_matches(name, pattern):
+    pattern = re.sub(r"^(?:\./)+", "", pattern)
+    stem = pattern.rstrip("/")
+    if stem in ("", ".") or pattern.count("**/") > 4:
+        # The whole project, or too many "**/" to expand: run the check.
+        return True
+    if not any(c in stem for c in "*?["):
+        return name == stem or name.startswith(stem + "/")
+    return any(fnmatch.fnmatchcase(name, v) or fnmatch.fnmatchcase(name, v.rstrip("/") + "/*")
+               for v in _variants(pattern))
+
+
 class Verification:
     """Serialize packet checks. Reuse only stable, labelled fast passes with intact logs."""
 
@@ -111,14 +157,15 @@ class Verification:
         self.packet = root / ".agents/tasks" / self.task
         # A process holds this descriptor through the final report rename.
         self.lock = os.open(root, os.O_RDONLY)
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + lock_wait()
         while True:
             try:
                 fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ValueError("verification busy in this checkout")
+                    os.close(self.lock)
+                    raise Busy("verification busy in this checkout: another seat is verifying")
                 time.sleep(0.1)
         folder = local(root, ".agents", "state", "evidence")
         folder.mkdir(parents=True, exist_ok=True)
@@ -140,10 +187,17 @@ class Verification:
         try:
             if not isinstance(self.base, str) or not re.fullmatch("[a-f0-9]{40,64}", self.base):
                 return None
-            tracked = names(git(self.root, "diff", "--name-only", "--no-renames", "-z", self.base, "--"))
+            # --no-relative: names from the Git root even under diff.relative=true.
+            tracked = names(git(self.root, "diff", "--no-relative", "--name-only", "--no-renames", "-z", self.base, "--"))
             new = names(git(self.root, "ls-files", "--others", "--exclude-standard", "-z"))
-            staged = names(git(self.root, "diff", "--cached", "--name-only", "--no-renames", "-z", self.base, "--"))
-            self.changed = tracked | new | staged
+            staged = names(git(self.root, "diff", "--no-relative", "--cached", "--name-only", "--no-renames", "-z",
+                               self.base, "--"))
+            # git diff names files from the Git root, ls-files from the project and
+            # check paths are project-relative: drop the project's prefix once.
+            # Only Git's line end goes: a folder name may start or end with a space.
+            prefix = os.fsdecode(git(self.root, "rev-parse", "--show-prefix")).rstrip("\n")
+            self.changed = {name[len(prefix):] if prefix and name.startswith(prefix) else name
+                            for name in tracked | staged} | new
             if not self.label or self.root.resolve() != self.root:
                 return None
             state = packet_state(self.root, self.task)
@@ -176,7 +230,7 @@ class Verification:
 
     def affected(self, patterns):
         return not self.changed or not valid_patterns(patterns) or any(
-            fnmatch.fnmatchcase(name, pattern) for name in self.changed for pattern in patterns)
+            path_matches(name, pattern) for name in self.changed for pattern in patterns)
 
     def lookup(self, command, klass):
         prior = self.cache.get(command)

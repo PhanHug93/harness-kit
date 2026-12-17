@@ -60,14 +60,14 @@ python3 -B - "$proj" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 baseline = root / ".tools/agent-state/harness-baseline/files"
-def edit(path, key):
+def edit(path, key, value=True):
     doc = json.loads(path.read_text())
-    doc[key] = True
+    doc[key] = value
     path.write_text(json.dumps(doc, indent=2) + "\n")
-# Local edit and an older kit output: a JSON conflict. A local edit alone of
-# an unchanged kit output is kept.
-edit(root / ".claude/settings.json", "localSetting")
-edit(baseline / ".claude/settings.json", "olderKitSetting")
+# The project and an older kit output set one key differently: a JSON
+# conflict even key by key. A local edit alone of an unchanged kit output is kept.
+edit(root / ".claude/settings.json", "sharedSetting", "local")
+edit(baseline / ".claude/settings.json", "sharedSetting", "older kit")
 edit(root / "docs/agent-configs/context-policy.json", "localPolicy")
 seats = root / "docs/agent-configs/seats.json"
 doc = json.loads(seats.read_text())

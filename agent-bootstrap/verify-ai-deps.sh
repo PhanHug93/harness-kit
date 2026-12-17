@@ -63,7 +63,7 @@ tool_note() {
   bin="$(command -v "$1" 2>/dev/null)" || return 0
   command -v python3 >/dev/null 2>&1 || return 0
   python3 -I -B - "$bin" "$1" "$2" "$3" "$4" <<'PY'
-import json, os, sys
+import json, os, re, sys
 
 binary, label, package, tested, steps = sys.argv[1:6]
 
@@ -79,21 +79,69 @@ def parse(text):
     return tuple(numbers) + ((0,) if pre else (1,))
 
 
-found, path = None, os.path.dirname(os.path.realpath(binary))
-while found is None:
-    manifest = os.path.join(path, "package.json")
-    if os.path.isfile(manifest):
-        try:
-            with open(manifest, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            data = None
-        if isinstance(data, dict) and data.get("name") == package:
-            found = str(data.get("version", ""))
-    parent = os.path.dirname(path)
-    if parent == path:
-        break
-    path = parent
+def package_version(command):
+    path = os.path.dirname(os.path.realpath(command))
+    while True:
+        manifest = os.path.join(path, "package.json")
+        if os.path.isfile(manifest):
+            try:
+                with open(manifest, encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict) and data.get("name") == package:
+                return str(data.get("version", ""))
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+
+
+found = package_version(binary)
+if found is None:
+    # A wrapper script (an nvm shim in ~/.local/bin) names the real command or
+    # its folder. Read it as shell words (quotes kept, comments dropped);
+    # never run it.
+    import shlex
+    try:
+        with open(binary, "rb") as handle:
+            head = handle.read(8192).decode("utf-8", "replace")
+    except OSError:
+        head = ""
+    words = []
+    names = {}
+    assign = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+    expand = lambda text: re.sub(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", lambda m: names.get(m.group(1), ""), text)
+    if head.startswith("#!"):
+        for line in head.splitlines()[1:]:
+            try:
+                parts = shlex.split(line, comments=True)
+            except ValueError:
+                continue
+            # Only the command that runs counts (after exec), with the
+            # variables it uses; not its arguments (a message) or unused ones.
+            at = 0
+            while at < len(parts) and parts[at] in ("export", "readonly"):
+                at += 1
+            while at < len(parts) and assign.match(parts[at]):
+                name, value = assign.match(parts[at]).groups()
+                names[name] = expand(value)
+                at += 1
+            if at < len(parts) and parts[at] == "exec":
+                at += 1
+            if at < len(parts):
+                words.append(expand(parts[at]))
+    for value in words:
+        if not value.startswith("/"):
+            continue
+        for path in (value, os.path.join(value, label)):
+            if (os.path.basename(path) == label and os.path.isfile(path)
+                    and os.path.realpath(path) != os.path.realpath(binary)):
+                found = package_version(path)
+                if found is not None:
+                    break
+        if found is not None:
+            break
 have = parse(found) if found else None
 if have is None:
     print(f"{label}: could not read its version; this kit was tested with {tested}: {steps}")
@@ -1075,6 +1123,11 @@ else
   warn "python3 not found; skipped Claude settings JSON validation"
 fi
 
+# With a CLAUDE.md, Claude Code reads AGENTS.md only through this import.
+if [[ -f "$ROOT_DIR/CLAUDE.md" ]] && ! grep -Eq '^[[:space:]]*@AGENTS\.md[[:space:]]*$' "$ROOT_DIR/CLAUDE.md"; then
+  warn "CLAUDE.md does not import AGENTS.md, so Claude Code skips the kit rules. Add the line @AGENTS.md"
+fi
+
 # Local settings may survive a three-way upgrade unchanged. Inspect the active
 # files only. A configured hook still needs the host's trust and permission.
 host_checks="$(python3 -I -S - "$ROOT_DIR" <<'PY' 2>/dev/null || true
@@ -1084,6 +1137,31 @@ import re
 import sys
 
 root = Path(sys.argv[1])
+
+def at_git_root(path):
+    import subprocess
+    try:
+        top = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True,
+                             text=True, timeout=10).stdout.strip()
+        return bool(top) and Path(top).resolve() == Path(path).resolve()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def codex_hook(sub, missing, root):
+    """Accepted commands, byte for byte (Codex trusts a hook by its hash). Below the
+    Git root only the command that finds the kit from the session directory works."""
+    walk = ("sh -c 'd=$PWD; until [ -f \"$d/docs/agent-configs/agent-bootstrap.lock.json\" ] || "
+            "{ [ -e \"$d/.git\" ] && [ -f \"$d/scripts/agent-hook.sh\" ]; }; do "
+            "[ \"$d\" != / ] || { echo \"agent-hook: no kit hooks above $PWD\" >&2; exit %d; }; "
+            "d=$(dirname \"$d\"); done; [ -f \"$d/scripts/agent-hook.sh\" ] && [ -x \"$d/scripts/agent-hook.sh\" ] || "
+            "{ echo \"agent-hook: $d/scripts/agent-hook.sh is missing or not executable\" >&2; exit %d; }; "
+            "exec \"$d/scripts/agent-hook.sh\" %s'") % (missing, missing, sub)
+    if not at_git_root(root):
+        return (walk,)
+    if sub == "codex-pretool":
+        return (walk, "sh -c 'exec \"$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\" codex-pretool'")
+    return (walk, "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" %s'" % sub)
 
 
 def hooks(name):
@@ -1103,11 +1181,12 @@ def entries(items):
 
 def check(label, config, command, matcher=None, block=False, event=None):
     event = event or ("PreToolUse" if matcher else "SessionStart")
+    commands = command if isinstance(command, tuple) else (command,)
     for group in entries(config.get(event)):
         if group.get("matcher") != matcher or group.get("if"):
             continue
         for hook in entries(group.get("hooks")):
-            if (hook.get("type") == "command" and hook.get("command") == command
+            if (hook.get("type") == "command" and hook.get("command") in commands
                     and not hook.get("async") and not hook.get("if")
                     and (not block or hook.get("onFailure") == "block")):
                 print(label)
@@ -1122,15 +1201,20 @@ check("claude-start", claude, '"$CLAUDE_PROJECT_DIR"/scripts/agent-hook.sh claud
 check("codex-delegate", codex,
       """sh -c 'echo "Codex subagents disabled. Use a manual handoff. Do not retry." >&2; exit 2'""",
       "^(spawn_agent|Agent|resume_agent|spawn_agents_on_csv|followup_task)$")
-check("codex-start", codex,
-      """sh -c 'root=$(git rev-parse --show-toplevel) && exec "$root/scripts/agent-hook.sh" codex-session-start'""")
+check("codex-start", codex, codex_hook("codex-session-start", 1, root))
 for host, config, guard in (
         ("claude", claude, '"$CLAUDE_PROJECT_DIR"/scripts/agent-hook.sh claude-context'),
-        ("codex", codex, """sh -c 'root=$(git rev-parse --show-toplevel) && exec "$root/scripts/agent-hook.sh" codex-context'""")):
-    for event in ("PreToolUse", "UserPromptSubmit", "Stop", "Interrupt" if host == "codex" else "StopFailure"):
+        ("codex", codex, None)):
+    events = ("PreToolUse", "UserPromptSubmit", "Stop", "Interrupt") + (("StopFailure", "SessionEnd") if host == "claude" else ())
+    for event in events:
         close = host == "claude" and event == "Stop"
-        check(host + "-" + event, config, guard.replace("claude-context", "close-out") if close else guard,
-              ".*" if event == "PreToolUse" else None, block=(host == "claude" and not close), event=event)
+        if host == "codex":
+            command = codex_hook("codex-context", 2 if event in ("PreToolUse", "UserPromptSubmit") else 1, root)
+        else:
+            command = guard.replace("claude-context", "close-out") if close else guard
+        check(host + "-" + event, config, command,
+              ".*" if event == "PreToolUse" else None,
+              block=(host == "claude" and event in ("PreToolUse", "UserPromptSubmit", "StopFailure")), event=event)
 config = root / ".codex/config.toml"
 if config.is_file():
     content = config.read_text(encoding="utf-8")
@@ -1190,8 +1274,8 @@ if [[ "$WORKFLOW_PRESET" != "infra" && "$WORKFLOW_PRESET" != "none" ]]; then
   else
     warn "Codex native subagents may be enabled. Review agents.enabled in .codex/config.toml"
   fi
-  for entry in claude-PreToolUse claude-UserPromptSubmit claude-Stop claude-StopFailure \
-               codex-PreToolUse codex-UserPromptSubmit codex-Stop codex-Interrupt; do
+  for entry in claude-PreToolUse claude-UserPromptSubmit claude-Stop claude-StopFailure claude-Interrupt \
+               claude-SessionEnd codex-PreToolUse codex-UserPromptSubmit codex-Stop codex-Interrupt; do
     if ! grep -Fxq "$entry" <<<"$host_checks"; then
       warn "Context pause hook missing or changed ($entry). Review active settings and upgrade candidates."
     fi
@@ -1206,7 +1290,7 @@ if [[ "$WORKFLOW_PRESET" != "infra" && "$WORKFLOW_PRESET" != "none" ]]; then
   else
     bad "Codex helper does not call shared hook preflight"
   fi
-  if python3 -I -S - "$ROOT_DIR/.codex/hooks.json" >/dev/null 2>&1 <<'PY'; then
+  if python3 -I -S - "$ROOT_DIR/.codex/hooks.json" "$ROOT_DIR" >/dev/null 2>&1 <<'PY'; then
 import json
 import re
 import sys
@@ -1230,12 +1314,39 @@ def takes_patch(matcher):
 
 # The kit entry, byte for byte: Codex trusts a hook by its hash, and a
 # command that only names the guard (echo, a comment) must not pass.
-GUARD = 'sh -c \'exec "$(git rev-parse --show-toplevel)/scripts/agent-hook.sh" codex-pretool\''
+def at_git_root(path):
+    import subprocess
+    try:
+        top = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True,
+                             text=True, timeout=10).stdout.strip()
+        return bool(top) and Path(top).resolve() == Path(path).resolve()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def codex_hook(sub, missing, root):
+    """Accepted commands, byte for byte (Codex trusts a hook by its hash). Below the
+    Git root only the command that finds the kit from the session directory works."""
+    walk = ("sh -c 'd=$PWD; until [ -f \"$d/docs/agent-configs/agent-bootstrap.lock.json\" ] || "
+            "{ [ -e \"$d/.git\" ] && [ -f \"$d/scripts/agent-hook.sh\" ]; }; do "
+            "[ \"$d\" != / ] || { echo \"agent-hook: no kit hooks above $PWD\" >&2; exit %d; }; "
+            "d=$(dirname \"$d\"); done; [ -f \"$d/scripts/agent-hook.sh\" ] && [ -x \"$d/scripts/agent-hook.sh\" ] || "
+            "{ echo \"agent-hook: $d/scripts/agent-hook.sh is missing or not executable\" >&2; exit %d; }; "
+            "exec \"$d/scripts/agent-hook.sh\" %s'") % (missing, missing, sub)
+    if not at_git_root(root):
+        return (walk,)
+    if sub == "codex-pretool":
+        return (walk, "sh -c 'exec \"$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\" codex-pretool'")
+    return (walk, "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" %s'" % sub)
+
+
+from pathlib import Path
+GUARD = codex_hook("codex-pretool", 2, Path(sys.argv[2]))
 
 
 def runs_guard(group):
     # Codex does not wait for an async hook, so it cannot block.
-    return any(isinstance(h, dict) and h.get("type") == "command" and h.get("command") == GUARD
+    return any(isinstance(h, dict) and h.get("type") == "command" and h.get("command") in GUARD
                and not h.get("async") for h in group.get("hooks") or [])
 
 
