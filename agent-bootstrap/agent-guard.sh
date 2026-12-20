@@ -1173,7 +1173,8 @@ is_bootstrap_generated_base() {
     docs/superpowers/specs/*|docs/superpowers/plans/*)
       return 0
       ;;
-    scripts/agent-*.sh|scripts/agent-tier.py|scripts/agent-resources.py|scripts/detect-agent-tech-stack.sh|scripts/verify-ai-deps.sh)
+    scripts/agent-*.sh|scripts/agent-tier.py|scripts/agent-resources.py|scripts/detect-agent-tech-stack.sh|scripts/verify-ai-deps.sh|\
+    scripts/harness-kit.sh|scripts/githooks/pre-push|scripts/install-git-hooks.sh|.cursor/rules/mobile-optimization.mdc|.windsurf/rules/mobile-optimization.md)
       return 0
       ;;
     *)
@@ -1183,20 +1184,32 @@ is_bootstrap_generated_base() {
 }
 
 pending_bootstrap_generated_candidate() {
-  local candidate rel_candidate base rel_base
-  while IFS= read -r candidate; do
-    [[ -n "$candidate" ]] || continue
-    rel_candidate="${candidate#"$PROJECT_ROOT"/}"
-    base="${candidate%.generated.*}"
-    rel_base="${base#"$PROJECT_ROOT"/}"
-    if is_bootstrap_generated_base "$rel_base"; then
-      printf '%s\n' "$rel_candidate"
-      return 0
-    fi
-  done < <(find "$PROJECT_ROOT" \
-    \( -path "$PROJECT_ROOT/.git" -o -path "$PROJECT_ROOT/.tools" -o -path "$PROJECT_ROOT/.gradle" -o -path "$PROJECT_ROOT/build" \) -prune -o \
-    -type f -name '*.generated.*' -print 2>/dev/null || true)
-  return 1
+  # Probe the kit's directories by their project names. Do not follow links
+  # recursively or walk a linked directory outside the project.
+  local root="$PROJECT_ROOT" dir physical candidate rel key seen=$'\n'
+  local catalog=docs/agent-configs/bootstrap-multi-agent-project
+  for dir in "$root" "$root"/{.claude,.claude/commands,.claude/commands/codex,.codex,scripts,scripts/githooks} \
+    "$root"/{.cursor,.windsurf}/rules "$root"/docs/{agent-configs,superpowers/specs,superpowers/plans} \
+    "$root/$catalog" "$root/$catalog"/{schemas,templates/base,templates/ci,templates/overlays,templates/tool-contract,templates/workflows/*} \
+    "$root"/{.agents/skills,"$catalog"/templates/skills}/*{,/*}; do
+    [[ -d "$dir" ]] || continue
+    physical="$(cd "$dir" && pwd -P)" || continue
+    [[ "$physical" == "$root" || "$physical" == "$root"/* ]] || continue
+    case "${physical#"$root"}/" in
+      */.git/*|*/.tools/*|*/.gradle*/*|*/build/*|*/node_modules/*|*/vendor/*|*/Pods/*) continue ;;
+    esac
+    for candidate in "$dir"/*.generated.* "$dir"/.gitignore.generated.*; do
+      [[ -f "$candidate" && ! -L "$candidate" && "${candidate##*.}" =~ ^[0-9]{8}-?[0-9]{6}$ ]] || continue
+      rel="${candidate#"$root"/}"
+      is_bootstrap_generated_base "${rel%.generated.*}" || continue
+      key="$physical/${candidate##*/}"
+      [[ "$seen" != *$'\n'"$key"$'\n'* ]] || continue
+      seen+="$key"$'\n'
+      printf '%s\n' "$rel"
+      [[ "${1:-}" == all ]] || return 0
+    done
+  done
+  [[ -n "${seen#*$'\n'}" ]]
 }
 
 append_ack_log() {
@@ -3109,19 +3122,10 @@ status() {
   fi
   printf 'required_context_count=%s\n' "${#REQUIRED_CONTEXT[@]}"
   printf 'protected_path_count=%s\n' "${#PROTECTED_PATTERNS[@]}"
-  local candidates=""
-  local candidate rel_candidate base rel_base
-  while IFS= read -r candidate; do
-    [[ -n "$candidate" ]] || continue
-    rel_candidate="${candidate#"$PROJECT_ROOT"/}"
-    base="${candidate%.generated.*}"
-    rel_base="${base#"$PROJECT_ROOT"/}"
-    if is_bootstrap_generated_base "$rel_base"; then
-      candidates="${candidates}${rel_candidate} "
-    fi
-  done < <(find "$PROJECT_ROOT" \
-    \( -path "$PROJECT_ROOT/.git" -o -path "$PROJECT_ROOT/.tools" -o -path "$PROJECT_ROOT/.gradle" -o -path "$PROJECT_ROOT/.agents" -o -path "$PROJECT_ROOT/build" \) -prune -o \
-    -type f -name '*.generated.*' -print 2>/dev/null || true)
+  local candidates="" rel_candidate
+  while IFS= read -r rel_candidate; do
+    candidates+="${rel_candidate} "
+  done < <(pending_bootstrap_generated_candidate all)
   printf 'pending_generated_candidates=%s\n' "${candidates:-none}"
   local orphans=""
   local surface

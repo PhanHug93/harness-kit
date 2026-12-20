@@ -16,6 +16,7 @@ agent-bootstrap/
 ├── harness-kit-run.sh             # install, reinstall or update one project
 ├── bootstrap-multi-agent-project.sh  # the generator
 ├── agent-bootstrap-update.sh, install-agent-bootstrap-home.sh
+├── kit-stats.sh                   # compare projects from the home install
 ├── lib/                           # generator libraries; keep beside the entry
 ├── migrations/                    # one-time update steps
 ├── model-profiles/                # legacy defaults, read only during migration
@@ -66,6 +67,25 @@ The block exports `AGENT_BOOTSTRAP_HOME` and defines:
 wrappers. A project may also link `scripts/bootstrap-multi-agent-project.sh`
 to the home's generator; a generated project does not need it.
 
+To compare projects, run the home report from any folder.
+
+```bash
+"$AGENT_BOOTSTRAP_HOME/kit-stats.sh" . "../other project"
+"$AGENT_BOOTSTRAP_HOME/kit-stats.sh" --json . "../other project"
+```
+
+Each row gives the project's installed version, last activity, closed,
+waiting and open packet counts, packets with a verification or gate failure
+at pre-final, and how often the chosen tier was lower or higher than the
+suggestion. JSON returns an array in argument order. A missing version
+leaves the history visible. An empty project shows `no kit data`. An
+invalid directory gets an error row and exit 1 after all rows print.
+
+The script stays in the home bundle. It reads older projects with the
+home's tier program and each project's own settings. It looks for events
+in `.agents/state/session-events.jsonl` under each project. It cannot
+discover a log moved elsewhere with `AGENT_STATE_DIR`.
+
 ## Generator commands
 
 `scripts/harness-kit.sh` is the normal entry. The generator
@@ -111,7 +131,7 @@ kit output of every generated file, and each run puts every file in one class:
 | kept | the kit did not change the file, you did | keep yours |
 | merge | both changed and the merge is clean | write the merged file |
 | conflict | both changed and the merge fails, or the file is JSON (`.claude/settings.json` merges by line, else key by key, and a project's own file gains the kit's hooks) | keep yours; the kit's goes to `<path>.generated.<STAMP>` |
-| unsafe | a link or a path outside the project | skip and report |
+| unsafe | a dangling link or an ineligible entry | preserve it and report the problem |
 | pinned | pinned with `--keep-local` (or the generator's `--keep`) | leave it alone; a pin edited since is reported as stale |
 
 Filled briefs, tech-stack evidence, `seats.json` and USER sections survive
@@ -119,7 +139,23 @@ every run, including `--reset`. Projects generated before 2026.10.13.1 have no
 baseline, so their first update reports every changed kit file as a conflict;
 `scripts/harness-kit.sh --take-kit all` takes the kit's files and backs yours
 up. A `CLAUDE.md` without an `@AGENTS.md` line gains it, since Claude Code
-reads `AGENTS.md` only through it; pin the file to keep it as it is.
+reads `AGENTS.md` only through it. Pin the file to keep it as it is.
+
+If the file or any folder below the project root is a symbolic link, an
+upgrade leaves the existing file and its permissions alone. Matching content
+is unchanged. If the kit output still matches the baseline, your edits are
+kept. Otherwise the kit leaves a candidate beside the file, even for settings
+without a baseline. Review it by hand. Neither `--take-kit all` nor direct
+candidate promotion replaces a linked file. A linked `CLAUDE.md` gets no
+automatic import. Missing files can still be created inside eligible project
+folders. A parent outside the project or in an excluded directory is refused.
+
+`--reset` and the generator's `--force` can replace a link at the file itself.
+The installer can also replace the lock file's own link. If a folder above
+`docs/agent-configs/agent-bootstrap.lock.json` is linked and the lock needs
+to change, generation or `--refresh-lock` fails and the old lock stays in
+place. Restore a regular folder and retry. The lock records pending candidates
+from the whole generation run.
 
 `--diff`, `--upgrade-plan` and `--status` generate into a temporary staging
 folder holding only the kit's outputs, the configuration it reads back (lock,
@@ -268,10 +304,36 @@ examples.
   warns and the default branch is used. With no tier declared, the warning
   says what its count starts from (`since origin/master, 2023-04-13`), so
   a base far in the past is easy to spot.
-- A task started on the default branch moves to a new branch made from its
-  work when you run `tier set` there. On the default branch the change is
-  everything since `tier set`, minus commits pulled from teammates and
-  commits already pushed, so each push is checked on its own.
+- On the default branch the change is everything since `tier set`, minus
+  commits pulled from teammates and commits already pushed. Each push is
+  checked on its own.
+- A task started on the default branch can move to a work branch that
+  contains its start commit. The same rule applies after a branch rename
+  when the old branch is gone. Only `tier set` on the new branch moves the
+  task. Until then, `tier show` and pre-final mark it stale and tell you
+  when it can move. A stale tier warns and pre-final skips the tier check.
+- A task made before the first commit has the empty tree as its start.
+  It can move only from the recorded default branch to a named work branch
+  with a commit and shared history with that default branch. Giving
+  `--base` cannot move it to an unrelated branch. If the task stays on
+  another branch, `tier set` tells you why.
+
+  To recover an existing stale packet made before the first commit, back
+  up `.agents/tasks/<id>/`, upgrade the kit and check out the task's work
+  branch. Run `scripts/agent-guard.sh tier show --task <id>`. When it says
+  “run tier set on this branch to move the task”, run
+  `scripts/agent-guard.sh tier set <declared-tier> --task <id>` with the
+  tier shown. This repair needs no new reason even if the latest suggestion
+  is higher. It records the previous branch in the history entry's
+  `moved_from` field and keeps the saved reason and base unless you supply
+  `--reason` or `--base`. Moving the task does not confirm the tier again.
+  The PR line keeps any note about a review that is still negative, and
+  pre-final still asks you to confirm the tier after a higher suggestion.
+  Giving `--reason` confirms the tier like any `tier set` with a reason;
+  while a review is negative it warns and records the override. The repair keeps the empty-tree start and leaves `state.json`
+  alone. Run pre-final again to check the branch work and uncommitted
+  changes from the merge base with the default branch. An explicit base
+  still applies.
 - The pre-push hook (`pre-final --committed --advisory`) counts only
   committed work on the checked-out branch, for the task in
   `.agents/tasks/ACTIVE`. A push with no declared tier is not measured:
@@ -295,8 +357,8 @@ examples.
   started, a raise needs the new tier's reviews. With no tier, pre-final only
   warns.
 
-`tier stats` (`--since YYYY-MM-DD`, `--json`) shows how tiers worked out on
-this machine:
+`tier stats` (`--since YYYY-MM-DD`, `--json`) reads local history without
+updating packets or measuring changes. The first lines count tier records.
 
 ```text
 Tasks: 18 (15 closed, 3 open) since 2026-10-23
@@ -305,6 +367,29 @@ Suggestion: kept 14 · lowered with a reason 2 · raised 2
 Warnings: pre-final 5 on 4 tasks · push 3 on 3 tasks
 Time to close (median): small 36 min · medium 3.1 h · large 1.8 d
 ```
+
+The packet counts come from `state.json`, including packets without a tier.
+The report shows the five oldest packets waiting on you, their age in days,
+how many packets have each verification status now and the total revision
+rounds. JSON lists all waiting packets and keeps unknown verification values under
+`verification.other`. For open packets with declared tiers, the report
+checks local Git objects without fetching. If it cannot read the start
+or base, it lists the packet under `stale_open.unavailable`. It flags a
+packet on another branch only if it can move here or its recorded branch
+is gone and was not the default branch.
+Packets on other existing work branches appear under `stale_open.elsewhere`.
+With a detached HEAD, all packets on named branches appear there. The
+report lists unavailable checks separately.
+
+Pre-final gate statuses and missing tier blocks count events. Each packet
+counts once for each kind of failure it had, even if it passed later. A
+failure needs a task ID in the event's tier block to count against a packet.
+Last activity is the latest packet update, tier history entry or event time.
+
+`--since` includes midnight UTC on the given date. Tiers and their warnings
+use the first tier history time. Packet age and filtering use that time
+when available and otherwise use `updated_at`. Pre-final event counts use
+`generated_at`. Undated entries appear only without a cutoff.
 
 ## Context budgets
 
@@ -508,7 +593,10 @@ Hooks for one conversation run in registration order. Host delivery and
 startup can affect that order. If the queue breaks or the wait exceeds
 about a second, the hook warns and proceeds without ordering. Tools still
 check the parent and pause marker. Prompts and turn endings use the ordinary
-lock, and Stop skips the window check. Resume leaves the marker alone, and
+lock. Without ordering, Stop and StopFailure skip the window check. If
+there is no turn ID, they can end the turn only when the token read just
+before registration still matches under the lock. A missing or changed
+token leaves the turn alone. Resume leaves the marker alone, and
 Claude Esc and exit keep a turn whose window may still run. The kit moves
 bad queue directories aside and removes other invalid entries when it can.
 If warnings persist, check free space and permissions in `.agents/state/turns/`.

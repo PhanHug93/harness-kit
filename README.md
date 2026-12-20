@@ -4,7 +4,7 @@ Use this multi-agent harness kit to coordinate Claude Code and Codex in
 an existing Git project. It adds local instructions, task records and
 verification commands and leaves your application code unchanged.
 
-Current release: [`2026.12.15.1`](agent-bootstrap/VERSION)
+Current release: [`2026.12.20.1`](agent-bootstrap/VERSION)
 
 > The installer below works once the matching tag is published. See the
 > [release notes](CHANGELOG.md) for changes. To try a checkout before tagging,
@@ -47,11 +47,11 @@ Both run the same commands.
 ## Set up by hand
 
 **1. Install the kit** from the project root.
-This installs release `2026.12.15.1`:
+This installs release `2026.12.20.1`:
 
 ```bash
 cd /path/to/project
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.15.1/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.20.1/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Options go after `| bash -s --`: `--to latest` installs the newest release,
@@ -219,8 +219,13 @@ scripts/harness-kit.sh --decline "<id>"       # skip it until its facts change
 scripts/harness-kit.sh --rollback "<STAMP>"   # undo the recorded run
 ```
 
-Other options: `--reset` (the kit's version wins for every kit file, with
-backups), `--knowledge` (what the kit knows about the project),
+If a file or a folder below the project root is a symbolic link, review its
+candidate by hand. `--take-kit all` skips linked files. `--reset` backs up
+and replaces kit files, including links at the file itself. It preserves
+existing files under linked folders. If a linked folder prevents a lock
+update, restore a regular folder and retry.
+
+Other options include `--knowledge` (what the kit knows about the project),
 `--project-verify` (also run the project's fast tests), `--skip-verify`.
 
 ## Pick a tier for each change
@@ -337,7 +342,9 @@ checks whether the current seat may run.
 scripts/agent-guard.sh tier show --task settings-screen --pr-line  # copy into the PR
 scripts/agent-guard.sh tier list                                   # open packets
 scripts/agent-guard.sh tier close --task settings-screen           # only when you say done
-scripts/agent-guard.sh tier stats --since 2026-10-23               # local tier history
+scripts/agent-guard.sh tier stats --since 2026-10-23               # packets, tiers and pre-final checks
+scripts/agent-guard.sh tier stats --json                           # all packets waiting on you
+"$AGENT_BOOTSTRAP_HOME/kit-stats.sh" . "../other project"          # compare projects from a home install
 ```
 
 ## Seats

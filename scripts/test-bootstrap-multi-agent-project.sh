@@ -1893,6 +1893,43 @@ fi
 
 if group_begin install; then
 setup_canonical_home
+# Probe the real write inventory, including opt-in outputs. A parent of the
+# project named build must not hide candidates in the project root.
+for preset in full infra; do
+  candidate_root="$FIXTURE_DIR/build/$preset"
+  inventory="$TMP_DIR/out/$preset-writes"
+  mkdir -p "$candidate_root"
+  make_android_mobile_skill_fixture "$candidate_root"
+  AGENT_BOOTSTRAP_WRITE_LOG="$inventory" bash "$CANONICAL_DIR/bootstrap-multi-agent-project.sh" \
+    --target "$candidate_root" --workflow "$preset" --add-skill mobile-optimization >"$TMP_DIR/out/$preset-install"
+  (
+    cd "$candidate_root"
+    catalog=docs/agent-configs/bootstrap-multi-agent-project
+    mv "$catalog/templates/tool-contract" shared
+    ln -s "$candidate_root/shared" "$catalog/templates/tool-contract"
+    mkdir -p "$catalog/templates/ci"
+    mkdir build
+    ln -s "$candidate_root/build" "$catalog/templates/workflows/excluded"
+    : >build/README.md.generated.20990101-000000
+    printf '%s\n' "$catalog/README.md" "$catalog/templates/ci/agent-guard.yml" >>"$inventory"
+    while IFS= read -r rel; do
+      : >"$rel.generated.20990101-000000"
+    done <"$inventory"
+    scripts/agent-guard.sh status >"$inventory.guard"
+    AGENT_BOOTSTRAP_SKIP_SMOKE=1 scripts/verify-ai-deps.sh >"$inventory.verify"
+  )
+  python3 -I - "$inventory" <<'PY' || fail "$preset candidate discovery drifted"
+import sys
+from pathlib import Path
+inventory = Path(sys.argv[1])
+expected = {rel + ".generated.20990101-000000" for rel in inventory.read_text().splitlines()}
+for suffix, prefix in ((".guard", "pending_generated_candidates="),
+                       (".verify", "pending generated candidate requires review: ")):
+    lines = inventory.with_suffix(suffix).read_text().splitlines()
+    found = [name for line in lines if prefix in line for name in line.split(prefix, 1)[1].split()]
+    assert sorted(found) == sorted(expected), (suffix, sorted(expected - set(found)), sorted(set(found) - expected))
+PY
+done
 for rtk_file in rtk install-rtk.sh provenance/rtk-v0.37.2.sha256; do
   mkdir -p "$(dirname "$CANONICAL_DIR/$rtk_file")"
   tar -xOf "$ROOT_DIR/scripts/fixtures/historical-bundles/v2026.09.07.1.tar" "agent-bootstrap/$rtk_file" >"$CANONICAL_DIR/$rtk_file"
@@ -1914,6 +1951,7 @@ rm -rf "$CANONICAL_DIR/install-rtk.sh" "$CANONICAL_DIR"/rtk.bak.* "$CANONICAL_DI
 [[ -x "$CANONICAL_DIR/agent-local-only-check.sh" ]] || fail "canonical installer did not export local-only checker snapshot"
 [[ -x "$CANONICAL_DIR/verify-ai-deps.sh" ]] || fail "canonical installer did not export verifier snapshot"
 [[ -x "$CANONICAL_DIR/agent-tools.sh" ]] || fail "canonical installer did not export agent-tools.sh"
+[[ -x "$CANONICAL_DIR/kit-stats.sh" ]] || fail "canonical installer did not export executable kit-stats.sh"
 [[ -f "$CANONICAL_DIR/VERSION" ]] || fail "canonical installer did not export VERSION"
 [[ -f "$CANONICAL_DIR/MANIFEST.md" ]] || fail "canonical installer did not export MANIFEST.md"
 for canonical_file in \
@@ -1938,6 +1976,7 @@ for canonical_file in \
   install-git-hooks.sh \
   verify-ai-deps.sh \
   agent-tools.sh \
+  kit-stats.sh \
   model-profiles/codex-model-profiles.json \
   policies/agent-context-policy.json \
   policies/retired-artifacts-v1.json \
@@ -4372,6 +4411,8 @@ for no_rtk_preset in full infra; do
   git -C "$no_rtk_dir" init -q
   bash "$BOOTSTRAP" --target "$no_rtk_dir" --workflow "$no_rtk_preset" >"$TMP_DIR/out/plain-$no_rtk_preset.out" ||
     fail "plain $no_rtk_preset generation failed"
+  [[ -z "$(find "$no_rtk_dir" -name kit-stats.sh -print)" ]] ||
+    fail "home-only kit-stats.sh generated for $no_rtk_preset"
   leftovers="$(cd "$no_rtk_dir" && find . \( -path ./.git -o -path ./out \) -prune -o -iname '*rtk*' -print)"
   [[ -z "$leftovers" ]] || fail "rtk files generated in $no_rtk_dir: $leftovers"
   mentions="$(cd "$no_rtk_dir" && { grep -rIlw --exclude-dir=.git --exclude-dir=out --exclude-dir=.tools rtk . || true; })"

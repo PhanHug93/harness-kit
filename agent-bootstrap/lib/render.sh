@@ -112,8 +112,7 @@ compute_apply_state() {
   fi
 }
 
-# True when the lock exists and equals its harness baseline copy. A linked
-# lock (also seen from a preview's staged copy) is rewritten, never merged.
+# Only a regular, unedited lock takes the normal update path.
 lock_matches_baseline() {
   local lock="$1" rel base
   [[ -f "$lock" ]] || return 1
@@ -176,11 +175,16 @@ write_agent_bootstrap_lock() {
 
   saved_force="$FORCE"
   saved_candidate="$CANDIDATE_ON_CONFLICT"
-  # The lock is machine state, never user content: when it differs from its
-  # baseline (or has none) it is rewritten in place (backup rules unchanged)
-  # instead of becoming a candidate; an unedited lock takes the normal update
-  # path. --skip-existing still skips it, and a --keep pin still wins.
-  if [[ "$REFRESH_LOCK" == "true" ]] ||
+  # A machine lock may replace a leaf link. A linked parent always uses
+  # the normal comparison and candidate rules, even during a refresh.
+  local linked_parent=false
+  if harness_path_is_link "${lock_file%/*}"; then
+    linked_parent=true
+    if [[ "$FORCE" == true || "$REFRESH_LOCK" == true ]]; then
+      FORCE=false
+      CANDIDATE_ON_CONFLICT=true
+    fi
+  elif [[ "$REFRESH_LOCK" == "true" ]] ||
     { [[ "$CANDIDATE_ON_CONFLICT" == "true" ]] && ! lock_matches_baseline "$lock_file"; }; then
     FORCE=true
     CANDIDATE_ON_CONFLICT=false
@@ -206,6 +210,10 @@ write_agent_bootstrap_lock() {
 EOF_LOCK
   FORCE="$saved_force"
   CANDIDATE_ON_CONFLICT="$saved_candidate"
+  if [[ "$linked_parent" == true && "${DETECT_ROOT:-$TARGET_DIR}" == "$TARGET_DIR" &&
+    "$LAST_WRITE_ACTION" =~ ^(kept|conflict|unsafe)$ ]]; then
+    fail "cannot update docs/agent-configs/agent-bootstrap.lock.json through a linked folder; restore a regular folder and retry"
+  fi
 }
 
 # Resolves where the local-only ignore block lives. Sets IGNORE_RESOLVED

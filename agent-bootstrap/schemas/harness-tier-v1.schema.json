@@ -40,10 +40,11 @@
           "answer": { "type": ["string", "null"] },
           "reason": { "type": ["string", "null"] },
           "base": { "type": ["string", "null"], "description": "The --base this set gave, when it gave one." },
+          "moved_from": { "type": "string", "description": "The previous branch for a same-tier repair. Without a reason this entry does not confirm the tier; with one it does." },
           "overrode": {
             "type": "array",
             "items": { "type": "string" },
-            "description": "The seats whose negative latest review this lowering went past (with a reason)."
+            "description": "The seats whose negative latest review this lowering or explicit repair reason overrode."
           }
         }
       }

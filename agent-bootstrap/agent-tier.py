@@ -10,6 +10,7 @@ Exit codes: 0 done; 1 bad input, policy or file; 70 a bug in this program.
 """
 import argparse
 import contextlib
+import contextvars
 import datetime
 import errno
 import fnmatch
@@ -534,16 +535,21 @@ def now():
 # A caller's repository settings (a hook sets some) must not point git away
 # from the project.
 GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR")
+STATS_GIT = contextvars.ContextVar("stats_git", default=False)
 
 
 def git_env():
     env = {key: value for key, value in os.environ.items() if key not in GIT_ENV_DROP}
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    if STATS_GIT.get():
+        # Also block transports on Git versions that ignore GIT_NO_LAZY_FETCH.
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     return env
 
 
 def git(*args, raw=False):
-    """stdout as text (bytes with raw=True), or None when git fails."""
+    """stdout as text (bytes with raw=True), or None on failure.
+    Stats must distinguish failed object checks from evidence of staleness."""
     try:
         result = subprocess.run(
             ["git", "-C", ROOT, *args],
@@ -553,8 +559,10 @@ def git(*args, raw=False):
             timeout=60,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode:
+        result = None
+    if result is None or result.returncode:
+        if STATS_GIT.get() and args[0] in ("cat-file", "for-each-ref"):
+            raise TierError("cannot read Git data locally")
         return None
     return result.stdout if raw else result.stdout.decode("utf-8", "surrogateescape")
 
@@ -1230,19 +1238,46 @@ def branch_name(branch):
     return shown(branch) if branch is not None else "a detached HEAD"
 
 
-def follows_branch(record, branch, default_name):
-    """Spec rule 5: a task started on the default branch, or on a branch
-    since renamed (its ref is gone), can move to the current branch when
-    that branch's history holds the start. Only tier set moves it; until then
-    it is stale, with a hint."""
+def local_branch_exists(branch):
+    if not isinstance(branch, str) or not branch or "\0" in branch:
+        raise TierError("invalid task branch")
+    code, _ = git_run("rev-parse", "--verify", "-q", "refs/heads/" + branch)
+    if code not in (0, 1):
+        raise TierError(f"cannot check the task branch {shown(branch)}")
+    return code == 0
+
+
+def follows_branch(record, branch, head, default_full, default_name):
+    """Whether tier set can move the task and, if it cannot, why."""
     start, old = record.get("start_commit") or "", record.get("branch")
-    if old is None or branch is None or branch == default_name or old == branch:
-        return False
-    if old != default_name and git_run("rev-parse", "--verify", "-q", "refs/heads/" + old)[0] != 1:
-        return False  # the old branch is still there: another branch
-    if not OBJECT_ID.fullmatch(start) or start == EMPTY_TREE or git("cat-file", "-e", start + "^{commit}") is None:
-        return False  # a start that is not here (collect calls it stale)
-    return is_ancestor(start, "HEAD")
+    if old == branch:
+        return False, None
+    if old is None:
+        return False, "The task started on a detached HEAD."
+    if branch is None:
+        return False, "The current checkout has a detached HEAD."
+    if branch == default_name:
+        return False, "The current branch is the default branch."
+    if head == EMPTY_TREE:
+        return False, f"The current branch {shown(branch)} has no commit yet."
+    if start == EMPTY_TREE:
+        # There is no start commit to prove ancestry or a rename. Only
+        # the recorded default branch can supply the shared history.
+        if not default_name or not default_full:
+            return False, "The default branch is unknown."
+        if old != default_name:
+            return False, f"The task began before the first commit and {shown(old)} is not the default branch."
+        if merge_base(head, default_full) is None:
+            default = shown(short_ref(default_full))
+            return False, f"The current branch {shown(branch)} has no shared history with {default}."
+        return True, None
+    if old != default_name and local_branch_exists(old):
+        return False, f"The task branch {shown(old)} still exists."
+    if not OBJECT_ID.fullmatch(start) or git("cat-file", "-e", start + "^{commit}") is None:
+        return False, "The start commit is not available here."
+    if not is_ancestor(start, head):
+        return False, f"The current branch {shown(branch)} does not contain the start commit."
+    return True, None
 
 
 def collect(record, branch, head, committed=False):
@@ -1257,7 +1292,8 @@ def collect(record, branch, head, committed=False):
         stale = "the task is closed"
     elif has_tier and branch != record.get("branch"):
         stale = f"on {branch_name(branch)}, not the task branch {branch_name(record.get('branch'))}"
-        if follows_branch(record, branch, default_name):
+        can_move, _ = follows_branch(record, branch, head, default_full, default_name)
+        if can_move:
             stale += "; run tier set on this branch to move the task"
     if kind == "start" and (not OBJECT_ID.fullmatch(sha) or git("cat-file", "-e", sha + "^{tree}") is None):
         stale = stale or f"the base commit {shown(sha[:12])} is not here (shallow clone or gc)"
@@ -1551,10 +1587,9 @@ def needs_reason(record, tier):
     if not suggested or TIERS.index(tier) >= TIERS.index(suggested):
         return False
     if tier == record["declared"] and record.get("reason"):
-        events = [entry.get("event") for entry in record["history"]]
-        last_set = max((i for i, event in enumerate(events) if event in ("set", "checkpoint")), default=-1)
-        last_suggest = max((i for i, event in enumerate(events) if event == "suggest"), default=-1)
-        if last_set > last_suggest:
+        last_suggest = max((i for i, entry in enumerate(record["history"])
+                            if entry.get("event") == "suggest"), default=-1)
+        if last_set_index(record) > last_suggest:
             return False
     return True
 
@@ -2125,6 +2160,13 @@ def context_event(args, payload, event):
     else:
         os.makedirs(folder, exist_ok=True)
 
+    # Sample before the ticket clock starts. A pause before this read
+    # delays arrival without spending the ticket's ordering budget.
+    admission_token = None
+    if event in ("Stop", "StopFailure") and not payload.get("turn_id"):
+        with contextlib.suppress(OSError, TierError):
+            admission_token = turn_token(turn_state(key))
+
     ticket = TurnTicket(folder, key, event)
     with contextlib.ExitStack() as stack:
         try:
@@ -2140,18 +2182,18 @@ def context_event(args, payload, event):
             if token and ordered:
                 record_owner(path, key, token, ticket)
         else:
-            terminal_event(args, payload, event, path, key, ticket)
+            terminal_event(args, payload, event, path, key, ticket, admission_token)
 
 
-def terminal_event(args, payload, event, path, key, ticket):
+def terminal_event(args, payload, event, path, key, ticket, admission_token):
     turn = payload.get("turn_id") or ""
 
     def finish(state, *, stale=False):
         if (stale or state.get("paused")) and event == "Stop" and args.host == "claude":
             print("paused")  # Claude defers verification to the next Stop
 
-    # Even before the first lock, we may be suspended past our deadline
-    # and wake after a REPLACE. Only use this snapshot on fallback.
+    # Revalidate the lookup separately. An earlier queued prompt can
+    # legitimately change this token before our first ordered decision.
     seen = turn_token(turn_state(key))
     lookup = False
     rows = None
@@ -2159,6 +2201,10 @@ def terminal_event(args, payload, event, path, key, ticket):
         with ticket.decision() as ordered:
             state = turn_state(key)
             token = turn_token(state)
+            if (not ordered and not turn and event in ("Stop", "StopFailure")
+                    and (not admission_token or admission_token != token)):
+                finish(state, stale=bool(state.get("active")))
+                return
             if (lookup or not ordered) and token != seen:
                 finish(state, stale=bool(token))
                 return
@@ -2740,28 +2786,41 @@ def op_set(args):
                 notes.append(f"changing the --base although the latest {joined_seats(negative)} "
                              f"{'review is' if len(negative) == 1 else 'reviews are'} negative")
             record["base_ref"], base_changed = base, True
-        moved = None
-        if not first and follows_branch(record, branch, default_branch()[2]):
-            moved, record["branch"] = record["branch"], branch
+        moved = stay_reason = None
+        if not first and branch != record.get("branch"):
+            default_full, _, default_name = default_branch()
+            can_move, stay_reason = follows_branch(record, branch, head, default_full, default_name)
+            if can_move:
+                moved, record["branch"] = record["branch"], branch
+        repair = moved is not None and record["start_commit"] == EMPTY_TREE and record["declared"] == tier
         # Lowering (spec rule 1): below the higher of the declared tier and
         # the current suggestion, also on the first set and as a checkpoint
         # keep (a packet can be reviewed before it, or the scope can grow).
         known = [name for name in (record["declared"], record["suggested"]) if name in TIERS]
         ceiling = max(known, key=TIERS.index) if known else None
-        if ceiling is not None and TIERS.index(tier) < TIERS.index(ceiling):
+        action = None
+        if repair:
+            if args.reason is not None and ceiling is not None and TIERS.index(tier) < TIERS.index(ceiling):
+                action = "updating the reason during a branch repair"
+        elif ceiling is not None and TIERS.index(tier) < TIERS.index(ceiling):
             if record["declared"] in TIERS and TIERS.index(tier) < TIERS.index(record["declared"]):
-                overrode, note = review_override(packet, "lowering the tier", args.reason)
+                action = "lowering the tier"
             else:
-                overrode, note = review_override(packet, f"setting the tier below the suggested {ceiling}", args.reason)
+                action = f"setting the tier below the suggested {ceiling}"
+        if action:
+            overrode, note = review_override(packet, action, args.reason)
             notes += [note] if note else []
-        if args.reason is None and needs_reason(record, tier):
+        if not repair and args.reason is None and needs_reason(record, tier):
             raise TierError(f"{tier} is below the suggested {record['suggested']}; this needs --reason TEXT")
         found = None
-        try:
-            # Measured as declared: on the first set, from the new base.
-            found = collect(dict(record, declared=record["declared"] or tier), branch, head)
-        except TierError as exc:
-            warn(f"{exc}; the change is not measured")
+        # A same-tier repair only moves the task and records the set. Leave
+        # coding start to the next measurement and keep the original packet.
+        if not repair and stay_reason is None:
+            try:
+                # Measured as declared: on the first set, from the new base.
+                found = collect(dict(record, declared=record["declared"] or tier), branch, head)
+            except TierError as exc:
+                warn(f"{exc}; the change is not measured")
         if found and found["status"] == "open" and has_code(found) and record["coding_started_tier"] is None:
             record["coding_started_tier"] = record["declared"] or tier
             record["coding_started_at"] = now()
@@ -2778,10 +2837,14 @@ def op_set(args):
                               else "standalone")
         record["declared"] = tier
         event = "checkpoint" if args.answer is not None else "set"
-        record["history"].append(history_entry(event, tier, args.by, args.recorded_by, args.answer, args.reason,
-                                               base if first or base_changed else None, overrode))
+        entry = history_entry(event, tier, args.by, args.recorded_by, args.answer, args.reason,
+                              base if first or base_changed else None, overrode)
+        if repair:
+            entry["moved_from"] = moved
+        record["history"].append(entry)
         write_json(tier_path, record)
-        state_for_set(state_path, task, tier, record["start_commit"])
+        if not repair:
+            state_for_set(state_path, task, tier, record["start_commit"])
         write_text(ACTIVE_PATH, task + "\n")
     for note in notes:  # only once the set is written
         warn(note)
@@ -2790,6 +2853,9 @@ def op_set(args):
         print(f"The base is now {shown(short_ref(base))}.")
     if moved is not None:
         print(f"The task moved to branch {shown(branch)} (it was started on {shown(moved)}).")
+    elif stay_reason:
+        print(f"Task remains on {branch_name(record.get('branch'))}. {stay_reason}")
+        print("The tier remains stale on this branch.")
     count = len(found["files"]) if first and found else 0
     hint = (" If this branch starts from another branch, run tier set again with --base <that branch>."
             if count and needs_base_hint(record, branch) else "")
@@ -2799,9 +2865,10 @@ def op_set(args):
     elif count:
         print(f"{count} files are already changed; they count toward this task. "
               "Commit or stash them on another branch first if they belong to other work." + hint)
-    line = seats_line("tier-line", "--task", task, "--tier", tier, "--by", args.by)
-    if line:
-        print(line)
+    if not repair:
+        line = seats_line("tier-line", "--task", task, "--tier", tier, "--by", args.by)
+        if line:
+            print(line)
     if tier != "small":
         print_mode(record)
 
@@ -2848,8 +2915,8 @@ def override_note(record, packet):
     if not still:
         return None
     tier = entry.get("tier")
-    before = next((item.get("tier") for item in reversed(record["history"][:last])
-                   if item.get("event") in ("set", "checkpoint")), None)
+    previous = last_set_index(record, before=last)
+    before = record["history"][previous].get("tier") if previous >= 0 else None
     if before in TIERS and tier in TIERS and TIERS.index(tier) < TIERS.index(before):
         action = "lowered"
     else:
@@ -3031,10 +3098,15 @@ def op_close(args):
 
 
 def parse_time(text):
-    """A history or event time (2026-10-23T08:00:00Z); None when it is not one."""
+    """Packet, history and event times in UTC, on the same clock as --since."""
+    if not isinstance(text, str):
+        return None
     try:
-        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
-    except (TypeError, ValueError):
+        stamp = datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+        if stamp.tzinfo is None:
+            return None
+        return stamp.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError):
         return None
 
 
@@ -3049,50 +3121,258 @@ def since_date(value):
 
 
 def task_records():
-    """(records, skipped): every readable .agents/tasks/<id>/tier.json."""
-    records, skipped = [], 0
+    """Read the two records independently, including packets with legacy names."""
+    tiers, states, skipped = {}, {}, 0
+    tree = os.path.realpath(TASKS_DIR)
+    root = os.path.realpath(ROOT)
+    if os.path.commonpath([root, tree]) != root:
+        return tiers, states, skipped
     try:
         names = sorted(os.listdir(TASKS_DIR))
-    except FileNotFoundError:
-        return records, skipped
+    except (FileNotFoundError, NotADirectoryError):
+        return tiers, states, skipped
+
+    def readable_path(path):
+        return os.path.isfile(path) and os.path.commonpath([tree, os.path.realpath(path)]) == tree
+
     for name in names:
-        path = os.path.join(TASKS_DIR, name, "tier.json")
-        if not os.path.isfile(path):
+        packet, tier_path, state_path = packet_paths(name)
+        if name.startswith(".") or name.endswith(".tmp") or name.lower() in RESERVED_IDS:
             continue
+        if os.path.islink(packet) or not os.path.isdir(packet):
+            continue
+        if readable_path(state_path):
+            try:
+                state = read_json(state_path)
+            except TierError:
+                state = None
+            if isinstance(state, dict):
+                states[name] = state
+        if readable_path(tier_path):
+            try:
+                record = load_tier(tier_path, name)
+            except TierError:
+                record = None
+            if record is None:
+                skipped += 1
+            else:
+                tiers[name] = record
+    return tiers, states, skipped
+
+
+def verification_status(data):
+    verification = data.get("verification")
+    value = verification.get("status") if isinstance(verification, dict) else None
+    if value is None:
+        return "not_recorded", None
+    if value in ("pass", "passed"):
+        return "pass", None
+    if value in ("pass_with_conditions", "passed_with_conditions", "pass_with_findings"):
+        return "pass_with_conditions", None
+    if value in ("fail", "failed"):
+        return "fail", None
+    if value in ("blocked", "not_run"):
+        return value, None
+    return "other", value
+
+
+def check_stats_objects(record, branch, head, default_full, default_name):
+    """Check the recorded start, explicit base and selected tree without fetching."""
+    start = record["start_commit"]
+    if not OBJECT_ID.fullmatch(start):
+        raise TierError("invalid start commit")
+    if start != EMPTY_TREE:
+        git("cat-file", "-e", start + "^{commit}^{tree}")
+    base = record.get("base_ref")
+    if base is not None:
+        if not isinstance(base, str) or not base or base.startswith("-") or "\0" in base:
+            raise TierError("invalid base")
+        git("cat-file", "-e", base + "^{commit}^{tree}")
+    sha, _, _, _ = choose_base(record, branch, head, default_full, default_name)
+    if sha not in (EMPTY_TREE, start, base):
+        git("cat-file", "-e", sha + "^{tree}")
+
+
+def stale_on_other_branch(record, branch, head, default_full, default_name):
+    old = record.get("branch")
+    if branch is None or old is None:
+        return False
+    if old != default_name:
+        return not local_branch_exists(old)
+    can_move, _ = follows_branch(record, branch, head, default_full, default_name)
+    return can_move
+
+
+def stale_open(records):
+    """The branch and start checks from collect, without measuring files or recording work."""
+    token = STATS_GIT.set(True)
+    try:
+        return local_stale_open(records)
+    finally:
+        STATS_GIT.reset(token)
+
+
+def local_stale_open(records):
+    stale, elsewhere, unavailable = [], [], []
+    result = {"tasks": stale, "elsewhere": elsewhere, "unavailable": unavailable}
+    if not records:
+        return result
+    try:
+        branch, head = repo_state()
+        default_full, _, default_name = default_branch()
+    except TierError:
+        unavailable.extend(record["task_id"] for record in records)
+        return result
+    for record in records:
+        task = record["task_id"]
         try:
-            record = load_tier(path, name)
-        except (TierError, OSError, UnicodeDecodeError):
-            record = None
-        if record is None:
-            skipped += 1
-        else:
-            records.append(record)
-    return records, skipped
+            other = branch != record.get("branch")
+            if other and not stale_on_other_branch(record, branch, head, default_full, default_name):
+                elsewhere.append(task)
+                continue
+            check_stats_objects(record, branch, head, default_full, default_name)
+            if other:
+                stale.append(task)
+        except TierError:
+            unavailable.append(task)
+    return result
 
 
-def tier_warnings(path, tasks):
-    """{"pre_final"|"push": {task: events}}: pre_final events whose tier
-    block is exceeded, for the given tasks. A missing log or a bad line is
-    skipped."""
-    found = {"pre_final": {}, "push": {}}
-    if not path:
-        return found
+def packet_stats(states, tiers, first, since):
+    statuses = dict.fromkeys(("open", "awaiting_user", "parked", "closed", "other"), 0)
+    counts = dict.fromkeys(("pass", "pass_with_conditions", "fail", "blocked", "not_run", "not_recorded", "other"), 0)
+    waiting, other, undated, candidates = [], [], [], []
+    revisions = {"packets": 0, "total": 0}
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    for task, state in states.items():
+        born = first.get(task) or parse_time(state.get("updated_at"))
+        if since and (born is None or born < since):
+            continue
+        if born is None:
+            undated.append(task)
+        status = state.get("status")
+        statuses[status if isinstance(status, str) and status in statuses else "other"] += 1
+        if status == "awaiting_user":
+            waiting.append((born or datetime.datetime.max, task, (today - born.date()).days if born else None))
+        record = tiers.get(task)
+        if status == "open" and record and record["status"] == "open" and record.get("declared"):
+            candidates.append(record)
+        verdict, raw = verification_status(state)
+        counts[verdict] += 1
+        if verdict == "other":
+            other.append(raw)
+        rounds = state.get("revision_rounds")
+        if whole_number(rounds) and rounds:
+            revisions["packets"] += 1
+            revisions["total"] += rounds
+    packets = {"total": sum(statuses.values()), "by_status": statuses, "undated": undated,
+               "waiting": [{"task": task, "age_days": age} for _, task, age in sorted(waiting)]}
+    return {"packets": packets, "verification": {"counts": counts, "other": other},
+            "revisions": revisions, "stale_open": stale_open(candidates)}
+
+
+def stats_events(path):
+    if not path or not os.path.isfile(path):
+        return
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
-            lines = handle.readlines()
+            for line in handle:
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict) and isinstance(event.get("event"), str):
+                    yield event
     except OSError:
-        return found
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
+        warn(f"tier stats: cannot read {display(path)}")
+
+
+def event_stats(tasks, since):
+    warnings = {"pre_final": {}, "push": {}}
+    gates = {"pass": 0, "warn": 0, "fail": 0}
+    failed, verification_failed = set(), set()
+    missing = undated = 0
+    latest = None
+    has_events = False
+    for event in stats_events(os.environ.get("TIER_EVENTS")):
+        at = parse_time(event.get("generated_at"))
+        in_range = not since or (at is not None and at >= since)
+        has_events = has_events or in_range
+        if at and (latest is None or at > latest):
+            latest = at
+        if event["event"] != "pre_final":
             continue
-        block = event.get("tier") if isinstance(event, dict) and event.get("event") == "pre_final" else None
-        if (isinstance(block, dict) and block.get("status") == "exceeded" and isinstance(block.get("task"), str)
-                and block["task"] in tasks):
-            side = found["push" if block.get("committed") is True else "pre_final"]
-            side[block["task"]] = side.get(block["task"], 0) + 1
-    return found
+        block = event.get("tier")
+        task = block.get("task") if isinstance(block, dict) else None
+        if not isinstance(task, str) or not task.strip():
+            task = None
+        # Existing warnings follow the task's first tier entry, even for
+        # events recorded before generated_at was available.
+        if task in tasks and block.get("status") == "exceeded":
+            side = warnings["push" if block.get("committed") is True else "pre_final"]
+            side[task] = side.get(task, 0) + 1
+        if not in_range:
+            continue
+        undated += at is None
+        missing += not isinstance(block, dict)
+        gate = event.get("gate_status")
+        if gate not in ("pass", "warn", "fail"):
+            gate = "other"
+        gates[gate] = gates.get(gate, 0) + 1
+        if task and gate == "fail":
+            failed.add(task)
+        if task and verification_status(event)[0] == "fail":
+            verification_failed.add(task)
+    checks = {"by_gate_status": gates, "no_tier_block": missing, "undated": undated,
+              "gate_failures": len(failed), "verification_failures": len(verification_failed)}
+    return {k: {"events": sum(v.values()), "tasks": len(v)} for k, v in warnings.items()}, checks, latest, has_events
+
+
+def last_activity(states, tiers, event_time, since):
+    def timestamps():
+        yield event_time
+        for state in states.values():
+            yield parse_time(state.get("updated_at"))
+        for record in tiers.values():
+            for entry in record["history"]:
+                yield parse_time(entry.get("at"))
+
+    latest = max(filter(None, timestamps()), default=None)
+    if latest and (not since or latest >= since):
+        return latest.isoformat() + "Z"
+    return None
+
+
+def print_usage_stats(report, *, has_events=False):
+    packets, checks = report["packets"], report["pre_final"]
+    gates = checks["by_gate_status"]
+    if packets["total"]:
+        status = packets["by_status"]
+        print(f"Packets: {packets['total']} ({status['open']} open, {status['awaiting_user']} awaiting user, "
+              f"{status['parked']} parked, {status['closed']} closed, {status['other']} other)")
+        if packets["waiting"]:
+            print("Waiting on the owner (oldest five):")
+            for item in packets["waiting"][:5]:
+                age = item["age_days"]
+                label = plural(age, "day") if age is not None else "age unknown"
+                print(f"  {shown(item['task'])} ({label})")
+        counts = report["verification"]["counts"]
+        print("Verification: " + " · ".join(f"{name.replace('_', ' ')} {n}" for name, n in counts.items()))
+        revisions = report["revisions"]
+        print(f"Revisions: {plural(revisions['total'], 'round')} on {plural(revisions['packets'], 'packet')}")
+        stale = report["stale_open"]
+        print("Stale open packets: " + (", ".join(map(shown, stale["tasks"])) or "none"))
+        if stale["elsewhere"]:
+            print("Open packets elsewhere: " + ", ".join(map(shown, stale["elsewhere"])))
+        if stale["unavailable"]:
+            print("Stale status unavailable: " + ", ".join(map(shown, stale["unavailable"])))
+    if sum(gates.values()):
+        print("Pre-final: " + " · ".join(f"{name} {n}" for name, n in gates.items())
+              + f" · no tier block {checks['no_tier_block']}")
+        print(f"Gate failures: {plural(checks['gate_failures'], 'packet')} · "
+              f"verification failures: {plural(checks['verification_failures'], 'packet')}")
+    if packets["total"] or sum(gates.values()) or has_events or report["last_activity"]:
+        print("Last activity: " + (report["last_activity"] or "unknown"))
 
 
 def duration(minutes):
@@ -3104,22 +3384,19 @@ def duration(minutes):
 
 
 def op_stats(args):
-    """Numbers from the records already kept (tier tidy-up rule 4): tasks per
-    tier, how the declared tier compares with the last suggestion, the
-    warnings at pre-final and at push, and the median time to close."""
-    records, skipped = task_records()
+    """Read tier, packet and event history, each with its own date rule."""
+    records, states, skipped = task_records()
     if skipped:
         warn(f"tier stats: {plural(skipped, 'record')} skipped (not readable)")
-    kept = []
     since = datetime.datetime.strptime(args.since, "%Y-%m-%d") if args.since else None
-    for record in records:
-        first = parse_time(record["history"][0].get("at")) if record["history"] else None
-        if since is None or (first is not None and first >= since):
-            kept.append(record)
+    first = {task: parse_time(record["history"][0].get("at")) if record["history"] else None
+             for task, record in records.items()}
+    kept = [task for task, at in first.items() if not since or (at and at >= since)]
     tiers = {name: 0 for name in TIERS + ("none",)}
     suggestion = {"kept": 0, "lowered": 0, "raised": 0, "not_compared": 0}
     handoff, after_coding, closed, minutes = 0, 0, 0, {name: [] for name in TIERS}
-    for record in kept:
+    for task in kept:
+        record = records[task]
         declared, suggested = record.get("declared"), record.get("suggested")
         tiers[declared or "none"] += 1
         inputs = record.get("suggestion_inputs")
@@ -3139,11 +3416,14 @@ def op_stats(args):
         if record.get("status") == "closed":
             closed += 1
             close = next((entry for entry in reversed(record["history"]) if entry.get("event") == "close"), None)
-            begin, end = parse_time(record["history"][0].get("at")), parse_time((close or {}).get("at"))
+            begin, end = first[task], parse_time((close or {}).get("at"))
             if declared in TIERS and begin and end and end >= begin:
                 minutes[declared].append((end - begin).total_seconds() / 60)
-    found = tier_warnings(os.environ.get("TIER_EVENTS"), {record["task_id"] for record in kept})
-    warnings = {side: {"events": sum(counts.values()), "tasks": len(counts)} for side, counts in found.items()}
+    warnings, checks, event_time, has_events = event_stats(set(kept), since)
+    report = packet_stats(states, records, first, since)
+    report["pre_final"] = checks
+    report["last_activity"] = last_activity(states, records, event_time, since)
+    report["undated_tiers"] = [task for task in kept if first[task] is None]
     medians = {name: statistics.median(values) for name, values in minutes.items() if values}
     if args.json:
         print(json.dumps({
@@ -3152,10 +3432,12 @@ def op_stats(args):
             "tiers": tiers, "handoff": handoff, "raised_after_coding": after_coding, "suggestion": suggestion,
             "warnings": warnings,
             "close_minutes_median": {name: round(value, 1) for name, value in medians.items()}, "skipped": skipped,
+            **report,
         }, indent=2))
         return
     if not kept:
         print(f"No tier records since {args.since}." if args.since and records else "No tier records yet.")
+        print_usage_stats(report, has_events=has_events)
         return
     print(f"Tasks: {len(kept)} ({closed} closed, {len(kept) - closed} open)" + (f" since {args.since}" if args.since else ""))
     line = " · ".join(f"{name} {tiers[name]}" for name in TIERS)
@@ -3171,6 +3453,7 @@ def op_stats(args):
     print("Warnings: " + (" · ".join(sides) if sides else "none"))
     if medians:
         print("Time to close (median): " + " · ".join(f"{name} {duration(value)}" for name, value in medians.items()))
+    print_usage_stats(report)
 
 
 def op_classify(args):
@@ -3184,9 +3467,17 @@ def op_classify(args):
     print(json.dumps(classify(request, load_rules(args.policy, args.tech_stack)), ensure_ascii=False))
 
 
-def last_set_index(record):
-    events = [entry.get("event") for entry in record["history"]]
-    return max((i for i, event in enumerate(events) if event in ("set", "checkpoint")), default=-1)
+def last_set_index(record, before=None):
+    """Find the last tier confirmation. A same-tier branch repair without a
+    reason only moves the task; one given --reason confirms the tier."""
+    history = record["history"]
+    end = len(history) if before is None else before
+    for i in range(end - 1, -1, -1):
+        entry = history[i]
+        if entry.get("event") in ("set", "checkpoint") and (
+                "moved_from" not in entry or entry.get("reason") is not None):
+            return i
+    return -1
 
 
 def reason_covers(record):
@@ -3204,8 +3495,7 @@ def reason_covers(record):
 
 
 def suggested_after_set(record):
-    """A suggestion came after the last tier set: the user has not confirmed
-    the tier against it yet."""
+    """A suggestion came after the last tier confirmation, even if the task moved."""
     last = last_set_index(record)
     return last >= 0 and any(entry.get("event") == "suggest" for entry in record["history"][last + 1:])
 
@@ -3414,7 +3704,8 @@ HELP = USAGE + "\n".join((
     "  --dependency: adds or upgrades a library. --unclear: the request is not clear yet.",
     "  --handoff: two or more agents share the packet (one plans, another codes).",
     "  With --task, it also records the suggestion in .agents/tasks/<id>/tier.json.",
-    "set records the tier the user confirmed. A tier below the suggestion needs --reason.",
+    "set records the tier the user confirmed. Choosing a lower tier than suggested needs --reason.",
+    "  A task started before the first commit can move at its declared tier without a new reason.",
     "mode records the user's choice after medium or large. Small and legacy packets are standalone.",
     "report summarizes Codex runs. Only the user can approve a retry. Never retry automatically.",
     "budget sets shared limits by user decision. Link a child task before dispatch. Missing metering requires a decision.",
@@ -3424,8 +3715,10 @@ HELP = USAGE + "\n".join((
     "show prints the task record and the change since its base; --pr-line prints one line for the PR body.",
     "list prints the packets that are not closed, the ones on the current branch first. Run it before a push.",
     "close closes the task. Run it only when the user says the task is done.",
-    "stats counts the tasks in this checkout: tiers, suggestions kept or changed, warnings, time to close.",
-    "  --since keeps the tasks started on or after that date.",
+    "stats reports tiers, suggestions, warnings, time to close and packet status, including waiting and stale packets.",
+    "  It also shows verification results, revisions, pre-final checks and last activity.",
+    "  --since includes records from midnight UTC on the given date. Tiers and warnings use the first tier history entry.",
+    "  Packets use that time or fall back to updated_at. Pre-final events use generated_at.",
 )) + "\n"
 
 

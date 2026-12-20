@@ -42,6 +42,133 @@ kept_staging() {
   sed -n 's/^agent-bootstrap: kept staging //p' "$1" | head -1
 }
 
+# A locally edited lock under a linked parent cannot be kept as a successful
+# upgrade, even when the kit would emit the original baseline verbatim.
+locked="$TMP_ROOT/linked-lock"
+lock_path=docs/agent-configs/agent-bootstrap.lock.json
+mkdir "$locked"
+git -C "$locked" init -q
+bash "$BOOTSTRAP" --target "$locked" --workflow full >/dev/null
+mv "$locked/docs/agent-configs" "$locked/config"
+ln -s ../config "$locked/docs/agent-configs"
+printf '\n' >>"$locked/$lock_path"
+cp "$locked/$lock_path" "$TMP_ROOT/old-lock"
+rm "$locked/scripts/agent-seats.sh"
+bash "$BOOTSTRAP" --target "$locked" --upgrade-plan --json >"$TMP_ROOT/lock-plan"
+python3 -I - "$TMP_ROOT/lock-plan" "$lock_path" <<'PY' || fail "linked lock preview missed conflict"
+import json, sys
+item = next(f for f in json.load(open(sys.argv[1]))["files"] if f["path"] == sys.argv[2])
+assert item["action"] == "conflict", item
+PY
+runner="$ROOT_DIR/agent-bootstrap/harness-kit-run.sh"
+for mode in plan apply; do
+  options=()
+  [[ "$mode" != plan ]] || options=(--plan)
+  rc=0
+  bash "$runner" --target "$locked" --skip-verify --json ${options[@]+"${options[@]}"} \
+    >"$TMP_ROOT/locked-$mode" 2>"$TMP_ROOT/locked-$mode.err" || rc=$?
+  python3 -I - "$TMP_ROOT/locked-$mode" "$lock_path" "$mode" "$rc" <<'PY' || fail "linked lock $mode gate"
+import json, sys
+report = json.load(open(sys.argv[1]))
+assert any(c["path"] == sys.argv[2] for c in report["files"]["conflicts"]), report
+phases = {p["name"]: p["status"] for p in report["phases"]}
+assert phases["apply"] == "skipped", phases
+if sys.argv[3] == "plan":
+    assert sys.argv[4] == "3" and sys.argv[2] in report["would_refuse"], report
+else:
+    assert sys.argv[4] == "1" and phases["preflight"] == "refused", report
+PY
+done
+[[ ! -e "$locked/scripts/agent-seats.sh" ]] || fail "linked lock refusal came after a managed write"
+if compgen -G "$locked/$lock_path.generated.*" >/dev/null; then fail "one-shot wrote a lock candidate"; fi
+if AGENT_BOOTSTRAP_STAMP="$STAMP_A" AGENT_BOOTSTRAP_PLAN_LOG="$TMP_ROOT/lock-apply" \
+  bash "$BOOTSTRAP" --target "$locked" --workflow full >"$TMP_ROOT/lock.out" 2>&1; then
+  fail "linked lock apply succeeded"
+fi
+grep -Fxq "conflict"$'\t'"$lock_path" "$TMP_ROOT/lock-apply" || fail "linked lock apply missed conflict"
+cmp -s "$locked/$lock_path" "$TMP_ROOT/old-lock" || fail "linked lock changed"
+cmp -s "$locked/$lock_path.generated.$STAMP_A" "$locked/.tools/agent-state/harness-baseline/files/$lock_path" ||
+  fail "linked lock did not receive a candidate matching the baseline"
+
+# A-5. Compare the two plans and the actual apply on the same project.
+# A late settings conflict must already be reflected in the generated lock.
+linked="$TMP_ROOT/linked"
+mkdir -p "$linked/config"
+git -C "$linked" init -q
+bash "$BOOTSTRAP" --target "$linked" --workflow full >/dev/null
+mv "$linked/.claude" "$linked/config/claude"
+ln -s config/claude "$linked/.claude"
+settings=.claude/settings.json
+printf '{}\n' > "$linked/$settings"
+cp "$linked/$settings" "$linked/.tools/agent-state/harness-baseline/files/$settings"
+printf '# Project rules\n' > "$linked/CLAUDE.md"
+tree_state "$linked" > "$TMP_ROOT/before"
+TMPDIR="$TMP_ROOT" AGENT_BOOTSTRAP_KEEP_STAGING=1 bash "$BOOTSTRAP" --target "$linked" --upgrade-plan --json \
+  > "$TMP_ROOT/linked.json" 2>"$TMP_ROOT/linked.err" || fail "linked preview failed"
+tree_state "$linked" > "$TMP_ROOT/after"
+cmp -s "$TMP_ROOT/before" "$TMP_ROOT/after" || fail "linked preview changed the project"
+staged="$(kept_staging "$TMP_ROOT/linked.err")"
+[[ -n "$staged" ]] || fail "missing linked staging"
+rc=0
+bash "$ROOT_DIR/agent-bootstrap/harness-kit-run.sh" --target "$linked" --skip-verify --json \
+  > "$TMP_ROOT/report.json" 2>"$TMP_ROOT/runner.err" || rc=$?
+[[ "$rc" -eq 3 ]] || fail "linked conflict should need review: $rc $(cat "$TMP_ROOT/runner.err")"
+python3 -B - "$TMP_ROOT" "$staged" <<'PY' || fail "A-5 linked plan, apply or report differs"
+import collections, hashlib, json, sys
+from pathlib import Path
+tmp, staged = map(Path, sys.argv[1:])
+root = tmp / "linked"
+report = json.loads((tmp / "report.json").read_text())
+stamp = report["stamp"]
+run = root / ".tools/agent-state/upgrades" / stamp
+settings = ".claude/settings.json"
+lock = "docs/agent-configs/agent-bootstrap.lock.json"
+def items(path):
+    return {f["path"]: f for f in json.loads(path.read_text())["files"]}
+def rows(log):
+    return sorted(log.read_text().splitlines())
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+plan = items(tmp / "linked.json")
+second = items(run / "plan.json")
+log = staged.parent / "plan.tsv"
+assert rows(log) == rows(run / "apply-plan.tsv")
+actions = {}
+for row in rows(log):
+    action, path = row.split("\t")
+    if action != "import":
+        actions[path] = action
+assert "import\tCLAUDE.md" in rows(log) and plan["CLAUDE.md"]["adds_import"]
+actions["CLAUDE.md"] = "merge"
+assert actions[settings] == "conflict" and actions[lock] == "update", actions
+for data in (plan, second):
+    assert {k: v["action"] for k, v in data.items()} == actions
+    assert all(v["local_sha256"] is None for k, v in data.items() if k.startswith(".claude/"))
+    assert data[settings]["baseline_sha256"] == digest(b"{}\n")
+assert report["files"]["counts"] == collections.Counter(actions.values())
+candidate = settings + ".generated." + stamp
+assert report["files"]["conflicts"] == [{"path": settings, "candidate": candidate, "link": ".claude"}]
+assert (root / settings).read_bytes() == b"{}\n"
+assert (root / "CLAUDE.md").read_text().startswith("@AGENTS.md")
+assert (root / candidate).read_bytes() == next((staged / ".claude").glob("settings.json.generated.*")).read_bytes()
+for rel in actions:
+    output = (staged.parent / "plan.tsv.new" / rel).read_bytes()
+    assert plan[rel]["new_sha256"] == digest(output), rel
+    if rel == lock:
+        assert json.loads(output)["apply_state"] == "pending"
+        output = output.replace(json.loads(output)["generated_at"].encode(), stamp.encode())
+        assert json.loads((root / lock).read_text())["apply_state"] == "pending"
+    assert second[rel]["new_sha256"] == digest(output), rel
+    if rel.startswith(".claude/") or rel == lock:
+        assert (root / (candidate if rel == settings else rel)).read_bytes() == output, rel
+PY
+status="$(bash "$BOOTSTRAP" --target "$linked" --status --json)"
+[[ "$status" == *'"pending_generated_candidates":1'* ]] || fail "logical candidate missing from status: $status"
+guard="$(cd "$linked" && bash scripts/agent-guard.sh status 2>&1)"
+[[ "$guard" == *"pending_generated_candidates=$settings.generated."* ]] || fail "guard missed linked candidate"
+verify="$(cd "$linked" && { bash scripts/verify-ai-deps.sh 2>&1 || true; })"
+[[ "$verify" == *"pending generated candidate requires review: $settings.generated."* ]] || fail "verify missed linked candidate"
+
 # Drifted project: an edited kit file, an older kit output, a conflicting and
 # a kept JSON kit file, a USER block, a filled user-owned file, customised seats, a
 # legacy profile, codegen and retired-path candidates, personal files, sources.

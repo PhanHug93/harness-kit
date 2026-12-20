@@ -272,9 +272,12 @@ for event in ("Interrupt", "SessionEnd"):
     assert "block" not in hook("claude","UserPromptSubmit",{"session_id":sid,"prompt":"new"})
     hook("claude","Stop",{"session_id":sid})
 # A conversation killed inside a turn: compaction keeps the turn, a resume ends it.
-def turn_active(host, sid):
+def turn_marker(host, sid):
     name = host + "-" + hashlib.sha256(sid.encode()).hexdigest() + ".json"
-    return json.loads((Path(".agents/state/turns") / name).read_text()).get("active")
+    return Path(".agents/state/turns") / name
+
+def turn_active(host, sid):
+    return json.loads(turn_marker(host, sid).read_text()).get("active")
 for host in ("claude", "codex"):
     sid = "killed-" + host
     assert "block" not in hook(host,"UserPromptSubmit",{"session_id":sid,"prompt":"old"})
@@ -288,8 +291,7 @@ for host in ("claude", "codex"):
 # keeps that turn, so the next prompt asks for MERGE or REPLACE. Once that
 # window's process has ended (or its pid is reused), a resume ends the turn.
 def owner_state(host, sid, owner):
-    name = host + "-" + hashlib.sha256(sid.encode()).hexdigest() + ".json"
-    path = Path(".agents/state/turns") / name
+    path = turn_marker(host, sid)
     state = json.loads(path.read_text())
     state["owner"] = owner
     path.write_text(json.dumps(state))
@@ -340,9 +342,12 @@ finally:
 # a launcher wrapper (a Claude binary named by its version below a Codex
 # terminal is the Claude window); no full chain, no host.
 import importlib.util
+from argparse import Namespace
+from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("tier_unit", "scripts/agent-tier.py")
 tier_unit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tier_unit)
+tier_unit.configure(os.getcwd())
 real_getppid = os.getppid
 try:
     os.getppid = lambda: 10
@@ -372,11 +377,17 @@ def wait():
     os.write(ready, b"W")
     if os.read(go, 1) != b"G":
         raise RuntimeError("controller ended")
+def at_entry(frame, event, arg):
+    if event == "call" and frame.f_code.co_name == "terminal_event":
+        sys.setprofile(None)
+        wait()
+if mode in ("entry", "entry-lookup"):
+    sys.setprofile(at_entry)
 def controlled(fd, flags):
     global polls
     if stat.S_ISDIR(os.fstat(fd).st_mode):
         polls += 1
-        if mode == "lookup" and polls == 2:
+        if mode in ("lookup", "entry-lookup") and polls == 2:
             wait()
         try:
             return flock(fd, flags)
@@ -436,6 +447,35 @@ def parked(stack, host, event, sid, mode, **fields):
     if mode != "no-wait":
         waiting()
     return p, waiting, release, result
+
+
+def pause_at_admission(host, event, before_read):
+    sid = f"admission-{host}-{event}-{before_read}"
+    marker = turn_marker(host, sid)
+    marker.write_text(json.dumps(dict(active=True, paused=True, token="old")))
+    read = tier_unit.turn_state
+
+    def delayed_read(key):
+        # Replace the turn during a pause longer than a ticket lifetime.
+        # Subsequent reads see the replacement under the decision lock.
+        state.side_effect = read
+        if not before_read:
+            original = read(key)
+        clock.return_value += tier_unit.TURN_WAIT_NS + 1
+        marker.write_text(json.dumps(dict(active=True, paused=False, token="new")))
+        if before_read:
+            return read(key)
+        (marker.parent / tier_unit.QUEUE).mkdir()  # force unordered fallback
+        return original
+
+    with patch.object(tier_unit, "turn_clock", return_value=tier_unit.turn_clock()) as clock, \
+            patch.object(tier_unit, "turn_state", side_effect=delayed_read) as state, \
+            patch.object(tier_unit, "warn") as warning:
+        tier_unit.context_event(Namespace(host=host), dict(session_id=sid), event)
+        # A late arrival gets an ordered decision. An unordered stop
+        # that already saw the old token must leave the replacement alone.
+        assert warning.called == (not before_read), (sid, warning.call_args)
+        assert turn_active(host, sid) == (not before_read), sid
 
 
 def locked_pair(host, first, tool=False):
@@ -523,8 +563,8 @@ for host in ("claude", "codex"):
         _, _, _, after = parked(stack, host, "UserPromptSubmit", sid, "no-wait", prompt="after crash")
         assert after() == ("", "") and turn_active(host, sid)
         assert not list(turns.glob(".turn-queue*")), "a dead ticket survived the next event"
-    # Park an old, idless Stop *before* it can read the state. Let it
-    # expire, replace the paused turn, then let that same hook resume.
+    # B-2. Park in the lock poll after the original snapshot. Let the
+    # ticket expire, replace the paused turn, then let that hook resume.
     assert "block" in hook(host, "UserPromptSubmit", {"session_id":sid, "prompt":"another"})
     with ExitStack() as stack:
         fd = os.open(turns, os.O_RDONLY)
@@ -540,7 +580,74 @@ for host in ("claude", "codex"):
         assert "without turn ordering" in err and "expired" in err, (sid, err)
         assert (out.strip() == "paused") == (host == "claude"), (sid, out)
         assert turn_active(host, sid), "expired Stop ended REPLACE"
+        expired_reply = out.strip()
         assert "block" in hook(host, "UserPromptSubmit", {"session_id":sid, "prompt":"still active"})
+
+    # The same poll, but the queue breaks and neither read finds a token.
+    marker = turn_marker(host, sid)
+    marker.write_text(json.dumps(dict(active=True, paused=False)))
+    with ExitStack() as stack:
+        fd = os.open(turns, os.O_RDONLY)
+        stack.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _, _, resume, done = parked(stack, host, "Stop", sid, "yield")
+        (turns / ".turn-queue").write_bytes(b"torn")
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        resume()
+        out, err = done()
+        assert "without turn ordering" in err and turn_active(host, sid), ("B-2", host, out, err)
+
+    # B-1. Suspend at terminal entry, after registration but before the
+    # decision snapshot. Drive both events directly through the evaluator.
+    for event in ("Stop", "StopFailure"):
+        pause_at_admission(host, event, before_read=True)
+        pause_at_admission(host, event, before_read=False)
+        sid = "expired-entry-" + host + event
+        marker = turn_marker(host, sid)
+        assert "block" not in hook(host, "UserPromptSubmit", dict(session_id=sid, prompt="old"))
+        assert "block" in hook(host, "UserPromptSubmit", dict(session_id=sid, prompt="more"))
+        old = json.loads(marker.read_text())
+        with ExitStack() as stack:
+            _, _, resume, done = parked(stack, host, event, sid, "entry")
+            assert marker.stem in (turns / ".turn-queue").read_text()
+            assert "additionalContext" in hook(host, "UserPromptSubmit", dict(session_id=sid, prompt="REPLACE: new"))
+            replacement = json.loads(marker.read_text())
+            assert replacement["active"] and replacement["token"] != old["token"]
+            resume()
+            out, err = done()
+            assert "without turn ordering" in err and "expired" in err, (sid, err)
+            assert out.strip() == (expired_reply if event == "Stop" else ""), (sid, out)
+            assert json.loads(marker.read_text()) == replacement, ("B-1", sid, out, err)
+            assert "block" in hook(host, "UserPromptSubmit", dict(session_id=sid, prompt="next"))
+
+    # An earlier prompt may publish after Stop joins. Let Stop see the new
+    # token at both decision locks. Only an ordered Stop may end that turn.
+    for broken in (False, True):
+        sid = "earlier-prompt-" + host + str(broken)
+        marker = turn_marker(host, sid)
+        marker.write_text(json.dumps(dict(active=True, paused=True, token="old")))
+        with ExitStack() as stack:
+            fd = os.open(turns, os.O_RDONLY)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _, _, accept, prompted = parked(stack, host, "UserPromptSubmit", sid, "hold", prompt="REPLACE: new")
+            _, lookup, resume, done = parked(stack, host, "Stop", sid, "entry-lookup")
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            accept()
+            out, err = prompted()
+            assert "additionalContext" in out and not err and json.loads(marker.read_text())["token"] != "old"
+            owner_state(host, sid, dict(pid=os.getpid(), start=time.time()))
+            fake_ps.write_text("#!/bin/sh\necho '%d 1 00:00 S host'\n" % os.getpid())
+            fake_ps.chmod(0o755)
+            stack.callback(fake_ps.unlink)
+            resume()
+            lookup()
+            if broken:
+                for batch in turns.glob(".turn-queue*"):
+                    batch.write_bytes(b"torn")
+            resume()
+            out, err = done()
+            assert ("without turn ordering" in err) == broken and turn_active(host, sid) == broken, (sid, out, err)
 
     # Simulate a writer from an earlier kit that does not join the queue.
     # A lookup that started with a legacy token must not end its successor.
@@ -576,9 +683,7 @@ for host in ("claude", "codex"):
 # A broken queue is never an admission rule. Replant before the tool, so
 # both hooks have to recover independently through the generated adapters.
 import threading
-from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
 
 hook("claude", "StopFailure", dict(session_id="drain-prior-batch"))
 queue = turns / ".turn-queue"
@@ -714,7 +819,6 @@ queue.unlink()
 
 # Short tool batches reuse an inode. A damaged slot or fd must fall back
 # even after successful registration, and a subsequent Stop drains the file.
-tier_unit.configure(os.getcwd())
 args = Namespace(host="claude")
 tool.update(session_id="busy-prompt")
 def check_read():
@@ -729,6 +833,47 @@ for fault in (dict(return_value=b"damaged"), dict(side_effect=OSError("bad fd"))
         assert warning.called, "damaged ticket trusted"
 tier_unit.context_event(args, tool, "Stop")
 assert not queue.exists() and not turn_active("claude", "busy-prompt")
+
+# B-3. Another live window owns the turn. On fallback only Stop and
+# StopFailure with proof of identity skip the window check.
+for broken in (False, True):
+    for event in ("Interrupt", "SessionEnd", "Stop", "StopFailure"):
+        sid = "window-" + event + str(broken)
+        marker = turn_marker(args.host, sid)
+        marker.write_text(json.dumps(dict(active=True, paused=False, token="original",
+                                          owner=dict(pid=os.getpid(), start=time.time()))))
+        if broken:
+            queue.mkdir()
+        rows = {os.getpid(): (1, 0, "window", False), os.getppid(): (1, 0, "other", False)}
+        with patch.object(tier_unit, "process_table", return_value=rows), patch.object(tier_unit, "warn") as warning:
+            tier_unit.context_event(args, dict(session_id=sid), event)
+            assert warning.called == broken, (sid, warning.call_args)
+        kept = not broken or event in ("Interrupt", "SessionEnd")
+        assert turn_active(args.host, sid) == kept, sid
+        assert ("block" in hook(args.host, "UserPromptSubmit", dict(session_id=sid, prompt="next"))) == kept
+
+for event in ("Stop", "StopFailure"):
+    sid = "fallback-proof-" + event
+    marker = turn_marker(args.host, sid)
+    for token, turn in ((None, ""), ("", ""), (42, ""), (None, "same")):
+        marker.write_text(json.dumps(dict(active=True, paused=False, token=token, turn="same")))
+        queue.mkdir()
+        with patch.object(tier_unit, "warn") as warning:
+            tier_unit.context_event(args, dict(session_id=sid, turn_id=turn), event)
+            assert "without turn ordering" in warning.call_args[0][0]
+        assert turn_active(args.host, sid) == (not turn), ("B-3", event, token, turn)
+
+    # An unreadable preliminary marker must not break an ordered decision.
+    for broken in (False, True):
+        state = dict(active=True, paused=False, token="current")
+        marker.write_text(json.dumps(state))
+        if broken:
+            queue.mkdir()
+        reads = [OSError("unavailable"), state, state]
+        with patch.object(tier_unit, "turn_state", side_effect=reads), patch.object(tier_unit, "warn") as warning:
+            tier_unit.context_event(args, dict(session_id=sid), event)
+            assert warning.called == broken, (event, warning.call_args)
+        assert turn_active(args.host, sid) == broken, (event, broken)
 
 # Rendezvous after all 100 appends. Use the generated evaluator in threads
 # to avoid starting 100 interpreters or relying on their startup timings.

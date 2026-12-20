@@ -20,6 +20,7 @@ STATE_REL=".tools/agent-state"
 BASELINE_REL="$STATE_REL/harness-baseline/files"
 USER_OWNED_RELS="docs/agent-configs/project-agent-context.md docs/agent-configs/project-brief.md docs/superpowers/specs/project-tech-stack.md docs/superpowers/specs/project-tech-stack.json"
 PROTECTED_BRANCHES="main master dev develop"
+REMOTE_DEFAULTS=""
 WORK_BRANCH_HINT="feature/harness-kit-$KIT_VERSION"
 # shellcheck source=agent-bootstrap/lib/migrations.sh
 . "$KIT_DIR/lib/migrations.sh"
@@ -261,17 +262,113 @@ def cmd_resolutions(root):
             print(rel)
 
 
-def cmd_writes(plan_path, reset):
-    # What apply writes in the project. Under --reset (--force) kept and
-    # conflicting kit files are replaced too; project-owned files and unsafe
-    # entries are kept (passed as --keep).
-    actions = {"create", "update", "merge", "overwrite"}
-    if reset == "true":
-        actions |= {"kept", "conflict"}
-    for item in plan_files(plan_path):
-        if ((item.get("action") in actions or item.get("adds_import") is True)
-                and not (reset == "true" and item["path"] in USER_OWNED)):
-            print(item["path"])
+def candidate_files(root, rel):
+    folder, name = os.path.split(os.path.join(root, rel))
+    prefix = name + ".generated."
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if (entry.name.startswith(prefix) and STAMP_RE.fullmatch(entry.name[len(prefix):])
+                        and entry.is_file(follow_symlinks=False)):
+                    yield os.path.relpath(entry.path, root)
+    except FileNotFoundError:
+        return
+
+
+def git_writes(root, writes):
+    """Return tracked writes and dirty writes under the Git top level."""
+    import unicodedata
+
+    def git(directory, *args):
+        return subprocess.check_output(["git", "--literal-pathspecs", "-C", directory, *args],
+                                       env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+
+    top = os.fsdecode(git(root, "rev-parse", "--show-toplevel")[:-1])
+    if not os.path.isabs(top):
+        raise ValueError("missing Git top level")
+    top = os.path.realpath(top)
+    paths = set()
+    for rel in writes:
+        path = os.path.join(root, rel)
+        # A rename replaces the leaf itself (including a tracked leaf link).
+        # Only the parent is traversed to reach that directory entry.
+        dest = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+        if os.path.commonpath([top, dest]) == top:
+            paths.add(os.fsencode(os.path.relpath(dest, top)))
+    if not paths:
+        return "", ""
+    # A deleted destination has no spelling to recover from the filesystem.
+    def enabled(option):
+        try:
+            return git(top, "config", "--bool", "--get", option).strip() == b"true"
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 1:
+                raise
+            return False  # The key is unset.
+
+    fold = enabled("core.ignorecase")
+    precompose = enabled("core.precomposeunicode")
+
+    def key(name):
+        if not (fold or precompose):
+            return name
+        text = unicodedata.normalize("NFC", os.fsdecode(name))
+        return unicodedata.normalize("NFC", text.casefold()) if fold else text
+
+    wanted = {key(name) for name in paths}
+    if len(wanted) != len(paths):
+        raise ValueError("ambiguous write destinations")
+    tracked = {}
+    for name in git(top, "ls-files", "-z").split(b"\0"):
+        k = key(name)
+        if k in wanted and tracked.setdefault(k, name) != name:
+            raise ValueError("ambiguous Git destination: %r and %r" % (tracked[k], name))
+    # Status also lists staged deletions, including the old spelling of a
+    # case-only rename. Only conflicting names in the index are ambiguous.
+    status = git(top, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no")
+    dirty = sorted(row[3:] for row in status.split(b"\0") if row and key(row[3:]) in wanted)
+    def display(name):
+        return json.dumps(os.fsdecode(name))[1:-1]
+    why = "it writes %d tracked file(s), e.g. %s" % (len(tracked), display(min(tracked.values()))) if tracked else ""
+    return why, ", ".join(map(display, dirty[:5]))
+
+
+def cmd_writes(root, run_dir, check, take_all, reset, workflow, *requests):
+    stamp = os.path.basename(run_dir)
+    writes, drops = set(), set()
+    for request in requests:
+        kind, rel = request.split(":", 1)
+        (writes if kind == "write" else drops).add(rel)
+    if check == "plan":
+        with open(os.path.join(run_dir, "plan.json"), encoding="utf-8") as handle:
+            items = json.load(handle)["files"]
+        for item in items:
+            rel, action = item["path"], item["action"]
+            dest = os.path.join(root, rel)
+            if action in ("create", "update", "merge", "overwrite") or item.get("adds_import"):
+                writes.add(rel)
+            if action == "conflict" or (action == "unsafe" and reset != "true"):
+                writes.add(rel + ".generated." + stamp)
+            if action == "conflict" and take_all == "true" and rel not in USER_OWNED and not link_in(root, rel):
+                writes.add(rel)
+                drops.add(rel)
+            executable = ((rel.startswith("scripts/") and rel.endswith(".sh"))
+                          or rel in ("scripts/agent-tier.py", "scripts/githooks/pre-push", ".codex/codex-mode.sh"))
+            if (executable and action in ("kept", "unchanged") and not link_in(root, rel)
+                    and not os.stat(dest).st_mode & stat.S_IXUSR):
+                writes.add(rel)
+        seats = "docs/agent-configs/seats.json"
+        if workflow == "full" and not os.path.lexists(os.path.join(root, seats)):
+            writes.add(seats)
+    for rel in drops:
+        if not link_in(root, rel):
+            writes.update(candidate_files(root, rel))
+    for rel in list(writes):
+        if ".generated." not in rel and os.path.lexists(os.path.join(root, rel)):
+            backup = rel + ".bak." + stamp
+            if not os.path.lexists(os.path.join(root, backup)):
+                writes.add(backup)
+    print(*git_writes(root, writes), sep="\n")
 
 
 def cmd_unsafe(plan_path):
@@ -307,21 +404,23 @@ def cmd_save_entries(root, out, *rels):
         json.dump({rel: files[rel] for rel in rels if isinstance(files.get(rel), dict)}, handle, indent=2)
 
 
+def plan_actions(source):
+    if source.endswith(".json"):
+        return [(item.get("action"), item["path"]) for item in plan_files(source)]
+    return rows(source, 2)
+
+
 def cmd_conflicts(source):
     # Open conflicts of a plan JSON or an apply plan log, project-owned files excluded.
-    if source.endswith(".json"):
-        pairs = [(item.get("action"), item["path"]) for item in plan_files(source)]
-    else:
-        pairs = [tuple(row) for row in rows(source, 2)]
     seen = set()
-    for action, rel in pairs:
+    for action, rel in plan_actions(source):
         if action == "conflict" and rel not in seen and rel not in USER_OWNED and ".generated." not in rel:
             seen.add(rel)
             print(rel)
 
 
 def cmd_class(log, rel):
-    for action, path in rows(log, 2):
+    for action, path in plan_actions(log):
         if path == rel:
             print(action)
             return
@@ -438,15 +537,13 @@ def cmd_prune_runs(root, current, keep):
         shutil.rmtree(path, ignore_errors=True)
 
 
-def newest_candidate(root, rel):
-    folder, name = os.path.split(os.path.join(root, rel))
+def newest_candidate(root, rel, stamp):
     try:
-        names = os.listdir(folder)
+        found = sorted(candidate_files(root, rel))
     except OSError:
         return ""
-    found = sorted(n for n in names if n.startswith(name + ".generated.")
-                   and STAMP_RE.match(n[len(name) + len(".generated."):]))
-    return os.path.relpath(os.path.join(folder, found[-1]), root) if found else ""
+    current = rel + ".generated." + stamp
+    return current if current in found else found[-1] if found else ""
 
 
 def link_in(root, rel):
@@ -524,7 +621,7 @@ def cmd_report(run_dir):
         counts[action] = counts.get(action, 0) + 1
     conflicts = []
     for rel in sorted(r for r, a in classes.items() if a == "conflict"):
-        entry = {"path": rel, "candidate": newest_candidate(root, rel)}
+        entry = {"path": rel, "candidate": newest_candidate(root, rel, stamp)}
         if link_in(root, rel):
             entry["link"] = link_in(root, rel)
         conflicts.append(entry)
@@ -1087,8 +1184,7 @@ branch_is_protected() {
   local branch="$1"
   [ -n "$branch" ] || return 1
   case " $PROTECTED_BRANCHES " in *" $branch "*) return 0 ;; esac
-  # No grep -q: an early exit would fail the pipeline under pipefail.
-  remote_default_branches | grep -Fx -- "$branch" >/dev/null
+  [[ $'\n'"$REMOTE_DEFAULTS"$'\n' == *$'\n'"$branch"$'\n'* ]]
 }
 
 # The branch this run writes on: --branch, else the current one (empty when detached).
@@ -1263,6 +1359,11 @@ preflight() {
   if [ -n "$BRANCH" ] && [ "$PLAN_ONLY" = true ]; then
     printf -- '--plan does not switch branches; --branch %s is checked only\n' "$BRANCH" >>"$RUN_DIR/notes.txt"
   fi
+  # Enumerate separately from membership so an error cannot look like a
+  # non-match. The report uses the same snapshot as both preflight checks.
+  if ! REMOTE_DEFAULTS="$(remote_default_branches)"; then
+    refuse preflight "cannot enumerate remote default branches"
+  fi
   load_migration_meta
   gate_check request
   test_hook preflight
@@ -1292,43 +1393,40 @@ print_mode_line() {
 # uncommitted changes, or change tracked files or the index on a protected or
 # detached branch, is refused (a --plan records it and ends needs review).
 gate_check() {
-  local check="$1" writes=() tracked=() dirty="" why="" rel id status_out branch refusal="" hint=""
-  if [ "$check" = plan ]; then
-    while IFS= read -r rel; do
-      [ -n "$rel" ] && writes+=("$rel")
-    done < <(
-      py writes "$RUN_DIR/plan.json" "$RESET"
-      [ "$TAKE_ALL" = false ] || py conflicts "$RUN_DIR/plan.json"
-    )
-  else
-    for rel in ${TAKE_KIT[@]+"${TAKE_KIT[@]}"}; do
-      py user-filled "$TARGET" "$rel" || writes+=("$rel")
-    done
-  fi
-  if [ "${#writes[@]}" -gt 0 ]; then
-    while IFS= read -r rel; do
-      [ -n "$rel" ] && tracked+=("$rel")
-    done < <(gitp ls-files -- "${writes[@]}" 2>/dev/null || true)
-  fi
-  [ "${#tracked[@]}" -eq 0 ] || why="it writes ${#tracked[@]} tracked file(s), e.g. ${tracked[0]}"
+  local check="$1" requests=() dirty why rel id branch refusal="" hint="" result extra=""
+  local lock=docs/agent-configs/agent-bootstrap.lock.json
   if [ "$check" = request ]; then
+    for rel in ${TAKE_KIT[@]+"${TAKE_KIT[@]}"}; do
+      py user-filled "$TARGET" "$rel" || requests+=("write:$rel")
+    done
+    for rel in ${TAKE_KIT[@]+"${TAKE_KIT[@]}"} ${KEEP_LOCAL[@]+"${KEEP_LOCAL[@]}"} ${RESOLVED[@]+"${RESOLVED[@]}"}; do
+      requests+=("drop:$rel")
+    done
     if [ "$IGNORE_TARGET" = gitignore ] && ! grep -Fq '# >>> multi-agent bootstrap local state >>>' "$TARGET/.gitignore" 2>/dev/null; then
-      why="${why:+$why; }--ignore-target gitignore writes .gitignore"
-      gitignore_tracked && tracked+=(.gitignore)
+      extra="--ignore-target gitignore writes .gitignore"
+      requests+=(write:.gitignore)
     fi
     for id in ${ACCEPT[@]+"${ACCEPT[@]}"}; do
       if decision_needs_branch "$id"; then
-        why="${why:+$why; }--accept $id changes tracked files or the index"
-        case "$id" in *-ignore-block-to-exclude) tracked+=(.gitignore) ;; esac
+        extra="${extra:+$extra; }--accept $id changes tracked files or the index"
+        case "$id" in *-ignore-block-to-exclude) requests+=(write:.gitignore) ;; esac
       fi
     done
   fi
-  if [ "${#tracked[@]}" -gt 0 ]; then
-    status_out="$(gitp status --porcelain --untracked-files=no -- "${tracked[@]}" 2>/dev/null || true)"
-    [ -z "$status_out" ] || dirty="$(head -n 5 <<<"$status_out" | cut -c4- | paste -sd, - | sed 's/,/, /g')"
+  if ! result="$(py writes "$TARGET" "$RUN_DIR" "$check" "$TAKE_ALL" "$RESET" "$WORKFLOW" ${requests[@]+"${requests[@]}"} 2>>"$RUN_DIR/preflight.log")"; then
+    refuse preflight "cannot check Git destinations (see ${RUN_DIR#"$TARGET"/}/preflight.log)"
   fi
+  why="${result%%$'\n'*}"
+  dirty=""
+  [[ "$result" != *$'\n'* ]] || dirty="${result#*$'\n'}"
+  if [ -n "$extra" ]; then why="${why:+$why; }$extra"; fi
   branch="$(write_branch)"
-  if [ -n "$dirty" ]; then
+  # Behind a linked folder only a missing lock can be written. A conflict
+  # would otherwise stop the generator after it changed other files.
+  if [ "$check" = plan ] && path_has_link "${lock%/*}" &&
+    [[ ! "$(py class "$RUN_DIR/plan.json" "$lock")" =~ ^(create|unchanged|pinned)$ ]]; then
+    refusal="cannot update $lock through a linked folder; restore a regular folder and retry"
+  elif [ -n "$dirty" ]; then
     refusal="tracked files this run would write have uncommitted changes: $dirty; commit or stash them first"
   elif [ -n "$why" ] && [ -z "$branch" ]; then
     refusal="HEAD is detached and this run would change tracked files or the index ($why); rerun with --branch feature/<name>"
@@ -1424,11 +1522,16 @@ stage() {
   for rel in ${KEEPS[@]+"${KEEPS[@]}"}; do
     gen_args+=(--keep "$rel")
   done
-  if ! AGENT_BOOTSTRAP_PLAN_FORCED="$RESET" bash "$GENERATOR" "${gen_args[@]}" >"$RUN_DIR/plan.json" 2>"$RUN_DIR/stage.log"; then
+  if [ "$RESET" = true ]; then
+    for rel in $USER_OWNED_RELS; do
+      if [ -e "$TARGET/$rel" ]; then gen_args+=(--keep "$rel"); fi
+    done
+  fi
+  if ! AGENT_BOOTSTRAP_STAMP="$STAMP" AGENT_BOOTSTRAP_PLAN_FORCED="$RESET" bash "$GENERATOR" "${gen_args[@]}" >"$RUN_DIR/plan.json" 2>"$RUN_DIR/stage.log"; then
     fail_phase stage "the upgrade plan failed (see ${RUN_DIR#"$TARGET"/}/stage.log)"
   fi
   if [ "$RESET" = true ]; then
-    # --force must never replace a link or an unsafe entry (A5).
+    # Reset preserves unsafe entries, including dangling links.
     while IFS= read -r rel; do
       [ -n "$rel" ] && KEEPS+=("$rel")
     done < <(py unsafe "$RUN_DIR/plan.json")
@@ -1448,9 +1551,10 @@ kit_source() {
 
 newest_candidate() {
   local file best="" suffix
+  path_has_link "$1" && return 1
   for file in "$TARGET/$1".generated.*; do
     { [ -f "$file" ] && [ ! -L "$file" ]; } || continue
-    suffix="${file##*.generated.}"
+    suffix="${file#"$TARGET/$1.generated."}"
     [[ "$suffix" =~ $STAMP_RE ]] || continue
     if [ -z "$best" ] || [[ "$file" > "$best" ]]; then
       best="$file"
@@ -1459,16 +1563,18 @@ newest_candidate() {
   printf '%s' "$best"
 }
 
-# drop_candidates PATH [KEEP_STAMP]: moves the candidates of PATH (except the
-# one of KEEP_STAMP) out of the project into the run directory.
+# Archive the stamped candidates after a successful resolution.
 drop_candidates() {
   local file dest
+  if path_has_link "$1"; then fail_phase apply "refusing candidate removal through a link: $1"; fi
   for file in "$TARGET/$1".generated.*; do
     { [ -f "$file" ] && [ ! -L "$file" ]; } || continue
-    [[ "${file##*.generated.}" =~ $STAMP_RE ]] || continue # never x.generated.example
-    [ -z "${2:-}" ] || [ "$file" != "$TARGET/$1.generated.$2" ] || continue
+    [[ "${file#"$TARGET/$1.generated."}" =~ $STAMP_RE ]] || continue
     dest="$RUN_DIR/dropped-candidates/${file#"$TARGET"/}"
     mkdir -p "$(dirname "$dest")"
+    if path_has_link "${file#"$TARGET"/}" || [ ! -f "$file" ] || [ -e "$dest" ] || [ -L "$dest" ]; then
+      fail_phase apply "unsafe candidate removal: ${file#"$TARGET"/}"
+    fi
     mv "$file" "$dest"
   done
 }
@@ -1494,7 +1600,7 @@ record_baseline() { # rel source
 # --take-kit: promote this run's kit output (the candidate of this stamp, or
 # the generator's staged output for a file without one) in one guarded call.
 take_kit_step() {
-  local rel cand new copied list=() only=()
+  local rel cand new action list=() only=()
   : >"$RUN_DIR/take-kit.tsv"
   if [ "$TAKE_ALL" = true ]; then
     while IFS= read -r rel; do
@@ -1512,40 +1618,50 @@ take_kit_step() {
   for rel in ${list[@]+"${list[@]}"}; do
     cand="$TARGET/$rel.generated.$STAMP"
     new="$RUN_DIR/apply-plan.tsv.new/$rel"
-    copied=no
+    if path_has_link "$rel" || { [ -e "$TARGET/$rel" ] && [ ! -f "$TARGET/$rel" ]; }; then
+      fail_phase apply "unsafe promotion destination: $rel"
+    fi
     if py user-filled "$TARGET" "$rel"; then
       printf -- '--take-kit %s: a filled project-owned file is never replaced by the kit; nothing to take\n' \
         "$rel" >>"$RUN_DIR/notes.txt"
       drop_candidates "$rel"
       continue
     fi
-    if [ ! -f "$cand" ]; then
+    action="$(py class "$RUN_DIR/apply-plan.tsv" "$rel")"
+    if [ "$action" = conflict ]; then
+      if [ ! -f "$cand" ] || [ -L "$cand" ] || ! cmp -s "$cand" "$new"; then
+        fail_phase apply "missing or unsafe candidate: ${cand#"$TARGET"/}"
+      fi
+    else
       if [ -f "$new" ] && [ -f "$TARGET/$rel" ] && ! cmp -s "$new" "$TARGET/$rel"; then
-        cp "$new" "$cand"
-        copied=yes
+        if [ -e "$cand" ] || [ -L "$cand" ] || path_has_link "$rel" ||
+          ! python3 -I -S -c 'import shutil, sys
+with open(sys.argv[1], "rb") as src, open(sys.argv[2], "xb") as dst:
+    shutil.copyfileobj(src, dst)' "$new" "$cand"; then
+          fail_phase apply "refusing unsafe or existing candidate: ${cand#"$TARGET"/}"
+        fi
       else
         printf -- '--take-kit %s: the file already matches the kit output (or the kit does not write it); nothing to take\n' \
           "$rel" >>"$RUN_DIR/notes.txt"
         continue
       fi
     fi
-    drop_candidates "$rel" "$STAMP"
     only+=(--only "$rel")
-    printf '%s\t%s\t%s\n' "$rel" "$cand" "$copied" >>"$RUN_DIR/take-kit.tsv"
+    printf '%s\t%s\n' "$rel" "$cand" >>"$RUN_DIR/take-kit.tsv"
   done
   [ "${#only[@]}" -gt 0 ] || return 0
-  if ! AGENT_BOOTSTRAP_STAMP="$STAMP" bash "$GENERATOR" --target "$TARGET" --apply-candidates "${only[@]}" \
+  if ! AGENT_BOOTSTRAP_TAKE_STAMP="$STAMP" AGENT_BOOTSTRAP_STAMP="$STAMP" bash "$GENERATOR" --target "$TARGET" --apply-candidates "${only[@]}" \
     >>"$RUN_DIR/apply.log" 2>&1; then
     fail_phase apply "--take-kit failed (see ${RUN_DIR#"$TARGET"/}/apply.log)"
   fi
-  while IFS=$'\t' read -r rel cand copied; do
+  while IFS=$'\t' read -r rel cand; do
     [ -n "$rel" ] || continue
-    if [ -e "$cand" ]; then
-      [ "$copied" != yes ] || rm -f "$cand" # never leave a candidate this run made up
-      printf -- '--take-kit %s: the generator did not replace it (see %s)\n' "$rel" "${RUN_DIR#"$TARGET"/}/apply.log" >>"$RUN_DIR/notes.txt"
-    else
-      printf '%s\n' "$rel" >>"$RUN_DIR/taken.txt"
+    if [ -e "$cand" ] || [ -L "$cand" ] || path_has_link "$rel" ||
+      ! cmp -s "$TARGET/$rel" "$RUN_DIR/apply-plan.tsv.new/$rel"; then
+      fail_phase apply "--take-kit $rel: the generator did not replace it (see ${RUN_DIR#"$TARGET"/}/apply.log)"
     fi
+    drop_candidates "$rel"
+    printf '%s\n' "$rel" >>"$RUN_DIR/taken.txt"
   done <"$RUN_DIR/take-kit.tsv"
 }
 
@@ -1611,6 +1727,9 @@ apply_phase() {
   i=0
   while [ "$i" -lt "${#RESOLVED[@]}" ]; do
     rel="${RESOLVED[$i]}"
+    if path_has_link "$rel" || [ ! -f "$TARGET/$rel" ]; then
+      fail_phase apply "refusing unsafe resolution: $rel"
+    fi
     reason="${REASONS[$i]}"
     i=$((i + 1))
     # The kit output of this run (staged by the generator), else its candidate.

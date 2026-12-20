@@ -275,6 +275,222 @@ for bad in '{"schema":"harness-kit-run-report/v1","extra":1}' '{"schema":"other"
   fi
 done
 
+# A-1, A-4, A-6. Project settings without a baseline normally merge. When
+# the folder is a tracked link, only a review candidate may be written.
+settings=.claude/settings.json
+for setup in previous fresh; do
+  project="$TMP_ROOT/settings-$setup"
+  new_repo "$project"
+  if [[ "$setup" == previous ]]; then
+    old_install "$project"
+  fi
+  mkdir -p "$project/.claude" "$project/config"
+  printf '{"permissions":{"allow":["Bash(ls)"]}}\n' > "$project/$settings"
+  rm -f "$project/.tools/agent-state/harness-baseline/files/$settings"
+  if [[ "$setup" == previous ]]; then
+    regular="$TMP_ROOT/settings-regular"
+    cp -a "$project" "$regular"
+    git -C "$regular" add -f "$settings"
+    git_c "$regular" commit -qm "tracked regular settings"
+    hk "$regular" --skip-verify
+    refused "A-1 regular settings" "main is protected"
+    hk "$regular" --skip-verify --take-kit "$settings"
+    refused "A-6 regular settings" "main is protected"
+    git -C "$regular" diff --exit-code -- "$settings" || fail "regular settings changed"
+    printf 'older candidate\n' > "$project/$settings.generated.29991231-235959"
+  fi
+  mv "$project/.claude" "$project/config/claude"
+  ln -s config/claude "$project/.claude"
+  git -C "$project" add -f .claude config/claude/settings.json
+  git_c "$project" commit -qm "tracked linked settings"
+  hk "$project" --skip-verify --take-kit "$settings"
+  [[ "$RC" -eq 2 ]] || fail "A-6 explicit linked promotion: $RC"
+  hk "$project" --skip-verify
+  expect 3 "$setup linked settings"
+  git -C "$project" diff --exit-code -- .claude config/claude/settings.json || fail "$setup changed tracked settings"
+  cand="$(jget "$REPORT" 'next(c["candidate"] for c in d["files"]["conflicts"] if c.get("link") == ".claude" and c["path"] == ".claude/settings.json")')"
+  [[ -f "$project/$cand" && "$cand" == "$settings.generated.$(jget "$REPORT" 'd["stamp"]')" ]] ||
+    fail "$setup did not report this run's logical candidate"
+  [[ ! -e "$project/.tools/agent-state/harness-baseline/files/$settings" ]] || fail "$setup recorded a conflict baseline"
+done
+for action in take reset; do
+  if [[ "$action" == take ]]; then
+    hk "$project" --skip-verify --take-kit all
+  else
+    hk "$project" --skip-verify --reset
+  fi
+  expect 3 "A-6 $action skips linked originals"
+  git -C "$project" diff --exit-code -- config/claude/settings.json || fail "$action changed linked settings"
+  [[ -f "$project/$settings.generated.$(jget "$REPORT" 'd["stamp"]')" ]] || fail "$action lost linked candidate"
+done
+
+# The physical write is a missing file, tracked under a different name.
+# Staged deletions are absent from the index. A subproject and literal path
+# characters exercise both the repository prefix and Git's quoted output.
+repo="$TMP_ROOT/nested"
+new_repo "$repo"
+prefix="sub [1]"
+sub="$repo/$prefix"
+mkdir -p "$sub/config/settings"
+ln -s config/settings "$sub/.claude"
+printf 'tracked\n' > "$sub/$settings"
+git -C "$repo" add -f "$prefix/.claude" "$prefix/config/settings/settings.json"
+git_c "$repo" commit -qm "track physical settings"
+rm "$sub/$settings"
+hk "$sub" --skip-verify
+refused "physical deletion on main" "uncommitted changes"
+[[ ! -e "$sub/$settings" ]] || fail "restored tracked file through a link"
+git -C "$repo" checkout -qb feature/nested
+git -C "$repo" add -u
+hk "$sub" --skip-verify
+refused "staged physical deletion" "uncommitted changes"
+[[ ! -e "$sub/$settings" ]] || fail "restored staged deletion"
+git -C "$repo" restore --staged --worktree -- "$prefix/config/settings/settings.json"
+printf 'project rules\n' > "$sub/CLAUDE.md"
+git -C "$repo" add -f "$prefix/CLAUDE.md"
+git_c "$repo" commit -qm "tracked sibling"
+printf 'local edits\n' >> "$sub/CLAUDE.md"
+hk "$sub" --skip-verify
+refused "dirty sibling beside linked writes" "uncommitted changes"
+git -C "$repo" restore -- "$prefix/CLAUDE.md"
+git -C "$repo" checkout -q --detach
+hk "$sub" --skip-verify
+refused "detached mixed writes" "HEAD is detached"
+git -C "$repo" diff --exit-code || fail "mixed batch wrote tracked files"
+
+# A resolution removes candidates. A tracked candidate counts even if the
+# original itself will be left alone.
+drop="$TMP_ROOT/drop"
+new_repo "$drop"
+printf 'local\n' > "$drop/AGENTS.md"
+prior=AGENTS.md.generated.20990201-000000
+printf 'candidate\n' > "$drop/$prior"
+git -C "$drop" add -f "$prior"
+git_c "$drop" commit -qm "tracked candidate"
+hk "$drop" --skip-verify --resolved AGENTS.md
+refused "tracked candidate removal" "main is protected"
+[[ -f "$drop/$prior" ]] || fail "removed a tracked candidate"
+
+# A failed config, index or status query must not turn tracked writes into an
+# empty set. The explicit request is checked before generation.
+git_bin="$TMP_ROOT/git-error"
+mkdir "$git_bin"
+cat > "$git_bin/git" <<EOF
+#!/bin/sh
+case " \$* " in *" \$FAILED_QUERY "*) exit 5 ;; esac
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$git_bin/git"
+for query in ls-files status core.ignorecase core.precomposeunicode; do
+  FAILED_QUERY="$query" PATH="$git_bin:$PATH" hk "$regular" --skip-verify --take-kit "$settings"
+  refused "failed $query" "cannot check Git destinations"
+done
+
+# Failure to enumerate remote defaults cannot authorize a tracked write.
+remote="$TMP_ROOT/default-query"
+new_repo "$remote"
+git -C "$remote" checkout -qb stable
+printf 'project\n' >"$remote/AGENTS.md"
+git -C "$remote" add AGENTS.md
+git_c "$remote" commit -qm "tracked rules"
+git -C "$remote" update-ref refs/remotes/upstream/stable HEAD
+git -C "$remote" symbolic-ref refs/remotes/upstream/HEAD refs/remotes/upstream/stable
+FAILED_QUERY=for-each-ref PATH="$git_bin:$PATH" hk "$remote" --skip-verify --take-kit AGENTS.md
+refused "failed default lookup" "remote default"
+git -C "$remote" diff --exit-code || fail "failed lookup allowed a tracked write"
+
+# Match index and status spellings even on a case-sensitive test volume.
+fold="$TMP_ROOT/case-fold"
+new_repo "$fold"
+git -C "$fold" config core.ignorecase true
+printf 'project\n' >"$fold/Agents.md"
+git -C "$fold" add Agents.md
+git_c "$fold" commit -qm "mixed case rules"
+hk "$fold" --skip-verify --take-kit AGENTS.md
+refused "mixed case tracked destination" "main is protected"
+git -C "$fold" checkout -qb feature/casing
+rm "$fold/Agents.md"
+for state in unstaged staged; do
+  [[ "$state" != staged ]] || git -C "$fold" add -u
+  hk "$fold" --skip-verify --take-kit AGENTS.md
+  refused "$state mixed case deletion" "uncommitted changes: Agents.md"
+  [[ ! -e "$fold/AGENTS.md" ]] || fail "restored $state deletion"
+done
+git -C "$fold" restore --staged --worktree -- Agents.md
+git -C "$fold" mv Agents.md AGENTS.md
+hk "$fold" --skip-verify --take-kit AGENTS.md
+refused "staged case-only rename" "tracked files this run would write have uncommitted changes"
+if grep -q 'Traceback' "${REPORT%/*}/preflight.log"; then fail "case-only rename raised a traceback"; fi
+git -C "$fold" mv AGENTS.md Agents.md
+blob="$(git -C "$fold" rev-parse HEAD:Agents.md)"
+git -C "$fold" -c core.ignorecase=false update-index --add --cacheinfo "100644,$blob,AGENTS.md"
+hk "$fold" --skip-verify --take-kit AGENTS.md
+refused "ambiguous case match" "cannot check Git destinations"
+grep -qi 'ambiguous' "${REPORT%/*}/preflight.log" || fail "missing ambiguity diagnostic"
+
+# Older Git rejects --default. An unset key exits 1, so only the exact
+# spelling matches the staged addition even with both names in the index.
+git -C "$fold" config --unset core.ignorecase
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null FAILED_QUERY=--default PATH="$git_bin:$PATH" \
+  hk "$fold" --skip-verify --take-kit AGENTS.md
+refused "unset core.ignorecase without --default" "uncommitted changes: AGENTS.md"
+
+# Git records Café composed. Keep the decomposed link target resolvable
+# even on a filesystem where the two directory names are distinct.
+unicode="$TMP_ROOT/unicode"
+new_repo "$unicode"
+composed=$'config/Caf\303\251'
+decomposed=$'config/Cafe\314\201'
+mkdir -p "$unicode/$composed" "$unicode/$decomposed"
+ln -s "$decomposed" "$unicode/${settings%/*}"
+printf 'tracked\n' >"$unicode/$composed/settings.json"
+git -C "$unicode" config core.precomposeunicode true
+git -C "$unicode" config core.ignorecase true
+git -C "$unicode" add -f "${settings%/*}" "$composed/settings.json"
+git_c "$unicode" commit -qm "composed settings path"
+grep -Fxq "$composed/settings.json" < <(git -C "$unicode" ls-files -z | tr '\0' '\n') ||
+  fail "fixture: Git did not record the composed spelling"
+rm "$unicode/$composed/settings.json"
+for state in unstaged staged; do
+  [[ "$state" != staged ]] || git -C "$unicode" add -u
+  hk "$unicode" --skip-verify
+  refused "$state Unicode deletion" "uncommitted changes"
+  [[ ! -e "$unicode/$settings" ]] || fail "restored $state Unicode deletion"
+done
+for key in core.ignorecase core.precomposeunicode; do
+  git -C "$unicode" config "$key" false
+  hk "$unicode" --skip-verify
+  refused "Unicode deletion with $key off" "uncommitted changes"
+  git -C "$unicode" config "$key" true
+done
+git -C "$unicode" config core.ignorecase false
+git -C "$unicode" config core.precomposeunicode false
+hk "$unicode" --plan
+expect 0 "byte-exact Git names do not match a different normalization"
+
+# Two equivalent names in the index are ambiguous even without case folding.
+blob="$(git -C "$unicode" rev-parse "HEAD:$composed/settings.json")"
+for folder in "$composed" "$decomposed"; do
+  git -C "$unicode" update-index --add --cacheinfo "100644,$blob,$folder/settings.json"
+done
+git -C "$unicode" config core.precomposeunicode true
+hk "$unicode" --skip-verify
+refused "ambiguous Unicode match" "cannot check Git destinations"
+grep -q 'ambiguous Git destination' "${REPORT%/*}/preflight.log" || fail "missing Unicode ambiguity diagnostic"
+
+# A tracked owner-executable script must not gain group or other access.
+private="$TMP_ROOT/private-mode"
+new_repo "$private"
+bash "$BOOTSTRAP" --target "$private" --workflow full >/dev/null
+hook=scripts/agent-hook.sh
+chmod 700 "$private/$hook"
+git -C "$private" add -f "$hook"
+git_c "$private" commit -qm "private hook"
+hk "$private" --skip-verify
+expect 0 "unchanged private executable"
+python3 -I -c 'import os,stat,sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o700' "$private/$hook" ||
+  fail "unchanged executable permissions widened"
+
 # 1 install on a new repository on main.
 c1="$TMP_ROOT/c1"
 new_repo "$c1"
