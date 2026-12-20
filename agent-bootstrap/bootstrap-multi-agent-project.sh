@@ -13,7 +13,7 @@ if [[ -n "${AGENT_BOOTSTRAP_STAMP:-}" ]]; then
   fi
   STAMP="$AGENT_BOOTSTRAP_STAMP"
 fi
-AGENT_BOOTSTRAP_VERSION="2026.12.15.1"
+AGENT_BOOTSTRAP_VERSION="2026.12.20.1"
 AGENT_BOOTSTRAP_CHANNEL="stable"
 WORKFLOW_PRESET="infra"
 IGNORE_TARGET=""
@@ -785,6 +785,26 @@ MODULES=()
 VERIFY_COMMANDS=()
 WARNINGS=()
 
+# Look beside the managed names. A physical find loses the logical name
+# below a linked folder and can mistake a second alias for another file.
+managed_side_files() {
+  local rel kind file physical seen=$'\n'
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    for kind in "$@"; do
+      for file in "$TARGET_DIR/$rel.$kind".*; do
+        [[ "${file#"$TARGET_DIR/$rel.$kind."}" =~ ^[0-9]{8}-?[0-9]{6}$ ]] || continue
+        [[ ! -L "$file" ]] || continue
+        bootstrap_existing_file_is_eligible "$file" || continue
+        physical="$(cd "${file%/*}" && pwd -P)/${file##*/}"
+        [[ "$seen" != *$'\n'"$physical"$'\n'* ]] || continue
+        seen+="$physical"$'\n'
+        printf '%s\n' "$file"
+      done
+    done
+  done
+}
+
 pending_generated_candidate_count() (
   local candidate_list allowed_list candidate base rel_base count
   candidate_list="$(mktemp)"
@@ -795,7 +815,7 @@ pending_generated_candidate_count() (
     printf 'unknown'
     return 0
   fi
-  bootstrap_find_pruned "$TARGET_DIR" -type f -name '*.generated.*' -print 2>/dev/null > "$candidate_list"
+  managed_side_files generated < "$allowed_list" > "$candidate_list"
   while IFS= read -r candidate; do
     [[ -n "$candidate" ]] || continue
     base="${candidate%.generated.*}"
@@ -1095,7 +1115,7 @@ staging_seed_candidates() {
     while IFS= read -r relpath; do
       [[ -n "$relpath" ]] || continue
       for candidate in "$TARGET_DIR/$relpath".generated.*; do
-        bootstrap_entry_exists "$candidate" || continue
+        [[ -f "$candidate" && ! -L "$candidate" ]] || continue
         printf '%s\n' "${candidate#"$TARGET_DIR"/}"
       done
     done <<< "$inventory"
@@ -1328,9 +1348,15 @@ candidate_base_has_local_edits() {
   ! cmp -s "$base" "$(harness_baseline_file "$rel")"
 }
 
+candidate_promotion_is_safe() {
+  ! harness_path_is_link "$1" && ! harness_path_is_link "$2" &&
+    bootstrap_existing_file_is_eligible "$1" && bootstrap_write_parent_is_eligible "$2" &&
+    { ! bootstrap_entry_exists "$2" || bootstrap_existing_file_is_eligible "$2"; }
+}
+
 apply_generated_candidates() (
   local candidate_list applied_list allowed_list candidate base rel_candidate rel_base applied_any skipped target_parent
-  local kept_bases=$'\n'
+  local kept_bases=$'\n' unsafe=0
   candidate_list="$(mktemp)"
   applied_list="$(mktemp)"
   allowed_list="$(mktemp)"
@@ -1338,8 +1364,7 @@ apply_generated_candidates() (
   skipped=0
   trap 'rm -f "$candidate_list" "$applied_list" "$allowed_list"' EXIT HUP INT TERM
   generated_file_allowlist > "$allowed_list"
-  bootstrap_find_pruned "$TARGET_DIR" -type f -name '*.generated.*' -print 2>/dev/null |
-    sort -r > "$candidate_list"
+  managed_side_files generated < "$allowed_list" | sort -r > "$candidate_list"
 
   if [[ ! -s "$candidate_list" ]]; then
     rm -f "$candidate_list" "$applied_list"
@@ -1358,6 +1383,16 @@ apply_generated_candidates() (
     if [[ -n "$APPLY_ONLY" ]] && ! grep -Fxq -- "$rel_base" <<<"$APPLY_ONLY"; then
       continue
     fi
+    # The one-shot runner promotes only its own output. It archives older
+    # candidates after the promotion succeeds.
+    if [[ -n "${AGENT_BOOTSTRAP_TAKE_STAMP:-}" && "$candidate" != "$base.generated.$AGENT_BOOTSTRAP_TAKE_STAMP" ]]; then
+      continue
+    fi
+    if ! candidate_promotion_is_safe "$candidate" "$base"; then
+      unsafe=$((unsafe + 1))
+      printf 'Skipped unsafe generated candidate %s -> %s\n' "$rel_candidate" "$rel_base"
+      continue
+    fi
     if bootstrap_user_owned_file_is_filled "$base"; then
       printf 'Skipped user-owned generated candidate %s -> %s\n' "$rel_candidate" "$rel_base"
       continue
@@ -1370,11 +1405,6 @@ apply_generated_candidates() (
       continue
     fi
     target_parent="$(dirname "$base")"
-    bootstrap_write_parent_is_eligible "$base" || {
-      printf 'ERROR: refusing candidate promotion outside eligible parent: %s\n' "$(bootstrap_path_diagnostic "$target_parent")" >&2
-      skipped=$((skipped + 1))
-      continue
-    }
     if [[ ! -w "$target_parent" ]]; then
       printf '  skipped (read-only): %s -> %s\n' "$rel_candidate" "$rel_base"
       skipped=$((skipped + 1))
@@ -1385,6 +1415,7 @@ apply_generated_candidates() (
       if [[ "$DRY_RUN" == "true" ]]; then
         printf 'DRY-RUN remove older generated candidate %s\n' "$rel_candidate"
       else
+        candidate_promotion_is_safe "$candidate" "$base" || fail "unsafe candidate: $rel_candidate"
         rm -f "$candidate"
         printf 'Removed older generated candidate %s\n' "$rel_candidate"
       fi
@@ -1403,7 +1434,7 @@ apply_generated_candidates() (
       else
         harness_journal_add create "$rel_base"
       fi
-      mkdir -p "$(dirname "$base")"
+      candidate_promotion_is_safe "$candidate" "$base" || fail "unsafe candidate: $rel_candidate"
       mv "$candidate" "$base"
       harness_baseline_record "$(harness_baseline_relpath "$base" || true)" "$base"
       printf 'Applied generated candidate %s -> %s\n' "$rel_candidate" "$rel_base"
@@ -1411,7 +1442,9 @@ apply_generated_candidates() (
     printf '%s\n' "$base" >> "$applied_list"
   done < "$candidate_list"
 
-  if [[ "$applied_any" != "true" && "$skipped" -eq 0 && "$kept_bases" == $'\n' ]]; then
+  if [[ "$unsafe" -gt 0 ]]; then
+    printf 'Skipped %s unsafe generated candidate(s).\n' "$unsafe"
+  elif [[ "$applied_any" != "true" && "$skipped" -eq 0 && "$kept_bases" == $'\n' ]]; then
     printf 'No generated candidates to apply.\n'
   fi
   while IFS= read -r rel_base; do
@@ -1447,6 +1480,8 @@ cleanup_backups() {
         ;;
     esac
     [[ "$should_remove" == "true" ]] || continue
+    harness_path_is_link "$f" && continue
+    bootstrap_existing_file_is_eligible "$f" || continue
     if [[ "$DRY_RUN" == "true" ]]; then
       printf 'DRY-RUN remove %s\n' "$relpath"
       removed=$((removed + 1))
@@ -1458,7 +1493,7 @@ cleanup_backups() {
         printf 'warn: could not remove %s\n' "$relpath" >&2
       fi
     fi
-  done < <(bootstrap_find_pruned "$TARGET_DIR" -type f \( -name '*.bak.*' -o -name '*.generated.*' \) -print 2>/dev/null)
+  done < <(managed_side_files generated bak < "$allowed_list")
   if [[ "$removed" -eq 0 ]]; then
     printf 'No harness-stamped .bak.* or .generated.* leftovers to clean.\n'
   else
@@ -1479,6 +1514,9 @@ print_upgrade_plan_json() (
   baseline="$TARGET_DIR/$HARNESS_BASELINE_DIR/files"
   : > "$plan_log"
   set -- "$BOOTSTRAP_SCRIPT_PATH" --target "$tmp_target" --project-name "$PROJECT_NAME" --workflow "$WORKFLOW_PRESET" --no-backup
+  if [[ "${AGENT_BOOTSTRAP_PLAN_FORCED:-}" == true || "$FORCE" == true ]]; then
+    set -- "$@" --force
+  fi
   while IFS= read -r arg; do
     [[ -n "$arg" ]] || continue
     set -- "$@" "$arg"
@@ -1498,14 +1536,18 @@ import sys
 target, plan_log, bundle, installed, workflow, baseline, baseline_dir = sys.argv[1:8]
 
 
-def digest(path, root=None):
-    """sha256 of a regular file, or None; under root no component may be a link."""
-    if root is not None:
-        current = root
-        for part in os.path.relpath(path, root).split(os.sep):
-            current = os.path.join(current, part)
-            if part in ("", ".", "..") or os.path.islink(current):
-                return None
+def linked(path):
+    current = target
+    for part in os.path.relpath(path, target).split(os.sep):
+        current = os.path.join(current, part)
+        if part in ("", ".", "..") or os.path.islink(current):
+            return True
+    return False
+
+
+def digest(path, project=False):
+    if project and linked(path):
+        return None
     if os.path.islink(path) or not os.path.isfile(path):
         return None
     with open(path, "rb") as handle:
@@ -1523,14 +1565,9 @@ with open(plan_log, encoding="utf-8") as handle:
             imports.add(rel)
             continue
         actions.setdefault(rel, action)
-# The staged copy resolves links; the real run never writes a linked file
-# (a candidate goes beside it) and never adds the import to one. The lock is
-# machine state its writer replaces, so its write stays visible.
-for rel in list(actions):
-    if rel != "docs/agent-configs/agent-bootstrap.lock.json" and os.path.islink(os.path.join(target, rel)):
-        imports.discard(rel)
-        if actions[rel] in ("update", "merge"):
-            actions[rel] = "conflict"
+# Link decisions already contributed to the staged lock. Never reclassify
+# them after generation.
+imports = {rel for rel in imports if not linked(os.path.join(target, rel))}
 # The @AGENTS.md line added to a CLAUDE.md is a merge; beside a candidate
 # (a conflict) the file is still written, so the item says so.
 for rel in imports:
@@ -1543,8 +1580,8 @@ for rel in sorted(actions):
     if action == "create" and (os.path.lexists(real)):
         action = "unsafe"
     entry = {"path": rel, "action": action,
-                  "baseline_sha256": digest(os.path.join(baseline_dir, rel), target),
-                  "local_sha256": digest(real, target),
+                  "baseline_sha256": digest(os.path.join(baseline_dir, rel), project=True),
+                  "local_sha256": digest(real, project=True),
                   "new_sha256": digest(os.path.join(plan_log + ".new", rel))}
     if rel in imports:
         entry["adds_import"] = True
@@ -1797,10 +1834,15 @@ main() {
   log "Detected stacks: ${TECH_STACKS[*]}"
   log "Detected modules: ${MODULES[*]}"
 
+  # A later write can fail after earlier files have already changed. Seal
+  # their post-images for rollback even on the generator's error path.
+  trap 'if [[ $? -ne 0 ]]; then harness_journal_finalize; fi' EXIT
   if [[ "$REFRESH_LOCK" == "true" ]]; then
     write_agent_bootstrap_lock
     harness_journal_finalize
-    log "Refreshed docs/agent-configs/agent-bootstrap.lock.json."
+    if [[ -n "$LAST_WRITE_ACTION" ]]; then
+      log "Refreshed docs/agent-configs/agent-bootstrap.lock.json."
+    fi
     exit 0
   fi
 
@@ -1817,7 +1859,6 @@ main() {
   else
     write_infra_agent_docs
   fi
-  write_agent_bootstrap_lock
   write_template_catalog
   write_skill_mobile_optimization
   write_recovery_runbook
@@ -1843,6 +1884,8 @@ main() {
     write_infra_tool_entrypoints
   fi
   ensure_claude_import
+  # Include candidates from every writer in the installed apply state.
+  write_agent_bootstrap_lock
   write_ignore_block
   harness_journal_finalize
 

@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026.12.20.1 — Upgrade safety, late Stop, stale packet repair and usage report
+
+- Upgrades and installs never write through a linked folder. When a kit
+  file sits under a link (for example `.claude` linking to
+  `config/claude`), the kit keeps the file as it is and puts its version in
+  a `.generated.` candidate beside it, as it already did for a linked file.
+  Forced writes, the lock refresh, executable modes and candidate promotion
+  follow the same rule, and preview and apply decide alike. The Git check
+  looks a write up under the path Git tracks, matches names the way Git
+  does (case and Unicode forms when Git ignores them) and stops on a Git
+  error, so a tracked file behind a link on a protected branch is refused.
+- Claude Code and Codex: a late Stop or StopFailure without a turn ID no
+  longer ends a newer turn (after `REPLACE:`) when it cannot show that the
+  turn it saw is still the current one. It keeps the turn and warns.
+- A task created before the repository's first commit can follow its work
+  branch: pre-final and `tier show` print the "run tier set" hint, and
+  `tier set` on that branch moves the task, keeping every other field and
+  `state.json` as they are. The move alone does not confirm the tier:
+  review notes and the request to confirm after a higher suggestion stay.
+  When `tier set` does not move a task, it says why. To repair an existing stale packet, upgrade, check out its branch and
+  run `scripts/agent-guard.sh tier set <tier> --task <id>`.
+- `tier stats` also reports packets by status (with the ones waiting on
+  you), the latest verification of each packet, revision rounds, packets
+  with a failed gate or verification at pre-final, stale open packets
+  (packets on other branches are listed apart) and the last activity. It
+  never fetches, also in a partial clone.
+  The home-only `kit-stats.sh PROJECT...` prints one row per project
+  without changing any project file.
+
 ## 2026.12.15.1 — Council review fixes for turns, delegation, checks and upgrades
 
 - Claude Code: Esc and exit end the turn (`Interrupt`, `SessionEnd`), and a

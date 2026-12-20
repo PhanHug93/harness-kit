@@ -345,7 +345,8 @@ write_user_owned_file() {
       return 0
     fi
   fi
-  if bootstrap_existing_file_is_eligible "$path" && [[ "$FORCE" != "true" ]] && bootstrap_user_owned_file_is_filled "$path"; then
+  if bootstrap_existing_file_is_eligible "$path" &&
+    { [[ "$FORCE" != "true" ]] || harness_path_is_link "${path%/*}"; } && bootstrap_user_owned_file_is_filled "$path"; then
     log "User-owned file preserved: $path"
     harness_skip_input preserved "$path"
     # A dry-run inventories preserved files too: previews stage them.
@@ -359,7 +360,10 @@ write_file() {
   local path="$1"
   local final_path="$path"
   local input_tmp tmp merged_tmp baseline_rel upgrade_action plan_action
+  local FORCE="$FORCE" CANDIDATE_ON_CONFLICT="$CANDIDATE_ON_CONFLICT"
+  local rel="${path#"$TARGET_DIR"/}" omitted=false
   LAST_WRITTEN_FILE=""
+  LAST_WRITE_ACTION=""
   if harness_path_is_pinned "$path"; then
     # A pin wins over --force: no write, candidate, baseline or journal entry.
     log "Pinned file left untouched: $path"
@@ -379,17 +383,33 @@ write_file() {
     record_generated_file "$final_path"
     return
   fi
+  # A reset may replace a leaf link, never a file below a linked folder.
+  # --diff alone forces scratch output, without applying the real tree's links.
+  if [[ "$FORCE" == true ]] && harness_path_is_link "${path%/*}"; then
+    FORCE=false
+    CANDIDATE_ON_CONFLICT=true
+  fi
+  # Unsafe entries omitted from the staging copy are not missing files.
+  if [[ -n "${AGENT_BOOTSTRAP_PLAN_LOG:-}" && "${DETECT_ROOT:-$TARGET_DIR}" != "$TARGET_DIR" ]] &&
+    ! bootstrap_entry_exists "$path" && bootstrap_entry_exists "$DETECT_ROOT/$rel"; then
+    omitted=true
+    if [[ "${AGENT_BOOTSTRAP_PLAN_FORCED:-}" == true ]]; then
+      harness_skip_input unsafe "$path"
+      return 0
+    fi
+  fi
   input_tmp="$(mktemp)"
   merged_tmp="$input_tmp.merged"
   cat > "$input_tmp"
   harness_fill_workflow_placeholder "$input_tmp"
   baseline_rel="$(harness_baseline_relpath "$path")" || baseline_rel=""
   if bootstrap_existing_file_is_eligible "$path" && cmp -s "$input_tmp" "$path"; then
+    LAST_WRITE_ACTION=unchanged
     log "Existing file up to date: $path"
     harness_plan_log unchanged "$path" "$input_tmp"
     harness_baseline_record "$baseline_rel" "$input_tmp"
     rm -f "$input_tmp"
-    LAST_WRITTEN_FILE="$path"
+    harness_path_is_link "$path" || LAST_WRITTEN_FILE="$path"
     record_generated_file "$path"
     return
   fi
@@ -399,15 +419,12 @@ write_file() {
     upgrade_action="update"
     plan_action="overwrite"
   fi
-  if bootstrap_entry_exists "$path" && ! bootstrap_existing_file_is_eligible "$path" && [[ "$FORCE" != "true" ]]; then
+  if [[ "$omitted" == true ]] || { bootstrap_entry_exists "$path" && ! bootstrap_existing_file_is_eligible "$path" && [[ "$FORCE" != "true" ]]; }; then
     upgrade_action="candidate"
     plan_action="unsafe"
     if [[ "$CANDIDATE_ON_CONFLICT" == "true" ]]; then
       final_path="$path.generated.$STAMP"
-      bootstrap_write_parent_is_eligible "$final_path" || fail "refusing unsafe candidate parent: $(bootstrap_path_diagnostic "$(dirname "$final_path")")"
-      ensure_dir "$(dirname "$final_path")"
       log "Existing unsafe file preserved: $path"
-      log "Writing candidate: $final_path"
     else
       log "Skipping unsafe existing file: $path"
       rm -f "$input_tmp"
@@ -425,10 +442,11 @@ write_file() {
       update) log "Updated unmodified file: $path" ;;
       merge) log "Merged kit changes into local edits: $path" ;;
       kept)
+        LAST_WRITE_ACTION=kept
         log "Kept local edits (kit output unchanged): $path"
         harness_plan_log kept "$path" "$input_tmp"
         rm -f "$input_tmp" "$merged_tmp"
-        LAST_WRITTEN_FILE="$path"
+        harness_path_is_link "$path" || LAST_WRITTEN_FILE="$path"
         record_generated_file "$path"
         return
         ;;
@@ -438,16 +456,25 @@ write_file() {
     elif [[ "$CANDIDATE_ON_CONFLICT" == "true" ]]; then
       plan_action="conflict"
       final_path="$path.generated.$STAMP"
-      ensure_dir "$(dirname "$final_path")"
       log "Existing file preserved: $path"
-      log "Writing candidate: $final_path"
     else
       log "Skipping existing file: $path"
       rm -f "$input_tmp"
       return
     fi
   fi
-  if [[ "$final_path" == "$path" ]]; then
+  if [[ "$upgrade_action" == candidate ]]; then
+    if ! bootstrap_write_parent_is_eligible "$final_path" || bootstrap_entry_exists "$final_path" ||
+      bootstrap_entry_exists "${DETECT_ROOT:-$TARGET_DIR}/$rel.generated.$STAMP"; then
+      rm -f "$input_tmp" "$merged_tmp"
+      fail "refusing unsafe or existing candidate: $(bootstrap_path_diagnostic "$final_path")"
+    fi
+    log "Writing candidate: $final_path"
+  else
+    if [[ -d "$path" ]]; then
+      rm -f "$input_tmp" "$merged_tmp"
+      fail "refusing directory as file destination: $(bootstrap_path_diagnostic "$path")"
+    fi
     backup_existing "$path" || {
       rm -f "$input_tmp" "$merged_tmp"
       return 1
@@ -456,7 +483,7 @@ write_file() {
   harness_plan_log "$plan_action" "$path" "$input_tmp"
   if [[ "$path" == "$TARGET_DIR"/* ]]; then
     case "$upgrade_action" in
-      candidate) harness_journal_add candidate "${final_path#"$TARGET_DIR"/}" ;;
+      candidate) : ;; # Journal only after exclusive creation succeeds.
       create) harness_journal_add create "${path#"$TARGET_DIR"/}" ;;
       *) harness_journal_add "$upgrade_action" "${path#"$TARGET_DIR"/}" "$path" ;;
     esac
@@ -485,9 +512,50 @@ write_file() {
     harness_baseline_record "$baseline_rel" "$input_tmp"
   fi
   rm -f "$input_tmp" "$merged_tmp"
-  mv "$tmp" "$final_path"
+  if [[ "$upgrade_action" == candidate ]]; then
+    # A concurrent creator must not turn the rename into a replacement or
+    # redirect it into a directory. Both paths are in the same folder.
+    if ! harness_publish_candidate "$tmp" "$final_path"; then
+      rm -f "$tmp"
+      fail "cannot publish candidate: $(bootstrap_path_diagnostic "$final_path")"
+    fi
+    rm -f "$tmp"
+    harness_journal_add candidate "${final_path#"$TARGET_DIR"/}"
+  else
+    mv "$tmp" "$final_path"
+  fi
   LAST_WRITTEN_FILE="$final_path"
+  LAST_WRITE_ACTION="$plan_action"
   record_generated_file "$final_path"
+}
+
+# Prefer atomic publication. On filesystems without hard links, reserve the
+# name exclusively and flush the whole copy before the caller drops the temp.
+harness_publish_candidate() {
+  python3 -I -S - "$1" "$2" <<'PY'
+import errno, os, shutil, stat, sys
+
+src, dst = sys.argv[1:]
+try:
+    os.link(src, dst)
+except OSError as exc:
+    if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK, errno.EXDEV):
+        raise
+    with open(src, "rb") as source:
+        mode = stat.S_IMODE(os.fstat(source.fileno()).st_mode)
+        fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode)
+        created = os.fstat(fd)
+        try:
+            with os.fdopen(fd, "wb") as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(fd)
+        except BaseException:
+            # Never remove a replacement another writer installed.
+            if os.path.samestat(created, os.lstat(dst)):
+                os.unlink(dst)
+            raise
+PY
 }
 
 write_overlay_file() {
@@ -536,13 +604,16 @@ copy_bundle_preset_file() {
 }
 
 make_executable() {
-  local path="$1"
+  local path="$1" mode
   [[ -n "$path" ]] || return 0
   if [[ "$DRY_RUN" == "true" ]]; then
     log "DRY-RUN chmod +x $path"
     return
   fi
-  chmod +x "$path"
+  mode="$(harness_file_mode "$path")" || return 1
+  if (( (8#$mode & 0100) == 0 )); then
+    chmod +x "$path"
+  fi
 }
 
 format_bullets() {
@@ -889,12 +960,17 @@ harness_default_mode() {
   chmod "$(printf '%o' "$((0666 & ~$(umask)))")" "$1" 2>/dev/null || true
 }
 
-harness_copy_mode() {
-  # from to: give "to" the permission bits of "from" (best effort; GNU stat,
-  # then BSD stat, and no python3 for each written file).
+harness_file_mode() {
+  # GNU stat, then BSD stat. Only return octal permission bits.
   local mode
-  mode="$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null)" || return 0
-  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || return 0
+  mode="$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null)" || return 1
+  [[ "$mode" =~ ^[0-7]{1,4}$ ]] || return 1
+  printf '%s\n' "$mode"
+}
+
+harness_copy_mode() {
+  local mode
+  mode="$(harness_file_mode "$1")" || return 0
   chmod "$mode" "$2" 2>/dev/null || true
 }
 
@@ -915,14 +991,26 @@ sys.exit(0 if any("scripts/agent-hook.sh" in str(command) for command in command
 PY
 }
 
-# True when PATH (RELPATH in the project) is a link. A preview generates into
-# a staged copy whose links are resolved, so it asks the real tree: the preview
-# then makes the same decisions (and the same lock) as the real run. The
-# preview of a --reset run does not: that run replaces links.
-harness_path_is_link() { # path relpath
-  [[ -L "$1" ]] && return 0
-  [[ "${AGENT_BOOTSTRAP_PLAN_FORCED:-}" != true && -n "${2:-}" && -n "${DETECT_ROOT:-}" &&
-    "$DETECT_ROOT" != "$TARGET_DIR" && -L "$DETECT_ROOT/$2" ]]
+# Walk only below the project root. The plan's staging copy has regular
+# files in place of links, so check the same components in the project.
+harness_path_is_link() {
+  local rel="${2:-${1#"$TARGET_DIR"/}}" current="$TARGET_DIR" original="" part
+  local -a parts
+  [[ "$1" == "$TARGET_DIR"/* ]] || return 1
+  if [[ "${DETECT_ROOT:-$TARGET_DIR}" != "$TARGET_DIR" &&
+    ( -n "${AGENT_BOOTSTRAP_PLAN_LOG:-}" || -z "${AGENT_BOOTSTRAP_WRITE_LOG:-}" ) ]]; then
+    original="$DETECT_ROOT"
+  fi
+  IFS=/ read -r -a parts <<<"$rel"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    current="$current/$part"
+    [[ ! -L "$current" ]] || return 0
+    if [[ -n "$original" ]]; then
+      original="$original/$part"
+      [[ ! -L "$original" ]] || return 0
+    fi
+  done
+  return 1
 }
 
 harness_upgrade_decision() {
@@ -946,7 +1034,12 @@ harness_upgrade_decision() {
   if harness_path_is_link "$path" "$relpath"; then
     # A link is never replaced or merged (the write would cut it): a kit
     # change goes to a candidate beside it.
-    if cmp -s "$new" "$base"; then printf 'kept\n'; else printf 'candidate\n'; fi
+    # A machine lock must match the kit, even if only the local copy changed.
+    if [[ "$relpath" != docs/agent-configs/agent-bootstrap.lock.json ]] && cmp -s "$new" "$base"; then
+      printf 'kept\n'
+    else
+      printf 'candidate\n'
+    fi
   elif cmp -s "$path" "$base"; then
     printf 'update\n'
   elif cmp -s "$new" "$base"; then

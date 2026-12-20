@@ -6,7 +6,7 @@ This folder is the whole Harness Kit as one copyable bundle. The version is in
 Install, reinstall or update a project from its root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.15.1/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.20.1/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Offline, from a copy of this folder (`--source-dir` is the folder that holds
@@ -38,6 +38,9 @@ by hand" and "Set up with an agent", which an agent reads and follows.
   `lib/knowledge.py` stay in the bundle.
 - `agent-bootstrap-update.sh` and `install-agent-bootstrap-home.sh`: the home
   install and its Git-backed updater.
+- Run `"$AGENT_BOOTSTRAP_HOME/kit-stats.sh" [--json] PROJECT...` for a
+  read-only usage summary, one row per project. It uses the home's tier
+  program even for older projects. The generator leaves it out of projects.
 - `agent-tools.sh`: installs or upgrades agentmemory and CodeGraph to the
   versions this kit was tested with (`scripts/harness-kit.sh --tool NAME`).
 - `agent-*.sh`, `agent-tier.py`, `detect-agent-tech-stack.sh`,

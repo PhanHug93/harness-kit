@@ -267,6 +267,11 @@ seed_agent_seats() {
     return 1
   fi
   ensure_dir "$TARGET_DIR/docs/agent-configs" || return 1
+  # A dangling link looks missing to init, which would create its target.
+  if [[ -L "$TARGET_DIR/docs/agent-configs/seats.json" ]]; then
+    log "warn: leaving linked docs/agent-configs/seats.json untouched"
+    return 0
+  fi
   if ! seats_program init >/dev/null; then
     log "warn: docs/agent-configs/seats.json was not created; run scripts/agent-seats.sh wizard (or reset) after generation"
   fi

@@ -370,6 +370,7 @@ main() {
   copy_file "install-git-hooks.sh" "install-git-hooks.sh"
   copy_file "verify-ai-deps.sh" "verify-ai-deps.sh"
   copy_file "agent-tools.sh" "agent-tools.sh"
+  copy_file "kit-stats.sh" "kit-stats.sh"
   copy_file "model-profiles/codex-model-profiles.json" "model-profiles/codex-model-profiles.json"
   copy_file "policies/agent-context-policy.json" "policies/agent-context-policy.json"
   copy_file "policies/retired-artifacts-v1.json" "policies/retired-artifacts-v1.json"

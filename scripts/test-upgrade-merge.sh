@@ -23,6 +23,10 @@ need_not_contains() {
   [[ "$1" != *"$2"* ]] || fail "$3: unexpected '$2'"
 }
 
+file_mode() {
+  python3 -I -S -c 'import os, stat, sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$1"
+}
+
 KIT_V1="$ROOT_DIR/agent-bootstrap"
 KIT_V2="$TMP_ROOT/kit-v2"
 cp -R "$KIT_V1" "$KIT_V2"
@@ -57,6 +61,218 @@ rerun_out="$(generate "$KIT_V1" "$target")"
 need_contains "$rerun_out" "Existing file up to date: $target/scripts/agent-hook.sh" "unchanged preset hook is up to date"
 [[ -z "$(find "$target/scripts" -name 'agent-hook.sh.*' -print -quit)" ]] ||
   fail "an unchanged preset hook must not leave candidates or backups"
+
+# A-2, A-3. The old settings lack a kit key. Even a disjoint local
+# change must stay separate when a parent is a link.
+settings=.claude/settings.json
+stamp=20990201-000000
+for kind in clean edited; do
+  folder="$TMP_ROOT/parent-$kind"
+  cp -a "$target" "$folder"
+  mkdir "$folder/config"
+  mv "$folder/.claude" "$folder/config/claude"
+  ln -s config/claude "$folder/.claude"
+  printf '{}\n' > "$folder/$BASELINE/$settings"
+  cp "$folder/$BASELINE/$settings" "$folder/$settings"
+  if [[ "$kind" == edited ]]; then
+    printf '{"localSetting":true}\n' > "$folder/$settings"
+  fi
+  cp "$folder/$settings" "$TMP_ROOT/$kind.before"
+  AGENT_BOOTSTRAP_STAMP="$stamp" generate "$KIT_V1" "$folder" >/dev/null
+done
+for kind in clean edited; do
+  folder="$TMP_ROOT/parent-$kind"
+  cmp -s "$TMP_ROOT/$kind.before" "$folder/$settings" || fail "linked $kind settings changed"
+  cmp -s "$target/$settings" "$folder/$settings.generated.$stamp" || fail "missing $kind settings candidate"
+  [[ "$(cat "$folder/$BASELINE/$settings")" == '{}' ]] || fail "linked $kind baseline advanced"
+  grep -q '"apply_state": "pending"' "$folder/docs/agent-configs/agent-bootstrap.lock.json" ||
+    fail "the lock missed the new $kind settings candidate"
+done
+
+# A-7. Neither direct promotion route may cut a leaf link or cross a
+# linked parent. A regular sibling still promotes.
+promote="$TMP_ROOT/parent-clean"
+mv "$promote/AGENTS.md" "$promote/own.md"
+ln -s own.md "$promote/AGENTS.md"
+printf 'replacement\n' > "$promote/AGENTS.md.generated.$stamp"
+printf 'replacement\n' > "$promote/CLAUDE.md.generated.$stamp"
+for mode in plain only; do
+  opts=()
+  if [[ "$mode" == only ]]; then opts=(--only "$settings" --only AGENTS.md); fi
+  apply_out="$(generate "$KIT_V1" "$promote" --apply-candidates ${opts[@]+"${opts[@]}"})"
+  need_contains "$apply_out" "$settings.generated.$stamp" "linked parent candidate skipped"
+  need_contains "$apply_out" "Skipped 2 unsafe generated candidate" "$mode unsafe count"
+  need_not_contains "$apply_out" "No generated candidates to apply" "$mode unsafe candidates exist"
+  [[ -L "$promote/AGENTS.md" && -f "$promote/AGENTS.md.generated.$stamp" ]] || fail "$mode cut a leaf link"
+  [[ "$(cat "$promote/CLAUDE.md")" == replacement ]] || fail "regular candidate not promoted"
+  [[ -f "$promote/$settings.generated.$stamp" && "$(cat "$promote/$BASELINE/$settings")" == '{}' ]] ||
+    fail "$mode promoted a linked candidate or advanced its baseline"
+done
+
+# A trailing slash at the root gives read -a an empty array on Bash 3.2.
+(
+  # shellcheck source=/dev/null
+  source "$KIT_V1/lib/core.sh"
+  TARGET_DIR="$promote"
+  for dir in "$TARGET_DIR" "$TARGET_DIR/" "$TARGET_DIR/config/"; do
+    if harness_path_is_link "$dir"; then fail "unexpected linked path: $dir"; fi
+  done
+  harness_path_is_link "$TARGET_DIR/.claude/" || fail "trailing slash hid a linked directory"
+)
+
+# Kept and unchanged scripts keep their mode, even for a linked leaf.
+# A nested linked parent allows new files and executable candidates.
+modes="$TMP_ROOT/modes"
+cp -a "$target" "$modes"
+ln -s modes "$TMP_ROOT/root-alias"
+mv "$modes/scripts/githooks" "$modes/hooks"
+ln -s ../hooks "$modes/scripts/githooks"
+mv "$modes/scripts/agent-hook.sh" "$modes/own-hook"
+ln -s ../own-hook "$modes/scripts/agent-hook.sh"
+printf '# old hook\n' > "$modes/hooks/pre-push"
+cp "$modes/hooks/pre-push" "$modes/$BASELINE/scripts/githooks/pre-push"
+mv "$modes/.claude" "$modes/surface"
+ln -s surface "$modes/.claude"
+rm "$modes/surface/README.md"
+mv "$modes/scripts" "$modes/bin"
+ln -s bin "$modes/scripts"
+printf '# local\n' >> "$modes/bin/agent-guard.sh"
+rm "$modes/bin/agent-seats.sh"
+chmod 600 "$modes/own-hook" "$modes/bin/agent-guard.sh" "$modes/bin/agent-tier.py" "$modes/hooks/pre-push"
+AGENT_BOOTSTRAP_STAMP="$stamp" generate "$KIT_V1" "$TMP_ROOT/root-alias" >/dev/null
+python3 -B - "$modes" "$stamp" <<'PY' || fail "linked script modes or missing files"
+import os, stat, sys
+os.chdir(sys.argv[1])
+for path in ("own-hook", "bin/agent-guard.sh", "bin/agent-tier.py", "hooks/pre-push"):
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600, path
+for path in ("bin/agent-seats.sh", "hooks/pre-push.generated." + sys.argv[2]):
+    assert os.stat(path).st_mode & 0o111, path
+assert os.path.isfile("surface/README.md")
+PY
+
+# A required lock update under a linked directory is a conflict even on
+# refresh and reset. Its candidate is journaled and the old lock stays.
+lock_path=docs/agent-configs/agent-bootstrap.lock.json
+pin_out="$(generate "$KIT_V1" "$target" --refresh-lock --keep "$lock_path" --project-name changed)"
+need_contains "$pin_out" "Pinned file left untouched" "pinned refresh"
+need_not_contains "$pin_out" "Refreshed" "pinned refresh"
+cmp -s "$target/$lock_path" "$target/$BASELINE/$lock_path" || fail "pinned refresh changed lock"
+for mode in ordinary reset refresh; do
+  folder="$TMP_ROOT/lock-$mode"
+  cp -a "$target" "$folder"
+  mv "$folder/docs/agent-configs" "$folder/config"
+  ln -s ../config "$folder/docs/agent-configs"
+  printf '{"version":"1900.01.01.0"}\n' > "$folder/$lock_path"
+  cp "$folder/$lock_path" "$folder/$BASELINE/$lock_path"
+  opts=()
+  case "$mode" in reset) opts=(--force) ;; refresh) opts=(--refresh-lock) ;; esac
+  if result="$(AGENT_BOOTSTRAP_STAMP="$stamp" generate "$KIT_V1" "$folder" ${opts[@]+"${opts[@]}"})"; then
+    fail "$mode claimed a linked lock update succeeded"
+  fi
+  need_not_contains "$result" "Refreshed docs/" "$mode lock failure"
+  need_contains "$result" "$lock_path" "$mode lock diagnostic"
+  [[ -f "$folder/$lock_path.generated.$stamp" ]] || fail "$mode missing lock candidate"
+  grep -q 1900 "$folder/$lock_path" || fail "$mode moved the lock"
+  cmp -s "$folder/$lock_path" "$folder/$BASELINE/$lock_path" || fail "$mode moved the lock baseline"
+  grep -Fq "candidate"$'\t'"$lock_path.generated.$stamp" "$folder/.tools/agent-state/harness-baseline/upgrades/$stamp/journal.tsv" ||
+    fail "$mode missing lock candidate journal"
+done
+
+# Inject filesystem errors at publication, after the collision check. The
+# fallback must not replace a competing creator or swallow other I/O errors.
+publish_bin="$TMP_ROOT/publish-bin"
+mkdir "$publish_bin"
+cat >"$publish_bin/python3" <<'SH'
+#!/bin/sh
+case "$*" in
+  *".generated."*".tmp."*)
+    exec "$REAL_PYTHON" -I -S -c '
+import errno, os, sys
+def fail_sync(fd):
+    raise OSError(errno.EIO, "sync")
+def no_link(src, dst):
+    error = os.environ["LINK_ERROR"]
+    if error == "sync":
+        os.fsync = fail_sync
+        error = "EPERM"
+    if error == "race":
+        with open(dst, "x") as f:
+            f.write("other")
+        error = "EPERM"
+    raise OSError(getattr(errno, error), error)
+os.link = no_link
+while sys.argv[1] in ("-I", "-S"):
+    sys.argv.pop(1)
+command = sys.argv.pop(1)
+exec(sys.argv.pop(1) if command == "-c" else sys.stdin.read())
+' "$@" ;;
+esac
+exec "$REAL_PYTHON" "$@"
+SH
+chmod +x "$publish_bin/python3"
+for error in EPERM ENOTSUP EOPNOTSUPP EMLINK EXDEV EIO sync race; do
+  publish="$TMP_ROOT/publish-$error"
+  mkdir -p "$publish/scripts"
+  printf 'mine\n' >"$publish/scripts/agent-hook.sh"
+  dest="$publish/scripts/agent-hook.sh.generated.$stamp"
+  rc=0
+  result="$(REAL_PYTHON="$(command -v python3)" LINK_ERROR="$error" PATH="$publish_bin:$PATH" \
+    AGENT_BOOTSTRAP_STAMP="$stamp" generate "$KIT_V1" "$publish")" || rc=$?
+  case "$error" in
+    EIO|sync|race)
+      [[ "$rc" -eq 1 ]] || fail "$error should fail publication"
+      need_contains "$result" "cannot publish candidate" "$error publication"
+      if [[ "$error" == race ]]; then
+        [[ "$(cat "$dest")" == other ]] || fail "lost the competing candidate"
+      else
+        [[ ! -e "$dest" ]] || fail "$error published a candidate"
+      fi
+      [[ -f "$publish/AGENTS.md" ]] || fail "expected an earlier write"
+      generate "$KIT_V1" "$publish" --rollback "$stamp" >/dev/null || fail "$error rollback failed"
+      [[ ! -e "$publish/AGENTS.md" ]] || fail "$error rollback kept an earlier write"
+      ;;
+    *)
+      if [[ "$rc" -ne 0 || ! -x "$dest" ]] || ! cmp -s "$target/scripts/agent-hook.sh" "$dest"; then
+        fail "$error fallback failed: $(tail -3 <<<"$result")"
+      fi
+      ;;
+  esac
+  [[ "$(cat "$publish/scripts/agent-hook.sh")" == mine ]] || fail "$error changed the original"
+  if compgen -G "$dest.tmp.*" >/dev/null; then fail "$error leaked a temporary file"; fi
+done
+
+# A dangling leaf stays unsafe. Neither a directory, a link nor a file at
+# the candidate name may receive an overwrite or a temporary file.
+collision="$TMP_ROOT/collision"
+mkdir -p "$collision"
+ln -s missing "$collision/AGENTS.md"
+AGENT_BOOTSTRAP_STAMP="$stamp" generate "$KIT_V1" "$collision" >/dev/null
+[[ -L "$collision/AGENTS.md" && -f "$collision/AGENTS.md.generated.$stamp" ]] || fail "dangling leaf replaced"
+for kind in file link directory; do
+  dest="$collision/AGENTS.md.generated.20990202-000000"
+  case "$kind" in
+    file) printf 'sentinel\n' > "$dest" ;;
+    link) ln -s CLAUDE.md "$dest" ;;
+    directory) mkdir "$dest" ;;
+  esac
+  if AGENT_BOOTSTRAP_STAMP=20990202-000000 generate "$KIT_V1" "$collision" >/dev/null; then
+    fail "wrote over a candidate $kind"
+  fi
+  case "$kind" in
+    file) [[ "$(cat "$dest")" == sentinel ]] || fail "stamp collision overwritten"; rm "$dest" ;;
+    link) [[ -L "$dest" ]] || fail "candidate link replaced"; rm "$dest" ;;
+    directory) rmdir "$dest" || fail "candidate directory received a file" ;;
+  esac
+done
+for bad in "$TMP_ROOT/external" "$collision/build"; do
+  mkdir -p "$bad"
+  mv "$collision/.claude" "$bad/original"
+  ln -s "$bad" "$collision/.claude"
+  if generate "$KIT_V1" "$collision" --force >/dev/null; then fail "accepted unsafe parent $bad"; fi
+  [[ ! -e "$bad/settings.json" ]] || fail "wrote outside the eligible tree"
+  rm "$collision/.claude"
+  mv "$bad/original" "$collision/.claude"
+done
 
 # Local edits: one above the kit change (mergeable), one at the same place
 # (conflict), and one in a file the kit does not change (kept).
@@ -341,8 +557,7 @@ generate "$KIT_V1" "$readonly_kit" >/dev/null
 chmod 400 "$readonly_kit/$UPDATE_REL"
 generate "$KIT_V2" "$readonly_kit" >/dev/null
 grep -q 'Kit v2 python.' "$readonly_kit/$UPDATE_REL" || fail "a read-only unmodified kit file must be updated"
-[[ "$(ls -l "$readonly_kit/$UPDATE_REL" | cut -c1-10)" == "-r--------" ]] ||
-  fail "an updated read-only file must keep its mode: $(ls -l "$readonly_kit/$UPDATE_REL")"
+[[ "$(file_mode "$readonly_kit/$UPDATE_REL")" == 0o400 ]] || fail "an updated read-only file must keep its mode"
 chmod 600 "$readonly_kit/$UPDATE_REL"
 # a. A local edit away from the kit change: merged, valid JSON, no candidate.
 jsonmerge="$TMP_ROOT/json-merge"
@@ -539,7 +754,6 @@ PY
 (
   # shellcheck source=/dev/null
   source "$KIT_V1/lib/core.sh"
-  fail() { printf 'upgrade-merge-test: FAIL: %s\n' "$*" >&2; exit 1; }
   private="$TMP_ROOT/private-temp"
   mkdir -p "$private"
   TARGET_DIR="$(cd "$private" && pwd -P)"
@@ -552,8 +766,7 @@ PY
   printf 'new\n' | write_file "$TARGET_DIR/secret.md"
   unset -f chmod
   [[ "$(cat "$TARGET_DIR/secret.md")" == new ]] || fail "the private file must be replaced"
-  [[ "$(ls -l "$TARGET_DIR/secret.md" | cut -c1-10)" == "-rw-------" ]] ||
-    fail "a failed chmod must leave the replaced file private: $(ls -l "$TARGET_DIR/secret.md")"
+  [[ "$(file_mode "$TARGET_DIR/secret.md")" == 0o600 ]] || fail "a failed chmod must leave the replaced file private"
 ) || exit 1
 # e. The same inside an object, asked of the merge helper itself.
 (
@@ -600,7 +813,7 @@ chmod 600 "$crlf/CLAUDE.md" "$crlf/$SETTINGS_REL"
 generate "$KIT_V1" "$crlf" >/dev/null
 [[ "$(head -n 1 "$crlf/CLAUDE.md")" == $'@AGENTS.md\r' ]] || fail "the import must follow CRLF line endings"
 for file in "$crlf/CLAUDE.md" "$crlf/$SETTINGS_REL"; do
-  [[ "$(ls -l "$file" | cut -c1-10)" == "-rw-------" ]] || fail "a private file must stay private: $(ls -l "$file")"
+  [[ "$(file_mode "$file")" == 0o600 ]] || fail "a private file must stay private: $file"
 done
 # A pinned CLAUDE.md or a link is only reported.
 pinned="$TMP_ROOT/pinned-claude-md"

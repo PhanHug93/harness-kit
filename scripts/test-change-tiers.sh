@@ -319,6 +319,12 @@ for want in 'tier suggest [--task <id>] [--by @seat] [--paths <file>...] [--line
   'tier show [--task <id>] [--pr-line]' 'tier list' 'tier close --task <id>'; do
   grep -qF -- "$want" <<<"$tier_synopsis" || fail "tier synopsis lacks '$want': $tier_synopsis"
 done
+run_tier stats --help
+[[ "$TIER_RC" -eq 0 ]] || fail "tier stats --help failed"
+for want in 'packet status' 'verification' 'revisions' 'pre-final' 'last activity' \
+  'midnight UTC' 'first tier history' 'updated_at' 'generated_at'; do
+  grep -qiF -- "$want" <<<"$TIER_OUT" || fail "tier stats help lacks '$want'"
+done
 
 # Project risk_paths and generated_files from the tech-stack contract.
 python3 - "$tier_target/docs/superpowers/specs/project-tech-stack.json" <<'PY'
@@ -1456,12 +1462,253 @@ tg checkout -q -b feature/other "$m_base"
 expect_rc 0 show --task follow
 grep -qxF 'status: stale (on feature/other, not the task branch main)' <<<"$TIER_OUT" \
   || fail "a branch without the start commit: $TIER_OUT"
+# D-7. A real start still has to be an ancestor, even on a related branch.
+expect_rc 0 set small --task follow
+[[ "$TIER_OUT" == *"Task remains on main."*"does not contain the start commit"* ]] || fail "D-7: $TIER_OUT"
+tier_assert follow "d['branch'] == 'main'"
 tg checkout -q feature/follow
 expect_rc 0 set small --task follow
 grep -qxF 'The task moved to branch feature/follow (it was started on main).' <<<"$TIER_OUT" || fail "follow note: $TIER_OUT"
 tier_assert follow "d['branch'] == 'feature/follow'"
 expect_measured follow medium 4 4
 grep -qxF 'status: open' <<<"$TIER_OUT" || fail "a moved task is stale: $TIER_OUT"
+
+# Rule 5 before the first commit. Keep the repository and its refs separate
+# from the ordinary branch tests.
+test_unborn_branch() {
+  local tier_target packets hint task shared out stack
+  tier_target="$(mktemp -d "$TMP_ROOT/before-first.XXXXXX")"
+  packets="$tier_target/.agents/tasks"
+  tg init -q -b main
+  tg config user.name Test
+  tg config user.email test@example.invalid
+  bash "$ROOT_DIR/agent-bootstrap/bootstrap-multi-agent-project.sh" \
+    --target "$tier_target" --workflow full --project-name budget-fixture >/dev/null
+  cd "$tier_target" || fail "cannot enter unborn target"
+  hint='run tier set on this branch to move the task'
+
+  # D-1. Record the actual unborn branch. A second unborn branch has no HEAD.
+  for task in demo started legacy orphan held plain; do
+    expect_rc 0 set large --task "$task" --reason "initial scope"
+    expect_rc 0 mode standalone --task "$task"
+    EMPTY="$EMPTY_TREE" tier_assert "$task" "d['start_commit'] == env['EMPTY'] and d['branch'] == 'main'"
+  done
+  for task in repair reviewed explicit; do
+    expect_rc 0 set small --task "$task" --reason "initial scope"
+  done
+  expect_rc 0 set medium --task overridden
+  printf '### Attempt 1\nsufficient_for_coding_model: no\n' >"$packets/overridden/gate-review.md"
+  expect_rc 0 set small --task overridden --reason hotfix
+  expect_rc 0 show --task overridden --pr-line
+  [[ "$TIER_OUT" == *"lowered despite a negative @gate review" ]] || fail "before repair: $TIER_OUT"
+  tg symbolic-ref HEAD refs/heads/trunk
+  expect_rc 0 set large --task local-base
+  expect_rc 0 set large --task remote-base
+  tg symbolic-ref HEAD refs/heads/feature/x
+  expect_rc 0 set large --task side
+  tg symbolic-ref HEAD refs/heads/main
+  lines_file edit.ts 1
+  tg add -A
+  tg commit -qm initial
+  tg checkout -q --orphan feature/before
+  expect_rc 0 set large --task held
+  [[ "$TIER_OUT" == *"Task remains on main."*"has no commit"* ]] || fail "D-1: $TIER_OUT"
+  EMPTY="$EMPTY_TREE" tier_assert held "d['start_commit'] == env['EMPTY'] and d['branch'] == 'main'"
+  tg checkout -q -f main
+  lines_file shared.ts 2
+  commit_paths shared shared.ts
+  shared="$(tg rev-parse HEAD)"
+  expect_rc 0 show --task started
+  tier_assert started "d['coding_started_tier'] == 'large' and d['coding_started_at'] is not None"
+  for task in repair reviewed explicit; do
+    expect_rc 0 set small --task "$task" --base "$shared"
+    expect_rc 0 suggest --task "$task" --access
+    tier_assert "$task" "d['suggested'] == 'large' and d['history'][-1]['event'] == 'suggest'"
+  done
+  for task in reviewed explicit; do
+    cp "$packets/overridden/gate-review.md" "$packets/$task/gate-review.md"
+  done
+  tg checkout -qb feature/x
+  lines_file committed.ts 3
+  commit_paths work committed.ts
+  lines_file staged.ts 4
+  tg add staged.ts
+  lines_file edit.ts 5
+  lines_file untracked.ts 6
+
+  # D-2. The warning stays advisory. Neither command moves the task.
+  expect_rc 0 show --task demo
+  [[ "$TIER_OUT" == *"status: stale "*"$hint"* ]] || fail "D-2 show: $TIER_OUT"
+  scripts/agent-guard.sh preflight >/dev/null 2>&1
+  out="$(scripts/agent-guard.sh pre-final --task demo 2>&1)" || fail "D-2 pre-final failed: $out"
+  [[ "$out" == *"tier is stale "*"$hint"*"the tier is not checked"* ]] || fail "D-2 warning: $out"
+  tier_assert demo "d['branch'] == 'main' and d['coding_started_tier'] is None and d['coding_started_at'] is None"
+  expect_rc 0 stats --json
+  python3 -c 'import json, sys
+stale = json.load(sys.stdin)["stale_open"]
+assert "demo" in stale["tasks"], stale' <<<"$TIER_OUT" || fail "movable empty-tree packet missing"
+
+  # D-3. A normal set would fill the base, refresh the action and create
+  # missing state and seats. A repair must leave all of them alone.
+  expect_rc 0 budget --task demo --tokens 12000 --reason "initial budget"
+  printf '### Attempt 1\nverdict: pass\n' >"$packets/demo/verify-review.md"
+  python3 - "$packets/demo/state.json" <<'PY'
+import json, os, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+state = json.loads(path.read_text())
+state.update(base_commit=None, requested_action=os.environ["ACTION_SMALL"])
+path.write_text(json.dumps(state))
+PY
+  rm -f "$packets/legacy/state.json" "$packets/legacy/seats.json"
+  cp .agents/state/resources.json "$TMP_ROOT/budget-before"
+  expect_rc 1 set large --task demo --base feature/x
+  for task in demo started legacy; do
+    cp -R "$packets/$task" "$TMP_ROOT/before-$task"
+    expect_rc 0 set large --task "$task"
+    [[ "$TIER_OUT" == *"The task moved to branch feature/x (it was started on main)."* ]] || fail "D-3: $TIER_OUT"
+    active_is "$task"
+    python3 - "$TMP_ROOT/before-$task" "$packets/$task" <<'PY'
+import json, sys
+from pathlib import Path
+before, after = map(Path, sys.argv[1:])
+def remaining(folder):
+    return {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file() and p.name != "tier.json"}
+assert remaining(before) == remaining(after), ("D-3", before, after)
+old, new = (json.loads((p / "tier.json").read_text()) for p in (before, after))
+entry = new["history"].pop()
+assert entry["event"] == "set" and entry["tier"] == "large", entry
+assert old["branch"] == "main" and old["reason"] == "initial scope" and old["mode"] == "standalone", old
+assert new == dict(old, branch="feature/x"), ("D-3", old, new)
+PY
+    cmp -s .agents/state/resources.json "$TMP_ROOT/budget-before" || fail "D-3: budget changed"
+  done
+
+  # Moving the declared tier is not a new lowering, even after a higher
+  # suggestion or a negative review. Only explicit options change the record.
+  for task in repair reviewed; do
+    expect_rc 0 set small --task "$task"
+    SHARED="$shared" tier_assert "$task" \
+      "d['branch'] == 'feature/x' and d['declared'] == 'small' and d['suggested'] == 'large'" \
+      "d['reason'] == 'initial scope' and d['base_ref'] == env['SHARED']" \
+      "d['history'][-1]['reason'] is None and 'overrode' not in d['history'][-1]"
+  done
+  # A branch repair preserves the last tier decision and any later suggestion.
+  expect_rc 0 set small --task overridden
+  expect_rc 0 show --task overridden --pr-line
+  [[ "$TIER_OUT" == *"lowered despite a negative @gate review" ]] || fail "after repair: $TIER_OUT"
+  tier_assert overridden "d['history'][-1]['moved_from'] == 'main' and 'moved_from' not in d['history'][-2]"
+  out="$(scripts/agent-guard.sh pre-final --task repair 2>&1)" || fail "pre-final after repair: $out"
+  [[ "$out" == *"a newer suggestion (large) came after the user chose small; ask the user to confirm the tier again"* ]] \
+    || fail "repair hid the newer suggestion: $out"
+  expect_rc 1 set small --task repair
+  grep -qF 'this needs --reason TEXT' "$TMP_ROOT/tier.err" || fail "repair confirmed the suggestion"
+  expect_rc 0 set small --task repair --reason hotfix
+  out="$(scripts/agent-guard.sh pre-final --task repair 2>&1)" || fail "pre-final after confirmation: $out"
+  [[ "$out" != *"a newer suggestion"* ]] || fail "confirmation did not clear the warning: $out"
+
+  expect_rc 0 set small --task explicit --reason "updated scope" --base main
+  grep -qF 'although the latest @gate review is negative (reason: updated scope)' "$TMP_ROOT/tier.err" \
+    || fail "missing review warning on repair: $(cat "$TMP_ROOT/tier.err")"
+  tier_assert explicit "d['branch'] == 'feature/x' and d['reason'] == 'updated scope'" \
+    "d['base_ref'] == 'refs/heads/main' and d['history'][-1]['base'] == d['base_ref']" \
+    "d['history'][-1]['moved_from'] == 'main' and d['history'][-1]['overrode'] == ['@gate']"
+  # A repair given --reason confirms the tier like any set with a reason.
+  expect_rc 0 show --task explicit --pr-line
+  [[ "$TIER_OUT" == *"despite a negative @gate review"* ]] || fail "repair override note: $TIER_OUT"
+  out="$(scripts/agent-guard.sh pre-final --task explicit 2>&1)" || fail "pre-final after explicit repair: $out"
+  [[ "$out" != *"a newer suggestion"* ]] || fail "explicit repair did not confirm the tier: $out"
+  # A repair with --reason at or above every suggestion is no override.
+  cp "$packets/overridden/gate-review.md" "$packets/plain/gate-review.md"
+  expect_rc 0 set large --task plain --reason "kept large"
+  ! grep -qF 'although the latest' "$TMP_ROOT/tier.err" || fail "repair without a lowering warned: $(cat "$TMP_ROOT/tier.err")"
+  tier_assert plain "d['branch'] == 'feature/x' and d['history'][-1]['moved_from'] == 'main'" \
+    "'overrode' not in d['history'][-1] and d['suggested'] is None"
+  expect_rc 0 show --task plain --pr-line
+  [[ "$TIER_OUT" != *"suggestion despite"* ]] || fail "repair claimed a suggestion: $TIER_OUT"
+
+  # D-4. The shared commits drop out. All four kinds of branch work count.
+  out="$(scripts/agent-guard.sh pre-final --task demo 2>&1)" || fail "D-4 pre-final failed: $out"
+  [[ "$out" == *"TIER: large ok (measured medium, 4 files)"* ]] || fail "D-4: $out"
+  SHARED="$shared" measure_assert demo "m['status'] == 'open' and not m['partial']" \
+    "m['base']['kind'] == 'merge-base' and m['base']['sha'] == env['SHARED']" \
+    "sorted(f['path'] for f in m['files']) == ['committed.ts', 'edit.ts', 'staged.ts', 'untracked.ts']"
+  tg commit -qam edits
+  commit_paths extra untracked.ts
+
+  # D-5 and D-6. An explicit base cannot supply the missing ancestry.
+  stays_on_branch() {
+    local task="$1" old="$2" reason="$3"
+    shift 3
+    expect_rc 0 show --task "$task"
+    [[ "$TIER_OUT" == *"status: stale "* && "$TIER_OUT" != *"$hint"* ]] || fail "$task show: $TIER_OUT"
+    expect_rc 0 set large --task "$task" "$@"
+    [[ "$TIER_OUT" == *"Tier set: large"*"Task remains on $old."*"$reason"*"The tier remains stale"* ]] \
+      || fail "$task set: $TIER_OUT"
+    OLD="$old" tier_assert "$task" "d['branch'] == env['OLD']"
+  }
+  tg checkout -q --orphan other
+  tg commit -qm unrelated
+  stays_on_branch orphan main "no shared history with main"
+  stays_on_branch orphan main "no shared history with main" --base main
+  tier_assert orphan "d['base_ref'] == 'refs/heads/main'"
+  expect_rc 0 stats --json
+  python3 -c 'import json, sys
+stale = json.load(sys.stdin)["stale_open"]
+assert "orphan" in stale["elsewhere"] and "orphan" not in stale["tasks"], stale' <<<"$TIER_OUT" \
+    || fail "an unrelated branch should not make a default-branch packet stale"
+  tg checkout -q --detach feature/x
+  stays_on_branch held main "detached HEAD"
+  expect_rc 0 stats --json
+  python3 -c 'import json, sys
+stale = json.load(sys.stdin)["stale_open"]
+assert not stale["tasks"] and "held" in stale["elsewhere"], stale' <<<"$TIER_OUT" || fail "detached HEAD marked packets stale"
+  tg checkout -qb feature/y
+  expect_rc 0 set large --task orphan
+  tier_assert orphan "d['branch'] == 'feature/y' and d['base_ref'] == 'refs/heads/main'"
+  stays_on_branch side feature/x "not the default branch"
+  tg branch -D feature/x >/dev/null
+  stays_on_branch side feature/x "not the default branch"
+  tg branch -m main trunk
+  stays_on_branch held main "default branch is unknown"
+
+  # A configured local base and a remote-only default both use their
+  # resolved ref. Neither needs a local main.
+  tg branch main other
+  stack=docs/superpowers/specs/project-tech-stack.json
+  cp "$stack" "$TMP_ROOT/stack-before"
+  python3 - "$stack" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+path.write_text(json.dumps(dict(json.loads(path.read_text()), tier_base="trunk")))
+PY
+  expect_rc 0 show --task local-base
+  [[ "$TIER_OUT" == *"$hint"* ]] || fail "tier_base hint: $TIER_OUT"
+  expect_rc 0 set large --task local-base
+  tier_assert local-base "d['branch'] == 'feature/y'"
+  cp "$TMP_ROOT/stack-before" "$stack"
+  tg update-ref refs/remotes/origin/trunk trunk
+  tg symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+  tg branch -D trunk >/dev/null
+  expect_rc 0 show --task remote-base
+  [[ "$TIER_OUT" == *"$hint"* ]] || fail "remote hint: $TIER_OUT"
+  expect_rc 0 set large --task remote-base
+  tier_assert remote-base "d['branch'] == 'feature/y'"
+
+  # D-7. A missing real start cannot use the empty-tree exception.
+  tg checkout -qb trunk origin/trunk
+  expect_rc 0 set large --task missing
+  tg checkout -q feature/y
+  python3 - "$packets/missing/tier.json" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+path.write_text(json.dumps(dict(json.loads(path.read_text()), start_commit="0" * 40)))
+PY
+  stays_on_branch missing trunk "start commit is not available"
+}
+(test_unborn_branch)
 
 # Rule 4, stacked branches: the base is the newer of the merge-base with the
 # --base ref and with the default branch, when one holds the other.
@@ -2847,6 +3094,23 @@ st_run() {
 }
 st_run
 [[ "$ST_RC" -eq 0 && "$ST_OUT" == "No tier records yet." ]] || fail "stats with no records: $ST_RC $ST_OUT"
+mkdir -p "$st/.agents/state"
+printf '%s\n' '{"event":"skill_note","generated_at":"2026-01-20T01:02:03Z"}' >"$st/.agents/state/session-events.jsonl"
+st_run
+[[ "$ST_RC" -eq 0 && "$ST_OUT" == "No tier records yet.
+Last activity: 2026-01-20T01:02:03Z" ]] || fail "stats with only an event: $ST_RC $ST_OUT"
+st_run --since 2026-01-21
+[[ "$ST_RC" -eq 0 && "$ST_OUT" == "No tier records yet." ]] || fail "activity before --since: $ST_RC $ST_OUT"
+printf '%s\n' '{"event":"skill_note"}' >"$st/.agents/state/session-events.jsonl"
+st_run
+[[ "$ST_RC" -eq 0 && "$ST_OUT" == "No tier records yet.
+Last activity: unknown" ]] || fail "stats with only an undated event: $ST_RC $ST_OUT"
+# Tier records without packet state or pre-final events still show activity.
+st_tier="$(fresh_target)"
+(cd "$st_tier" && scripts/agent-guard.sh tier suggest --task only --access >/dev/null 2>&1) || fail "tier-only fixture"
+rm -f "$st_tier/.agents/tasks/only/state.json" "$st_tier/.agents/state/session-events.jsonl"
+ST_OUT="$(cd "$st_tier" && scripts/agent-guard.sh tier stats 2>/dev/null)" || fail "tier-only stats failed"
+[[ "$ST_OUT" == *$'\nLast activity: 20'* ]] || fail "tier-only stats lack last activity: $ST_OUT"
 python3 - "$st" <<'PY' || fail "cannot write the stats fixture"
 import json, os, sys
 root = sys.argv[1]
@@ -2889,7 +3153,8 @@ st_want="Tasks: 4 (3 closed, 1 open) since 2026-10-01
 Tier: small 2 · medium 1 · large 1 · handoff 1 · raised after coding 1
 Suggestion: kept 2 · lowered with a reason 1 · raised 1
 Warnings: pre-final 1 on 1 task · push 1 on 1 task
-Time to close (median): small 45 min · large 2.0 d"
+Time to close (median): small 45 min · large 2.0 d
+Last activity: 2026-10-24T08:00:00Z"
 [[ "$ST_RC" -eq 0 && "$ST_OUT" == "$st_want" ]] || fail "stats --since: $ST_RC
 $ST_OUT"
 grep -qxF 'agent-guard: warn: tier stats: 1 record skipped (not readable)' "$TMP_ROOT/st.err" \
@@ -2940,10 +3205,375 @@ st_want="Tasks: 6 (3 closed, 3 open) since 2026-10-01
 Tier: small 3 · medium 1 · large 1 · no tier 1 · handoff 1 · raised after coding 1
 Suggestion: kept 3 · lowered with a reason 1 · raised 1 · not compared 1
 Warnings: pre-final 1 on 1 task · push 1 on 1 task
-Time to close (median): small 45 min · large 2.0 d"
+Time to close (median): small 45 min · large 2.0 d
+Last activity: 2026-10-24T08:00:00Z"
 [[ "$ST_RC" -eq 0 && "$ST_OUT" == "$st_want" ]] || fail "stats on odd data: $ST_RC
 $ST_OUT
 $(cat "$TMP_ROOT/st.err")"
+
+# ---- packet and event statistics -----------------------------------------------
+usage_root="$(fresh_target)"
+usage_home="$TMP_ROOT/report home"
+bash "$ROOT_DIR/agent-bootstrap/install-agent-bootstrap-home.sh" --no-git --home "$usage_home" >/dev/null
+python3 -I - "$usage_root" "$usage_home" <<'PY' || fail "usage reports"
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+
+root, home = (Path(p).resolve() for p in sys.argv[1:])
+tasks = root / ".agents/tasks"
+events = root / ".agents/state/session-events.jsonl"
+old = root / "old project"
+empty = home.parent / "empty project"
+empty.mkdir()
+start = "2026-01-01T00:00:00Z"
+before = "2025-12-31T23:59:59Z"
+later = "2026-01-20T00:00:00Z"
+cutoff = ["--since", "2026-01-01"]
+
+
+def write_stats_file(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def tier(name, **fields):
+    return dict({"schema": "harness-tier/v1", "task_id": name, "status": "open", "branch": "main",
+                 "start_commit": "0" * 40, "declared": "small", "suggested": "medium",
+                 "history": [{"at": start}]}, **fields)
+
+
+def stats(*args):
+    return subprocess.check_output(["scripts/agent-guard.sh", "tier", "stats", *args], cwd=root, text=True)
+
+
+def summary(*args, **env):
+    program = home / "kit-stats.sh"
+    assert os.access(program, os.X_OK), "missing executable home report"
+    return subprocess.run([program, *args], cwd=home.parent, env=dict(os.environ, **env),
+                          capture_output=True, text=True)
+
+
+def snapshot(directory):
+    result = {}
+    for path in directory.rglob("*"):
+        info = os.stat(path, follow_symlinks=False)
+        content = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+        result[path.relative_to(directory)] = info.st_mode, info.st_mtime_ns, content
+    return result
+
+
+# All verification spellings. A bad tier does not hide a readable state.
+for name, status, value, rounds in [
+    ("moved", "open", "pass", 3), ("missing", "open", "passed", 1),
+    ("current", "open", "pass_with_conditions", 0), ("Old Task", "open", "passed_with_conditions", -1),
+    ("done", "closed", "pass_with_findings", True), ("odd", "abandoned", "fail", 1.5),
+    ("parked", "parked", "failed", "2"),
+]:
+    write_stats_file(tasks / name / "state.json", {
+        "status": status, "verification": {"status": value}, "updated_at": later, "revision_rounds": rounds,
+    })
+for i, value in enumerate(["blocked", "not_run", None, "pending review", "unknown", "pass"], 7):
+    write_stats_file(tasks / f"wait-{i}/state.json", {
+        "status": "awaiting_user", "verification": {"status": value}, "updated_at": f"2026-01-{20-i:02}T00:00:00Z",
+    })
+write_stats_file(tasks / "undated/state.json", {"status": "awaiting_user", "updated_at": "bad"})
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+write_stats_file(tasks / "moved/tier.json", tier("moved", branch="other", start_commit=head,
+                                                history=[{"at": before}, {"at": later}]))
+write_stats_file(tasks / "missing/tier.json", tier("missing"))
+write_stats_file(tasks / "current/tier.json", tier("current", start_commit=head, suggested="small", declared="large"))
+write_stats_file(tasks / "done/tier.json", tier("done", status="closed", history=[{"at": "bad"}]))
+write_stats_file(tasks / "wait-7/tier.json", tier("wait-7", history=[{"at": start}]))
+write_stats_file(tasks / "tier-only/tier.json", tier("tier-only", history=[{"at": "bad"}]))
+write_stats_file(tasks / "tier-only/state.json", [])
+write_stats_file(tasks / "Old Task/tier.json", {})
+write_stats_file(tasks / ".temporary/state.json", {"status": "open"})
+write_stats_file(tasks / "unfinished.tmp/state.json", {"status": "open"})
+write_stats_file(root / "outside/state.json", {"status": "open"})
+(tasks / "alias").symlink_to(root / "outside")
+(tasks / "escape").mkdir()
+(tasks / "escape/state.json").symlink_to(root / "outside/state.json")
+(tasks / "ACTIVE").write_text("current\n")
+(tasks / "current/.lock").write_text("preserve")
+(root / "src/app.ts").write_text("edited\n")
+
+
+def pre_final_event(task, gate, verify, at=start):
+    event = {"event": "pre_final", "generated_at": at, "gate_status": gate, "verification": {"status": verify}}
+    if task != "absent":
+        event["tier"] = {"task": task, "status": "exceeded"}
+    return json.dumps(event)
+
+
+events.parent.mkdir(exist_ok=True)
+events.write_text("\n".join([
+    pre_final_event("moved", "fail", "pass"), pre_final_event("moved", "fail", "pass"), "not json",
+    pre_final_event("missing", "warn", "fail"), pre_final_event("missing", "warn", "failed"),
+    pre_final_event("missing", "pass", "pass"), pre_final_event(None, "fail", "fail"), pre_final_event("absent", "fail", "fail"),
+    pre_final_event("prior", "fail", "fail", before), pre_final_event("lost", "warn", "fail", None),
+    json.dumps({"event": "skill_note", "generated_at": "2026-02-01T00:00:00Z"}),
+]))
+
+# An older, nested project with no usable runtime, and its own base and event log.
+subprocess.run(["git", "branch", "stable"], cwd=root, check=True)
+write_stats_file(old / "docs/superpowers/specs/project-tech-stack.json", {"tier_base": "stable"})
+write_stats_file(old / "docs/agent-configs/agent-bootstrap.lock.json", {"version": "2025.01.01.1"})
+write_stats_file(old / ".agents/tasks/local/state.json", {"status": "open", "updated_at": start})
+write_stats_file(old / ".agents/tasks/local/tier.json", tier("local"))
+write_stats_file(old / ".agents/tasks/owner/state.json", {"status": "awaiting_user"})
+write_stats_file(old / ".agents/tasks/closed/state.json", {"status": "closed"})
+write_stats_file(old / ".agents/state/session-events.jsonl", json.loads(pre_final_event("local", "warn", "fail", later)))
+(old / "scripts").mkdir()
+for script in ("agent-guard.sh", "agent-tier.py"):
+    (old / "scripts" / script).write_text("exit 42\n")
+
+
+class Usage(unittest.TestCase):
+    def test_c1_packets(self):
+        data = json.loads(stats("--json"))
+        self.assertIn("packets", data)
+        packets = data["packets"]
+        self.assertEqual(packets["by_status"], {"open": 4, "closed": 1, "awaiting_user": 7, "parked": 1, "other": 1})
+        self.assertEqual(packets["undated"], ["undated"])
+        waiting = packets["waiting"]
+        self.assertEqual([w["task"] for w in waiting], ["wait-7", "wait-12", "wait-11", "wait-10", "wait-9", "wait-8", "undated"])
+        self.assertIsNone(waiting[-1]["age_days"])
+        age = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)).days
+        self.assertEqual(waiting[0]["age_days"], age)
+        self.assertEqual(data["verification"]["counts"], {"pass": 3, "pass_with_conditions": 3, "fail": 2,
+                         "blocked": 1, "not_run": 1, "not_recorded": 2, "other": 2})
+        self.assertCountEqual(data["verification"]["other"], ["pending review", "unknown"])
+        self.assertEqual(data["revisions"], {"packets": 2, "total": 4})
+        self.assertEqual(data["stale_open"], {"tasks": ["moved"], "elsewhere": [], "unavailable": ["missing"]})
+        self.assertEqual(data["last_activity"], "2026-02-01T00:00:00Z")
+        text = stats()
+        for line in ("Packets: 14 (4 open, 7 awaiting user, 1 parked, 1 closed, 1 other)",
+                     "Verification: pass 3 · pass with conditions 3 · fail 2 · blocked 1 · not run 1 · not recorded 2 · other 2",
+                     "Revisions: 4 rounds on 2 packets", "Stale open packets: moved", "Stale status unavailable: missing",
+                     "Gate failures: 2 packets · verification failures: 3 packets",
+                     "Pre-final: pass 1 · warn 3 · fail 5 · no tier block 1"):
+            self.assertIn(line, text)
+        self.assertEqual([line.split()[0] for line in text.splitlines() if line.startswith("  wait-")],
+                         ["wait-7", "wait-12", "wait-11", "wait-10", "wait-9"])
+        self.assertIn(f"wait-7 ({age} {'day' if age == 1 else 'days'})", text)
+
+    def test_c1_existing_branch(self):
+        path = tasks / "moved/tier.json"
+        self.addCleanup(path.write_bytes, path.read_bytes())
+        write_stats_file(path, tier("moved", branch="stable", start_commit=head, history=[{"at": before}]))
+        stale = json.loads(stats("--json"))["stale_open"]
+        self.assertEqual(stale, {"tasks": [], "elsewhere": ["moved"], "unavailable": ["missing"]})
+        self.assertIn("Open packets elsewhere: moved", stats().splitlines())
+        self.assertEqual(json.loads(stats("--json", *cutoff))["stale_open"]["elsewhere"], [])
+
+    def test_c1_events(self):
+        data = json.loads(stats("--json"))
+        self.assertIn("pre_final", data)
+        checks = data["pre_final"]
+        self.assertEqual(checks["gate_failures"], 2)
+        self.assertEqual(checks["verification_failures"], 3)
+        self.assertEqual(checks["no_tier_block"], 1)
+        self.assertEqual(checks["undated"], 1)
+        self.assertEqual(checks["by_gate_status"], {"pass": 1, "warn": 3, "fail": 5})
+        data = json.loads(stats("--json", *cutoff))
+        self.assertEqual(data["packets"]["total"], 12)
+        self.assertEqual(data["revisions"], {"packets": 1, "total": 1})
+        self.assertEqual(data["verification"]["counts"]["pass"], 2)
+        self.assertEqual(data["stale_open"], {"tasks": [], "elsewhere": [], "unavailable": ["missing"]})
+        self.assertEqual(data["pre_final"]["by_gate_status"], {"pass": 1, "warn": 2, "fail": 4})
+        self.assertEqual(data["pre_final"]["gate_failures"], 1)
+        self.assertEqual(data["pre_final"]["verification_failures"], 1)
+        self.assertIsNone(json.loads(stats("--json", "--since", "2027-01-01"))["last_activity"])
+
+    def test_c1_dates(self):
+        dates = home.parent / "dates"
+        for name, at in (("before", "2026-01-01T06:59:59+07:00"), ("on", "2025-12-31T19:00:00-05:00")):
+            write_stats_file(dates / ".agents/tasks" / name / "state.json", {"status": "awaiting_user", "updated_at": at})
+        args = [sys.executable, "-I", "-S", "-B", home / "agent-tier.py", "--root", dates, "stats", "--json"]
+        data = json.loads(subprocess.check_output(args + cutoff))
+        self.assertEqual(data["last_activity"], start)
+        self.assertEqual([w["task"] for w in data["packets"]["waiting"]], ["on"])
+        write_stats_file(dates / ".agents/tasks/on/tier.json", tier("on", history=[{"at": later}, {"at": start}]))
+        self.assertEqual(json.loads(subprocess.check_output(args))["last_activity"], later)
+
+    def test_c2_tier_cohort(self):
+        data = json.loads(stats("--json", *cutoff))
+        self.assertEqual(data["tasks"], {"total": 3, "closed": 0, "open": 3})
+        self.assertEqual(data["warnings"]["pre_final"], {"events": 3, "tasks": 1})
+        self.assertEqual(data["skipped"], 1)
+        original = (tasks / "done/tier.json").read_bytes()
+        self.addCleanup((tasks / "done/tier.json").write_bytes, original)
+        write_stats_file(tasks / "done/tier.json", tier("done", status="closed", history=[]))
+        data = json.loads(stats("--json"))
+        self.assertEqual(data["tasks"], {"total": 6, "closed": 1, "open": 5})
+        self.assertEqual(data["close_minutes_median"], {})
+        self.assertEqual(data["undated_tiers"], ["done", "tier-only"])
+
+    def test_c3_read_only(self):
+        self.assertTrue(os.access(home / "kit-stats.sh", os.X_OK))
+        baseline = snapshot(root)
+        packet = os.open(tasks / "current", os.O_RDONLY)
+        try:
+            fcntl.flock(packet, fcntl.LOCK_EX)
+            stats("--json")
+            self.assertEqual(baseline, snapshot(root))
+            result = summary("--json", root, old, empty)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(baseline, snapshot(root))
+            self.assertEqual(snapshot(empty), {})
+        finally:
+            os.close(packet)
+
+    def test_c3_partial_clone(self):
+        # Checkout fetches the tip tree. Leave the previous tree only at the remote.
+        source = home.parent / "source"
+        subprocess.run(["git", "clone", "-q", root, source], check=True)
+        subprocess.run(["git", "config", "uploadpack.allowFilter", "true"], cwd=source, check=True)
+        (source / "src/app.ts").write_text("new tip\n")
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qam", "new tip"], cwd=source, check=True)
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=root, text=True).strip()
+        for mode in ("tier", "home", "offline", "base"):
+            with self.subTest(mode=mode):
+                project = home.parent / ("partial-" + mode)
+                subprocess.run(["git", "clone", "-q", "--filter=tree:0", source.as_uri(), project], check=True)
+                missing = subprocess.check_output(["git", "rev-list", "--objects", "--missing=print", "HEAD"],
+                                                  cwd=project, text=True)
+                self.assertIn("?" + tree, missing.splitlines())
+                (project / "scripts").mkdir()
+                for script in ("agent-guard.sh", "agent-tier.py"):
+                    shutil.copy2(root / "scripts" / script, project / "scripts")
+                write_stats_file(project / "docs/superpowers/specs/project-tech-stack.json", {"tier_base": "main"})
+                write_stats_file(project / ".agents/tasks/demo/state.json", {"status": "open"})
+                record = tier("demo", start_commit=head)
+                unavailable = ["demo"]
+                if mode == "base":
+                    # The start tree is present, but the merge base tree is missing.
+                    subprocess.run(["git", "checkout", "-qb", "work"], cwd=project, check=True)
+                    subprocess.run(["git", "branch", "-f", "main", "HEAD~1"], cwd=project, check=True)
+                    tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+                    record.update(branch="work", start_commit=tip)
+                    # A packet that began before the first commit would be
+                    # movable here if its base could be read.
+                    packet = project / ".agents/tasks/unborn"
+                    write_stats_file(packet / "state.json", {"status": "open"})
+                    write_stats_file(packet / "tier.json",
+                                     tier("unborn", start_commit="4b825dc642cb6eb9a060e54bf8d69288fbee4904"))
+                    unavailable.append("unborn")
+                write_stats_file(project / ".agents/tasks/demo/tier.json", record)
+                if mode in ("offline", "base"):
+                    subprocess.run(["git", "remote", "set-url", "origin", (home.parent / "absent").as_uri()],
+                                   cwd=project, check=True)
+                baseline = snapshot(project)
+                if mode == "home":
+                    result = summary("--json", project)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)[0]["open"], 1)
+                else:
+                    out = subprocess.check_output(["scripts/agent-guard.sh", "tier", "stats", "--json"], cwd=project)
+                after = snapshot(project)
+                self.assertEqual(after.keys() - baseline.keys(), set())
+                self.assertEqual(baseline, after)
+                if mode != "home":
+                    self.assertEqual(json.loads(out)["stale_open"],
+                                     {"tasks": [], "elsewhere": [], "unavailable": unavailable})
+
+    def test_c3_cat_file_error(self):
+        shim = home.parent / "broken git"
+        shim.mkdir()
+        (shim / "git").write_text("""#!/bin/sh
+echo "$3 $GIT_NO_LAZY_FETCH $GIT_OPTIONAL_LOCKS" >> "$GIT_CALLS"
+if [ "$3" = cat-file ]; then exit 91; fi
+exec "$REAL_GIT" "$@"
+""")
+        (shim / "git").chmod(0o755)
+        calls = shim / "calls"
+        env = dict(os.environ, REAL_GIT=shutil.which("git"), PATH=str(shim) + os.pathsep + os.environ["PATH"],
+                   GIT_CALLS=str(calls), GIT_NO_LAZY_FETCH="0", GIT_OPTIONAL_LOCKS="1")
+        out = subprocess.check_output(["scripts/agent-tier.py", "stats", "--json"], cwd=root, env=env)
+        lines = calls.read_text().splitlines()
+        self.assertIn("cat-file 1 0", lines)
+        self.assertTrue(all(line.endswith(" 1 0") for line in lines), lines)
+        self.assertEqual(json.loads(out)["stale_open"],
+                         {"tasks": [], "elsewhere": [], "unavailable": ["current", "missing", "moved"]})
+
+    def test_c3_ref_query_error(self):
+        shim = home.parent / "broken refs"
+        shim.mkdir()
+        (shim / "git").write_text("""#!/bin/sh
+if [ "$3" = for-each-ref ]; then exit 91; fi
+exec "$REAL_GIT" "$@"
+""")
+        (shim / "git").chmod(0o755)
+        env = dict(os.environ, REAL_GIT=shutil.which("git"), PATH=str(shim) + os.pathsep + os.environ["PATH"])
+        out = subprocess.check_output(["scripts/agent-tier.py", "stats", "--json"], cwd=root, env=env)
+        self.assertEqual(json.loads(out)["stale_open"],
+                         {"tasks": [], "elsewhere": [], "unavailable": ["current", "missing", "moved"]})
+
+    def test_c4_home(self):
+        # Observe the home evaluator at entry, then let it run as installed.
+        evaluator = home / "agent-tier.py"
+        original = evaluator.read_bytes()
+        self.addCleanup(evaluator.write_bytes, original)
+        evaluator.write_bytes(b'''
+import json, os, sys
+with open(os.environ["REPORT_CALLS"], "a") as calls:
+    print(json.dumps([os.getpid(), os.getcwd(), sys.argv[1:], os.environ["TIER_EVENTS"],
+                      os.environ["GIT_NO_LAZY_FETCH"], os.environ["GIT_OPTIONAL_LOCKS"]]), file=calls)
+''' + original)
+        calls = home.parent / "calls"
+        trace = home.parent / "trace"
+        result = summary("--json", old.relative_to(home.parent), empty, GIT_TRACE=str(trace), REPORT_CALLS=str(calls),
+                         GIT_DIR=str(home), GIT_WORK_TREE=str(home), GIT_INDEX_FILE=str(home / "index"),
+                         TIER_EVENTS=str(events), AGENT_STATE_DIR=str(events.parent), AGENT_BOOTSTRAP_HOME=str(old))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row, blank = json.loads(result.stdout)
+        self.assertEqual(row, {"project": str(old), "status": "ok", "version": "2025.01.01.1", "last_activity": later,
+                              "closed": 1, "waiting": 1, "open": 1, "verification_failures": 1,
+                              "gate_failures": 0, "lowered": 1, "raised": 0})
+        self.assertEqual(blank["project"], str(empty))
+        self.assertEqual(blank["status"], "no kit data")
+        first, second = map(json.loads, calls.read_text().splitlines())
+        self.assertNotEqual(first[0], second[0])
+        for call, project in ((first, old), (second, empty)):
+            self.assertEqual(call[1:], [str(project), ["--root", str(project), "stats", "--json"],
+                                        str(project / ".agents/state/session-events.jsonl"), "1", "0"])
+        self.assertIn("refs/heads/stable", trace.read_text())
+        text = summary(old, empty, REPORT_CALLS=str(calls)).stdout.splitlines()
+        self.assertIn("2025.01.01.1", text[0])
+        self.assertIn("no kit data", text[1])
+
+    def test_c4_no_version(self):
+        plain = home.parent / "no lock"
+        write_stats_file(plain / ".agents/tasks/solo/state.json", {"status": "closed"})
+        args = [sys.executable, "-I", "-S", "-B", home / "agent-tier.py", "--root", plain, "stats"]
+        baseline = snapshot(plain)
+        self.assertIn("Packets: 1", subprocess.check_output(args, text=True))
+        self.assertIsNone(json.loads(subprocess.check_output(args + ["--json"]))["last_activity"])
+        self.assertEqual(snapshot(plain), baseline)
+        write_stats_file(plain / ".agents/tasks/local/state.json", {"status": "open"})
+        write_stats_file(plain / ".agents/tasks/local/tier.json", tier("local"))
+        data = json.loads(subprocess.check_output(args + ["--json"]))
+        self.assertEqual(data["stale_open"], {"tasks": [], "elsewhere": [], "unavailable": ["local"]})
+        baseline = snapshot(plain)
+        result = summary("--json", home / "missing", plain)
+        self.assertEqual(result.returncode, 1)
+        bad, row = json.loads(result.stdout)
+        self.assertEqual(bad["status"], "error")
+        self.assertIsNone(row["version"])
+        self.assertEqual((row["last_activity"], row["closed"]), (start, 1))
+        self.assertEqual(snapshot(plain), baseline)
+
+
+unittest.main(argv=["stats"])
+PY
 
 # ---- tier list ----------------------------------------------------------------
 # The packets that are not closed: the ones on the current branch first, then
