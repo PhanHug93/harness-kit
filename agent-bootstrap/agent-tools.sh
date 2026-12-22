@@ -922,7 +922,7 @@ cg_mcp_state() { # claude|codex
 
 cg_show() {
   say "  processes of this install: ${#CG_PIDS[@]}"
-  say "  MCP: Claude Code $(cg_mcp_state claude); Codex $(cg_mcp_state codex)"
+  say "  MCP: Claude Code $(cg_mcp_state claude); Codex $(cg_mcp_state codex) (--tool mcp tests that they start)"
   say "  indexes to rebuild: ${INDEXED[*]:-none}"
 }
 
@@ -961,19 +961,24 @@ cg_stop() {
 }
 
 cg_mcp() {
-  local cmd
+  local cmd node path
   # The command on PATH (a wrapper, say) only when it leads to this install;
   # otherwise this install's own executable.
   cmd="$(command -v codegraph 2>/dev/null || true)"
   if [ -z "$cmd" ] || [ "$(py installs "$PKG" "" "$cmd" 2>/dev/null | cut -f1)" != "$PREFIX" ]; then
     cmd="$PREFIX/bin/codegraph"
   fi
+  # A desktop app that could not read the login shell starts the entry with
+  # the system PATH only, where an npm command does not find its own node.
+  node="$PREFIX/bin/node"
+  [ -x "$node" ] || node="$(command -v node 2>/dev/null || true)"
+  path="${node:+$(dirname "$node"):}/usr/bin:/bin:/usr/sbin:/sbin"
   if command -v claude >/dev/null 2>&1; then
     if py mcphas claude "${PROJECTS[0]:-}"; then
       say "Claude Code: kept your codegraph MCP entry; the kit's entry is:"
-      say "  claude mcp add --scope user codegraph -e DO_NOT_TRACK=1 -e CODEGRAPH_MCP_TOOLS=$MCP_TOOLS -e CODEGRAPH_EXPLORE_MAX_CHARS=8000 -- $cmd serve --mcp"
+      say "  claude mcp add --scope user codegraph -e DO_NOT_TRACK=1 -e CODEGRAPH_MCP_TOOLS=$MCP_TOOLS -e CODEGRAPH_EXPLORE_MAX_CHARS=8000 -e PATH=$path -- $cmd serve --mcp"
     elif run_logged claude mcp add --scope user codegraph -e DO_NOT_TRACK=1 -e "CODEGRAPH_MCP_TOOLS=$MCP_TOOLS" \
-      -e CODEGRAPH_EXPLORE_MAX_CHARS=8000 -- "$cmd" serve --mcp; then
+      -e CODEGRAPH_EXPLORE_MAX_CHARS=8000 -e "PATH=$path" -- "$cmd" serve --mcp; then
       say "Claude Code: added the codegraph MCP server (user scope)"
     else
       warn "claude mcp add failed; see $LOG"
@@ -982,9 +987,9 @@ cg_mcp() {
   if command -v codex >/dev/null 2>&1; then
     if py mcphas codex; then
       say "Codex: kept your codegraph MCP entry; the kit's entry is:"
-      say "  codex mcp add codegraph --env DO_NOT_TRACK=1 --env CODEGRAPH_MCP_TOOLS=$MCP_TOOLS --env CODEGRAPH_EXPLORE_MAX_CHARS=8000 -- $cmd serve --mcp"
+      say "  codex mcp add codegraph --env DO_NOT_TRACK=1 --env CODEGRAPH_MCP_TOOLS=$MCP_TOOLS --env CODEGRAPH_EXPLORE_MAX_CHARS=8000 --env PATH=$path -- $cmd serve --mcp"
     elif run_logged codex mcp add codegraph --env DO_NOT_TRACK=1 --env "CODEGRAPH_MCP_TOOLS=$MCP_TOOLS" \
-      --env CODEGRAPH_EXPLORE_MAX_CHARS=8000 -- "$cmd" serve --mcp; then
+      --env CODEGRAPH_EXPLORE_MAX_CHARS=8000 --env "PATH=$path" -- "$cmd" serve --mcp; then
       say "Codex: added the codegraph MCP server"
     else
       warn "codex mcp add failed; see $LOG"

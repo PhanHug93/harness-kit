@@ -1951,6 +1951,7 @@ rm -rf "$CANONICAL_DIR/install-rtk.sh" "$CANONICAL_DIR"/rtk.bak.* "$CANONICAL_DI
 [[ -x "$CANONICAL_DIR/agent-local-only-check.sh" ]] || fail "canonical installer did not export local-only checker snapshot"
 [[ -x "$CANONICAL_DIR/verify-ai-deps.sh" ]] || fail "canonical installer did not export verifier snapshot"
 [[ -x "$CANONICAL_DIR/agent-tools.sh" ]] || fail "canonical installer did not export agent-tools.sh"
+[[ -x "$CANONICAL_DIR/agent-mcp-check.py" ]] || fail "canonical installer did not export executable agent-mcp-check.py"
 [[ -x "$CANONICAL_DIR/kit-stats.sh" ]] || fail "canonical installer did not export executable kit-stats.sh"
 [[ -f "$CANONICAL_DIR/VERSION" ]] || fail "canonical installer did not export VERSION"
 [[ -f "$CANONICAL_DIR/MANIFEST.md" ]] || fail "canonical installer did not export MANIFEST.md"
@@ -1976,6 +1977,7 @@ for canonical_file in \
   install-git-hooks.sh \
   verify-ai-deps.sh \
   agent-tools.sh \
+  agent-mcp-check.py \
   kit-stats.sh \
   model-profiles/codex-model-profiles.json \
   policies/agent-context-policy.json \
@@ -4411,8 +4413,8 @@ for no_rtk_preset in full infra; do
   git -C "$no_rtk_dir" init -q
   bash "$BOOTSTRAP" --target "$no_rtk_dir" --workflow "$no_rtk_preset" >"$TMP_DIR/out/plain-$no_rtk_preset.out" ||
     fail "plain $no_rtk_preset generation failed"
-  [[ -z "$(find "$no_rtk_dir" -name kit-stats.sh -print)" ]] ||
-    fail "home-only kit-stats.sh generated for $no_rtk_preset"
+  [[ -z "$(find "$no_rtk_dir" \( -name kit-stats.sh -o -name 'agent-mcp-check*' \) -print)" ]] ||
+    fail "home-only kit-stats.sh or agent-mcp-check.py generated for $no_rtk_preset"
   leftovers="$(cd "$no_rtk_dir" && find . \( -path ./.git -o -path ./out \) -prune -o -iname '*rtk*' -print)"
   [[ -z "$leftovers" ]] || fail "rtk files generated in $no_rtk_dir: $leftovers"
   mentions="$(cd "$no_rtk_dir" && { grep -rIlw --exclude-dir=.git --exclude-dir=out --exclude-dir=.tools rtk . || true; })"

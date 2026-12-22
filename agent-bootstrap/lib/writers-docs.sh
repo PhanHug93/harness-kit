@@ -214,10 +214,14 @@ project-local memory MCP server. This kit was tested with agentmemory 0.9.34; `s
 doctor print the upgrade steps when yours is older. Run
 `agentmemory connect claude-code --with-hooks` and
 `agentmemory connect codex --with-hooks` after each upgrade: the hooks feed the
-profile. If `memory_action_create` or `memory_profile` is missing, the MCP
-shim did not reach the server: update the server, start it, then reconnect
-(`/mcp` in Claude Code, a new Codex session). Until then, keep lessons and
-actions in the packet, not in plain memories.
+profile.
+
+If `memory_action_create` or `memory_profile` is missing, or the CodeGraph
+tools are, do not guess and do not reinstall: run
+`scripts/harness-kit.sh --tool mcp`. It starts each MCP entry of Codex and
+Claude Code, names the cause and the next step, and changes nothing. Make a
+change it prints only after the user agrees. Until then, keep
+lessons and actions in the packet, not in plain memories.
 EOF
 
   write_file "$TARGET_DIR/.agents/skills/agentmemory-mcp/agents/openai.yaml" <<'EOF'

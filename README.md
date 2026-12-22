@@ -4,7 +4,7 @@ Use this multi-agent harness kit to coordinate Claude Code and Codex in
 an existing Git project. It adds local instructions, task records and
 verification commands and leaves your application code unchanged.
 
-Current release: [`2026.12.20.1`](agent-bootstrap/VERSION)
+Current release: [`2026.12.23.1`](agent-bootstrap/VERSION)
 
 > The installer below works once the matching tag is published. See the
 > [release notes](CHANGELOG.md) for changes. To try a checkout before tagging,
@@ -47,11 +47,11 @@ Both run the same commands.
 ## Set up by hand
 
 **1. Install the kit** from the project root.
-This installs release `2026.12.20.1`:
+This installs release `2026.12.23.1`:
 
 ```bash
 cd /path/to/project
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.20.1/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.23.1/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Options go after `| bash -s --`: `--to latest` installs the newest release,
@@ -97,7 +97,9 @@ the project's index.
 
 It ends with `done`, or `done with warnings` and the warnings. On a failure it
 prints the error, the log path and the command to go back. Restart Claude Code
-and Codex afterwards; Codex asks once to trust the agentmemory hooks.
+and Codex afterwards; Codex asks once to trust the agentmemory hooks. If a
+session has no CodeGraph or agentmemory tools, see
+[When the tools are missing](#when-the-tools-are-missing).
 
 **4. Later, update the kit:**
 
@@ -114,7 +116,8 @@ kit `2026.11.12.1` or older can also run
 fetches the new kit and hands it the tool.
 
 With the optional shell helpers, `agent-memory-update` and
-`agent-codegraph-update` do the same from any folder, and `agent-upgrade`,
+`agent-codegraph-update` do the same from any folder, `agent-mcp-check` runs
+the check of [missing tools](#when-the-tools-are-missing), and `agent-upgrade`,
 `agent-init` and `agent-update --check` manage a kit copy on your machine; see
 the
 [reference](docs/agent-configs/bootstrap-multi-agent-project/README.md#home-install-and-shell-helpers).
@@ -178,14 +181,15 @@ read its exit code, and report to the user in short sentences.
      (`failed`): show the error lines and `log`, and stop; do not retry with
      other options on your own.
 5. **Never** run `codegraph install`, `codegraph upgrade` or `npm install -g`
-   for these tools yourself, never edit MCP entries in the host settings by
-   hand, never pass `--yes` without the user's agreement, and never print
+   for these tools yourself, never change an MCP entry in the host settings
+   except as `scripts/harness-kit.sh --tool mcp` prints it and the user
+   agreed, never pass `--yes` without the user's agreement, and never print
    `~/.agentmemory/secret`.
 
-The `--json` report of `--tool` has these keys: `schema` (`agent-tools-v1`),
-`tool`, `installed` (`null` when missing), `pin`, `action`, `needs_consent`,
-`optional_steps`, `result` (`checked`, `done`, `done-with-warnings`,
-`failed`), `warnings` and `log`. Exit codes: `0` nothing to do or done, `3`
+The `--json` report of `--tool agentmemory|codegraph` has these keys:
+`schema` (`agent-tools-v1`), `tool`, `installed` (`null` when missing), `pin`,
+`action`, `needs_consent`, `optional_steps`, `result` (`checked`, `done`,
+`done-with-warnings`, `failed`), `warnings` and `log`. Exit codes: `0` nothing to do or done, `3`
 work pending or done with warnings, `1` refused or failed, `2` usage error.
 
 ## Read the result and undo
@@ -587,6 +591,36 @@ CodeGraph, picks the version and the MCP entry. Why `1.6.7`: on two mobile
 projects a full index took 6 s instead of 19–32 s with the same files per
 language, and an edit was searchable in about 2 s; `0.9.7` also indexed
 Git-ignored copies under `.agents/`.
+
+## When the tools are missing
+
+An entry in the settings does not mean the server starts. When Codex or
+Claude Code has no CodeGraph or agentmemory tools, run this in the project,
+also from inside that session:
+
+```bash
+scripts/harness-kit.sh --tool mcp
+```
+
+It starts each entry twice, with the PATH of this shell and with the short
+PATH a desktop app gets when it cannot read your login shell in time (often
+right after a reboot), and prints one line per entry, the change that it saw
+work, and what to do next. It changes nothing.
+
+| It says | Cause | Next |
+| --- | --- | --- |
+| `ok` | the entry starts | open a new session; the old one began before it worked |
+| `FAILS when the app starts with a short PATH` | the command, or its `node`, is outside the system folders | make the printed change, then open a new session |
+| `DOES NOT START` | the same in this shell, or another error it names | as printed |
+| `NO SERVER` | the agentmemory server is down, too old or uses another secret | start or update it, then open a new session |
+| `not testable here` | a sandbox blocks the test | run it in a terminal |
+
+It also names commands your terminal has and this shell lacks (`adb`, `gh`,
+...): quit and reopen the app for those. A changed entry names the folder of
+one Node.js version, so run the check again after you change Node.js.
+`--json` prints `result` (`ok`, `action-needed`, `not-tested`), `entries`,
+`shell` and `next`. Exit codes: `0` every entry starts, `3` something to do or
+not testable, `1` failed, `2` usage error.
 
 ## Supported hosts
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026.12.23.1 — MCP check for missing CodeGraph and agentmemory tools
+
+- New `scripts/harness-kit.sh --tool mcp` (from any folder:
+  `agent-mcp-check`) says why a Codex or Claude Code session has no CodeGraph
+  or agentmemory tools. It starts each MCP entry with the PATH of this shell
+  and with the short PATH a desktop app gets when it cannot read the login
+  shell in time, for example after a reboot. It prints one line per entry, a
+  change that it saw work, the commands this shell lacks, and the next step.
+  It never writes a host setting and shows no secret. It needs only Python
+  3.9, so it also runs inside the session that lost the tools; in a sandbox
+  it says what it could not test.
+- The CodeGraph MCP entry that `--tool codegraph` adds now carries a `PATH`
+  with its own Node.js. Without it the entry failed with `env: node: No such
+  file or directory` when the app had only the system PATH. An entry you
+  already have is kept; `--tool mcp` shows whether it needs the change.
+- The `agentmemory-mcp` skill no longer guesses "the server was not reached"
+  when tools are missing: it sends the agent to `--tool mcp`.
+
 ## 2026.12.20.1 — Upgrade safety, late Stop, stale packet repair and usage report
 
 - Upgrades and installs never write through a linked folder. When a kit

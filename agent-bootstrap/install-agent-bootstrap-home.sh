@@ -241,6 +241,7 @@ agent-update()  { bash "\$AGENT_BOOTSTRAP_HOME/agent-bootstrap-update.sh" --home
 agent-upgrade() { if [ -x scripts/harness-kit.sh ]; then scripts/harness-kit.sh --to latest "\$@"; else bash "\$AGENT_BOOTSTRAP_HOME/harness-kit-one-shot.sh" --to latest "\$@"; fi; }
 agent-memory-update()    { bash "\$AGENT_BOOTSTRAP_HOME/agent-tools.sh" agentmemory "\$@"; }
 agent-codegraph-update() { bash "\$AGENT_BOOTSTRAP_HOME/agent-tools.sh" codegraph "\$@"; }
+agent-mcp-check()        { python3 -I -S -B "\$AGENT_BOOTSTRAP_HOME/agent-mcp-check.py" "\$@"; }
 # <<< agent-bootstrap <<<
 EOF_ZSHRC
 }
@@ -370,6 +371,7 @@ main() {
   copy_file "install-git-hooks.sh" "install-git-hooks.sh"
   copy_file "verify-ai-deps.sh" "verify-ai-deps.sh"
   copy_file "agent-tools.sh" "agent-tools.sh"
+  copy_file "agent-mcp-check.py" "agent-mcp-check.py"
   copy_file "kit-stats.sh" "kit-stats.sh"
   copy_file "model-profiles/codex-model-profiles.json" "model-profiles/codex-model-profiles.json"
   copy_file "policies/agent-context-policy.json" "policies/agent-context-policy.json"
