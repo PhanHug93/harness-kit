@@ -427,7 +427,7 @@ rc="$(run_tools "$TMP/cg-old/bin" -- codegraph --yes --project "$project")"
 kill -0 "$other" 2>/dev/null || fail "an unrelated process was stopped"
 kill -0 "$worker" 2>/dev/null || fail "bin/codegraph-worker was taken for bin/codegraph"
 order "npm install -g --prefix $TMP/cg-old @colbymchenry/codegraph@$CG_PIN" "codegraph telemetry off" \
-  "claude mcp add --scope user codegraph -e DO_NOT_TRACK=1 -e CODEGRAPH_MCP_TOOLS=explore,search,node,callers,callees,impact,status,files -e CODEGRAPH_EXPLORE_MAX_CHARS=8000 -- $TMP/cg-old/bin/codegraph serve --mcp" \
+  "claude mcp add --scope user codegraph -e DO_NOT_TRACK=1 -e CODEGRAPH_MCP_TOOLS=explore,search,node,callers,callees,impact,status,files -e CODEGRAPH_EXPLORE_MAX_CHARS=8000 -e PATH=$TMP/stub:/usr/bin:/bin:/usr/sbin:/sbin -- $TMP/cg-old/bin/codegraph serve --mcp" \
   "codegraph index $project"
 not_called "codex mcp add"
 grep -Fq "Codex: kept your codegraph MCP entry" "$TMP/out" || fail "kept Codex entry not reported"
@@ -439,9 +439,12 @@ not_called "codegraph install"
 new_home
 "$TMP/mkpkg.sh" "$TMP/cg-a" @colbymchenry/codegraph 0.9.7
 "$TMP/mkpkg.sh" "$TMP/cg-b" @colbymchenry/codegraph 0.9.7
+cp "$TMP/stub/node" "$TMP/cg-b/bin/node"
 rc="$(run_tools "$TMP/cg-a/bin" "$TMP/cg-b/bin" -- codegraph --yes --prefix "$TMP/cg-b")"
 [[ "$rc" == 0 ]] || fail "--prefix upgrade exited $rc: $(cat "$TMP/out")"
 grep -Fq -- "-- $TMP/cg-b/bin/codegraph serve --mcp" "$CALLS" || fail "the MCP entry does not name the chosen install"
+# The entry must also start from an app that has only the system PATH.
+grep -Fq -- "-e PATH=$TMP/cg-b/bin:/usr/bin:/bin:/usr/sbin:/sbin -- " "$CALLS" || fail "the MCP entry does not name the install's own node"
 not_called "--prefix $TMP/cg-a"
 
 # A rebuilt index that lost a tracked Kotlin file warns; a lost XML file does not.
@@ -475,9 +478,11 @@ kh="$TMP/kh"
 rc_file="$TMP/zshrc"
 HOME="$TMP/home" PATH="$TMP/stub:$TMP/py:/usr/bin:/bin" bash "$ROOT_DIR/agent-bootstrap/install-agent-bootstrap-home.sh" \
   --home "$kh" --zshrc "$rc_file" --write-zshrc --no-git >"$TMP/out" 2>&1 || fail "installer failed: $(tail -5 "$TMP/out")"
-if ! grep -Fq 'agent-memory-update()' "$rc_file" || ! grep -Fq 'agent-codegraph-update()' "$rc_file"; then
+if ! grep -Fq 'agent-memory-update()' "$rc_file" || ! grep -Fq 'agent-codegraph-update()' "$rc_file" ||
+  ! grep -Fq 'agent-mcp-check()' "$rc_file"; then
   fail "the shell block lacks the tool functions"
 fi
+HOME="$TMP/home" python3 -I -S -B "$kh/agent-mcp-check.py" --help >/dev/null || fail "the exported agent-mcp-check.py does not run"
 [[ -x "$kh/agent-tools.sh" ]] || fail "the installer did not export agent-tools.sh"
 grep -Fq "agentmemory is not installed" "$TMP/out" || fail "the installer did not offer agentmemory"
 printf 'keep me\n# >>> agent-bootstrap >>>\nexport AGENT_BOOTSTRAP_HOME=/elsewhere\n# <<< agent-bootstrap <<<\n' >"$TMP/zshrc-other"

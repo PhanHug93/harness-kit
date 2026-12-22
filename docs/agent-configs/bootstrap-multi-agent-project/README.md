@@ -17,6 +17,7 @@ agent-bootstrap/
 ├── bootstrap-multi-agent-project.sh  # the generator
 ├── agent-bootstrap-update.sh, install-agent-bootstrap-home.sh
 ├── kit-stats.sh                   # compare projects from the home install
+├── agent-mcp-check.py             # why MCP tools are missing (read-only)
 ├── lib/                           # generator libraries; keep beside the entry
 ├── migrations/                    # one-time update steps
 ├── model-profiles/                # legacy defaults, read only during migration
@@ -60,7 +61,11 @@ The block exports `AGENT_BOOTSTRAP_HOME` and defines:
   `agent-tools.sh agentmemory|codegraph`, which shows the plan and asks before
   it installs or upgrades the tool to the version this kit was tested with
   (`--check`, `--yes`, `--json`; see README, "Set up by hand", step 3). In a
-  project, `scripts/harness-kit.sh --tool agentmemory|codegraph` does the same.
+  project, `scripts/harness-kit.sh --tool agentmemory|codegraph` does the same;
+- `agent-mcp-check`: the home's `agent-mcp-check.py`, which starts the MCP
+  entries of both tools and says why one does not work. It changes nothing
+  (`--json`, `--timeout SECONDS`). In a project:
+  `scripts/harness-kit.sh --tool mcp`.
 
 `scripts/install-agent-bootstrap-home.sh` and
 `scripts/bootstrap-multi-agent-project.sh` in the repository are compatibility

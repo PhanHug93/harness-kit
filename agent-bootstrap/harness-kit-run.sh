@@ -118,6 +118,9 @@ Other:
   --tool agentmemory|codegraph [options]
                            check, install or upgrade that tool to the version this kit
                            was tested with (agent-tools.sh; see its --help); no kit run
+  --tool mcp [--json]      start the CodeGraph and agentmemory MCP entries of Codex and
+                           Claude Code and say why one does not work (agent-mcp-check.py);
+                           changes nothing
   -h, --help               show this help
 Old options --no-branch, --allow-dirty, --apply-candidates, --apply-retirements,
 --dry-run, --cache-dir, --home and --retirement-scope are accepted with a note.
@@ -2048,6 +2051,9 @@ main() {
   resolve_target
   if [ -n "$TOOL_NAME" ]; then
     [ "$JSON_OUT" = false ] || TOOL_ARGS+=(--json)
+    if [ "$TOOL_NAME" = mcp ]; then
+      exec python3 -I -S -B "$KIT_DIR/agent-mcp-check.py" --project "$TARGET" ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"}
+    fi
     exec bash "$KIT_DIR/agent-tools.sh" "$TOOL_NAME" --project "$TARGET" ${TOOL_ARGS[@]+"${TOOL_ARGS[@]}"}
   fi
   trap on_exit EXIT

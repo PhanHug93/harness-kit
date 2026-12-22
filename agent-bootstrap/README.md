@@ -6,7 +6,7 @@ This folder is the whole Harness Kit as one copyable bundle. The version is in
 Install, reinstall or update a project from its root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.20.1/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.23.1/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Offline, from a copy of this folder (`--source-dir` is the folder that holds
@@ -43,6 +43,9 @@ by hand" and "Set up with an agent", which an agent reads and follows.
   program even for older projects. The generator leaves it out of projects.
 - `agent-tools.sh`: installs or upgrades agentmemory and CodeGraph to the
   versions this kit was tested with (`scripts/harness-kit.sh --tool NAME`).
+- `agent-mcp-check.py`: starts the CodeGraph and agentmemory MCP entries of
+  Codex and Claude Code and says why one does not work
+  (`scripts/harness-kit.sh --tool mcp`). It changes nothing.
 - `agent-*.sh`, `agent-tier.py`, `detect-agent-tech-stack.sh`,
   `verify-ai-deps.sh`, `install-git-hooks.sh`, `githooks/`: the runtime
   scripts a project receives under `scripts/` (the writers copy them). Run

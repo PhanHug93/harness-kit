@@ -48,6 +48,7 @@ local-only             fast ci-4     par    bash scripts/test-local-only-mode.sh
 retirement             fast ci-4     par    python3 scripts/test-agent-retirement.py
 agentmemory            fast ci-4     par    bash scripts/test-agentmemory-check.sh
 agent-tools            fast ci-4     par    bash scripts/test-agent-tools.sh
+mcp-check              fast ci-4     par    python3 -B scripts/test-agent-mcp-check.py
 rules                  fast ci-4     par    bash scripts/test-rule-inventory.sh
 runner                 fast ci-4     par    bash scripts/test-runner-selftest.sh
 release-pins           fast lint     par    bash scripts/release.sh --check
