@@ -45,6 +45,9 @@ with open(os.environ["HOME"] + "/starts.log", "a") as log:
 if mode == "crash":
     sys.stderr.write("loading\ncannot start with %s\n" % os.environ.get("SOME_VALUE", ""))
     sys.exit(4)
+if mode == "no-program":  # what `env` of Ubuntu 26.04 prints
+    sys.stderr.write("env: 'node': No such file or directory\nenv: use -[v]S to pass options in shebang lines\n")
+    sys.exit(127)
 if mode == "hang":
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     with open(os.environ["HOME"] + "/starts.log", "a") as log:
@@ -209,6 +212,12 @@ class McpCheck(unittest.TestCase):
         self.assertEqual((crash["status"], crash["change"]), ("broken", None))
         self.assertEqual(crash["reason"], "cannot start with ***")
         self.assertNotIn(SECRET, self.printed + self.run_check().stdout)
+
+    def test_the_reason_names_the_missing_program(self):
+        self.codex('[mcp_servers.codegraph]\ncommand = "%s"\nargs = ["no-program"]\nenv = { PATH = "%s" }\n'
+                   % (self.bin / "codegraph", self.node_path))
+        row = self.report(code=3)["by"]["codex", "codegraph"]
+        self.assertEqual((row["status"], row["reason"]), ("broken", "env: 'node': No such file or directory"))
 
     def test_agentmemory_without_its_server(self):
         with socket.socket() as server:

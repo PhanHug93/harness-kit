@@ -250,10 +250,12 @@ def stop(child):
         LIVE.discard(child.pid)
 
 
-def clean(text, env):
-    """The last line of an error, without the values of the entry's settings."""
+def clean(text, env, missing=False):
+    """The line that tells the error, without the values of the entry's settings."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    line = lines[-1] if lines else ""
+    # `env` may print a hint after the line that names the missing program.
+    named = [line for line in lines if missing and re.search(r"(?i)no such file|not found", line)]
+    line = (named or lines or [""])[-1]
     for name, value in env.items():
         if name != "PATH" and len(value) >= 6:
             line = line.replace(value, "***")
@@ -343,10 +345,11 @@ def start(entry, path, timeout):
                 code = child.poll()
                 stop(child)
             errors.seek(0)
-            said = clean(errors.read(65536).decode("utf-8", "replace"), entry["env"])
+            missing = code in (126, 127)  # a wrapper or `env node` did not find its program
+            said = clean(errors.read(65536).decode("utf-8", "replace"), entry["env"], missing)
             if kind == "timeout":
                 return dict(failed, kind=kind, reason="no answer in %d s%s" % (timeout, said and " (%s)" % said))
-            if code in (126, 127):  # a wrapper or `env node` did not find its program
+            if missing:
                 kind = "not-found"
             return dict(failed, kind=kind, reason=said or "it stopped (exit %s)" % code)
     finally:
