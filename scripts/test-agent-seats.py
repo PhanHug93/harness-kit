@@ -838,7 +838,7 @@ def begin_blocked_write(argv):
     fcntl.flock(fd, fcntl.LOCK_EX)
     env = dict(os.environ, SEATS_LOCK_PROBE=lock_probe_marker,
                SEATS_TEST_PYTHON=sys.executable, SEATS_LOCK_HOOK=lock_probe_hook,
-               PATH=lock_probe_dir + os.pathsep + os.environ["PATH"])
+               PATH=lock_probe_dir + os.pathsep + os.environ.get("PATH", os.defpath))
     proc = None
     try:
         proc = subprocess.Popen([BASH, SCRIPT, *argv], cwd=TARGET, env=env,

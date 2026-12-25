@@ -116,3 +116,27 @@ Follow-ups, not in this change:
 - No automated test drives the interactive terminal UI.
 - The five other drift groups still run their setup doctor with the caller's
   home, where a real Codex CLI writes its state.
+
+## 2026-12-26 — CI fix: seat test with `PATH` unset
+
+Why: the pull request's first CI run failed `seats-no-path` on Ubuntu. A
+line added to `scripts/test-agent-seats.py` in the seventh review round read
+`os.environ["PATH"]`, and that suite runs the seat tests with `PATH` unset.
+The suite is in the full tier only, which had not run on this tree before
+the pull request. Three macOS jobs of that run were cancelled before any
+step started (runner capacity), so they showed nothing.
+
+What changed: that one line falls back to `os.defpath`, as the helper near
+the top of the same file already does. No product file changed.
+
+Verification before this commit:
+
+- `test-seats-no-path.sh` failed locally with `KeyError: 'PATH'` before the
+  change and passes after it (227 passed, 1 skipped as before).
+- First CI run, on the first commit: lint with ShellCheck 0.9 and the three
+  other Ubuntu groups passed.
+- `release-smoke.sh` on the real hosts passes: after `cd`, Claude Code's edit
+  guard still refused `AGENTS.md`, and a Codex session with the launcher's
+  options wrote its packet and could not write `.agents/skills/`.
+
+Not done at this commit: the macOS CI groups have not run on this tree.
