@@ -475,6 +475,12 @@ authorization. The launcher injects the original session metadata into child
 shells with per-launch `shell_environment_policy.set` overrides, keeping
 `inherit = "core"` and the `include_only` list (see the
 [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)).
+For a seat it starts in orchestrator mode it sets the turn's identity the same
+way. Codex applies the project's `.codex/config.toml` only in a project you
+trust, so the launcher first asks Codex which variables a shell receives
+(`codex sandbox -- /usr/bin/env`, no model). When the identity would not
+arrive, it passes for that turn the names that do arrive plus the identity,
+and leaves both files alone; when Codex cannot answer, the seat is not started.
 Every subagent handoff carries the same origin, target, source and
 authorization evidence and validates its checkout before writing.
 
@@ -506,7 +512,7 @@ supports. `CODEX_MODEL_PROFILE` is a warning no-op; configure seats instead.
 New Codex seats for `@gate`, `@build` and `@verify` use `gpt-6.3-astra`
 at `xhigh`. Their shared primary model triggers the existing overlap notice.
 For Claude, `seats.json` selects the host. The five `.claude/commands/` files
-request `claude-opus-5-5` at `xhigh` for an explicitly invoked command turn,
+request `claude-opus-5-6` at `xhigh` for an explicitly invoked command turn,
 except `/build` at `medium`. These are project-wide command defaults, including
 when a packet assigns Claude a seat. Plain chat and separately launched agents
 use their own settings. Host restrictions and `CLAUDE_CODE_EFFORT_LEVEL`
@@ -535,8 +541,81 @@ select standalone, then select orchestrator from the new conversation with
 the user's approval. Keep the seat roster intact. Follow a Claude-owned seat
 locally when appropriate. Give independent reviews to a fresh session.
 
-For a Codex-owned seat use exactly
-`.codex/codex-mode.sh @<seat> --task <id> --exec`. The launcher reads the
+On macOS, a sandboxed Codex shell cannot start another Seatbelt sandbox.
+Open Codex at the project root and review the project before granting trust.
+Project trust and hook approvals are separate. After an upgrade, Codex
+skips hooks marked `modified`. Doctor, seat launches and `coordinate`
+warn and let you continue. Review the commands in `/hooks` and approve
+only those you trust. Missing, disabled or unknown project trust stops
+coordination. The launcher uses the CLI's effective
+project layer and never writes trust or MCP settings. Start from a host
+terminal at the project root.
+
+```bash
+# Start a conversation, then choose orchestrator there.
+.codex/codex-mode.sh coordinate --task settings-screen
+# Or close the previous CLI session and supply its UUID in THREAD_ID.
+.codex/codex-mode.sh coordinate --task settings-screen --resume "$THREAD_ID"
+```
+
+This approves `harness_kit.dispatch_seat` for this packet in this CLI
+process. Both the coordinator and worker use `workspace-write`. The
+launcher probes the sandbox first. Host kit programs run from protected
+`.codex/` files. Run `.codex/codex-mode.sh doctor` to check those copies.
+Start with a trusted terminal, CLI and Python outside sandbox-writable
+folders. Before opening the conversation the launcher tests the actual
+workspace policy, including temporary folders and extra writable roots.
+It removes search directories with writable parents, entries or link
+targets and passes that filtered `PATH` to the seat host. A failed probe
+or writable CLI or interpreter stops coordination. If a tool disappears,
+install it in a protected directory and restart `coordinate`.
+**Verification runs project code on the host outside the sandbox.** This
+includes tests the worker just wrote, as with a seat opened in a terminal.
+Review `docs/superpowers/specs/project-tech-stack.json` before starting.
+If it changes, dispatch or close-out refuses the changed contract. Review
+the change and restart `coordinate`. If the coordinator disconnects, check
+`tier report` and obtain approval for `tier retry` on an interrupted seat.
+
+The launcher receives the filtered `PATH` (existing absolute directories
+outside the checkout), `HOME`, `CODEX_HOME`, `TMPDIR`, `SHELL`, `AGENT_WORKSPACE_CONTEXT`,
+`AGENT_HOST_SESSION_ID`, the Codex thread ID and, when set, `JAVA_HOME`,
+`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `GRADLE_USER_HOME`, `DEVELOPER_DIR` and
+`SDKROOT`. Verification inherits this selection plus kit and shell runtime
+variables. The CLI also needs the active provider's `env_key` if configured.
+Set it in the terminal before starting. A missing key stops the launch
+before a seat attempt. The launcher drops the extra key before verification.
+The worker shell still uses the effective Codex environment filter.
+
+A resumed conversation keeps the writable folders it was created with,
+even after your config stops granting them. Before `--resume` opens Codex
+the launcher asks the CLI which folders that conversation keeps and
+repeats the `PATH` test under those rights. A search directory stays
+only when neither that conversation nor a new worker session can write
+it. The launcher refuses when the CLI cannot report the conversation,
+when it belongs to another folder, when it is not `workspace-write`,
+when it uses a permission profile or when the test cannot reproduce its
+folders. A refusal starts no seat
+and changes no packet, trust or config. Check the thread UUID first. To
+continue in a new conversation, finish the running turn, run
+`scripts/agent-guard.sh tier mode standalone --task <id>`, start
+`coordinate` without `--resume` and select orchestrator there with the
+user's approval. A new conversation never takes over the packet by
+itself. The launcher does not recheck folders you grant while a
+conversation is open. Restart `coordinate` after such a change.
+
+Some resumed turns omit workspace metadata. The tool refuses those turns
+before starting a seat. If the CLI cannot confirm just the project root
+or cannot write packet state, stop and use the approved transfer
+procedure above. For unattended CLI use, pass `--exec` instead of
+`--resume` and supply the coordinator prompt on stdin. This starts a new
+conversation and cannot take over an existing coordinator's packet.
+
+Call `dispatch_seat` once with the task id and assigned seat, for example
+`{"task":"settings-screen","seat":"@build"}`. If the tool or Codex turn
+metadata is missing, stop and ask the user for a host handoff. Do not
+retry from a sandboxed shell. A Claude coordinator or a shell outside the
+macOS sandbox can still use `.codex/codex-mode.sh @<seat> --task <id> --exec`.
+Both paths use the same launcher. The launcher reads the
 packet and supplies the seat contract and evidence pointers. Send no additional
 prompt. It checks the tier, open phase, owner, roster, conversation, model,
 effort and large-build gate. It refuses a running seat, stale context,
@@ -564,6 +643,13 @@ This permits one new attempt of the same seat. It never starts one.
 Confirm the packet is still at the intended phase. Never repeat a running
 command. If the launcher died, check that its worker has stopped first.
 
+A seat hands its packet on with `tier advance`. While its run is recorded
+as running, the command only records the request, and nobody else can move
+the packet. The launcher applies the request when the run ends complete
+and prints the move. After a blocked or interrupted run the packet stays in
+the seat's phase: record the retry above, or move on with
+`tier advance --task <id> --reason "<decision>"`.
+
 A coordinated build runs close-out once. Claude Stop checks the worker report
 digest and the working tree against the verification snapshot, including
 local verification settings. It reuses a matching passed result and runs its
@@ -579,6 +665,15 @@ While paused, covered tool calls and further dispatches stop. Resend the new
 message with one of these prefixes. A worker ending while paused or after
 the decision records `context=paused` or `context=changed` in `tier report`.
 Its run stays blocked even if the process returns zero.
+
+Claude Code also sends a `UserPromptSubmit` when a background command or
+agent ends. The hook takes a text made only of whole `<task-notification>`
+blocks for that notice: it does not pause, and a session that is already
+paused stays paused. Each block needs a task id, a status and a summary
+that hold text. When Claude Code sends a `prompt_id`, the id must belong to
+an earlier prompt of the conversation (the marker keeps the last 64 ids,
+never the text); a notice with another id pauses like a message you type.
+Without an id the shape decides. Codex is unchanged.
 
 | Choice | Action |
 | --- | --- |
@@ -854,8 +949,9 @@ The Codex launcher already supplies its selected packet and skips duplicate star
    entries. Inspect Claude Code `/hooks` for `Agent|Task`, context pause,
    `SessionStart`, `UserPromptSubmit`, `Stop` and `StopFailure`. Reopen the session.
 3. Run `scripts/verify-ai-deps.sh` for installed files and
-   `.codex/codex-mode.sh doctor` for trust records. A saved record alone
-   cannot verify the current hook hash. Confirm active hooks in the client.
+   `.codex/codex-mode.sh doctor` for current hook trust. If the CLI cannot
+   verify hooks, doctor warns and reports saved records. Confirm active
+   hooks in the client.
 4. For packet work, check the live assignment with
    `scripts/agent-seats.sh check <seat> --host <claude|codex> --task <id>`.
    Follow the seat contract. In a direct Codex build, run the required
@@ -891,6 +987,15 @@ one) follows the project roster.
 another host. Without `--task` they use the only open packet, else the
 project roster. `tier set` prints the tier's seats; `tier close` prints the
 final arrangement and the number of changes.
+
+Closing a packet changes no tracked file: a tree that was clean before
+`tier close` is clean after it, and your own staged, unstaged and untracked
+changes stay as they are. A journal entry
+(`docs/superpowers/plans/<topic>/journal.md`) is written in the commit it
+describes and is complete before the push or PR/MR; it states only what is
+done and proven by then. What comes after that commit (remote CI, the PR/MR
+link, the merge commit, your final decision) is recorded in the packet's
+`user-decision.md`, never in the journal.
 
 Upgrades from older releases:
 

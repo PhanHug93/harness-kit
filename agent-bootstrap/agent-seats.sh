@@ -1406,7 +1406,11 @@ def direct_session(host):
             out(f"You coordinate {task} in orchestrator mode. Read scripts/agent-guard.sh tier report --task {task}.")
             ensure_no_worker(checked_packet(task))
             if assigned == "codex":
-                out(f"Only if approved and due, run .codex/codex-mode.sh @{seat} --task {task} --exec once. "
+                how = f".codex/codex-mode.sh @{seat} --task {task} --exec"
+                if host == "codex":
+                    how = (f"dispatch_seat(task={task}, seat=@{seat}) if available. "
+                           f"Otherwise use {how} only outside the macOS sandbox")
+                out(f"Only if approved and due, dispatch once. Use {how}. "
                     "Summarize the answer, evidence and unresolved issues. Never retry automatically.")
                 return
             if seat in ("verify", "audit"):
@@ -2188,11 +2192,11 @@ case "$cmd" in
       python3 -I -S -c "$SEATS_PY" "$cmd" "$@"
     ;;
   show|validate|suggest|wizard|set|init|reset|render|roster-block|resolve|model-info|conflict|model-overlap|roster-check|use|history|check|handoff|basis|open-packet|tier-line|close-line)
-    python3 -c 'import sys' >/dev/null 2>&1 || fail "python3 is required (a working interpreter, not the macOS command-line-tools stub)"
+    python3 -I -S -c 'import sys' >/dev/null 2>&1 || fail "python3 is required (a working interpreter, not the macOS command-line-tools stub)"
     shift
     SEATS_FILE="$SEATS_FILE" LEGACY_PROFILES="$LEGACY_PROFILES" AGENTS_MD="$AGENTS_MD" \
       AGENT_SEATS_PROJECT_ROOT="$SEATS_PROJECT_ROOT" SEATS_HOOK="$SCRIPT_DIR/agent-hook.sh" \
-      python3 -c "$SEATS_PY" "$cmd" "$@"
+      python3 -I -S -c "$SEATS_PY" "$cmd" "$@"
     ;;
   -h|--help|help|"")
     usage

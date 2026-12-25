@@ -1460,39 +1460,62 @@ def new_record(task, branch, head):
     }
 
 
+def host_name():
+    """Where this command runs: codex, claude or terminal (a plain shell). The
+    same variables name the conversation in coordinator()."""
+    env = os.environ
+    if env.get("CODEX_THREAD_ID") or env.get("CODEX_HARNESS_SESSION") == "1":
+        return "codex"
+    if env.get("CLAUDECODE") == "1" or env.get("CLAUDE_CODE_SESSION_ID"):
+        return "claude"
+    return "terminal"
+
+
 def history_entry(event, tier, printed_by, recorded_by=None, answer=None, reason=None, base=None, overrode=()):
     entry = {
         "at": now(), "event": event, "tier": tier, "printed_by": printed_by,
         "recorded_by": recorded_by or printed_by,
+        # printed_by is who decided; host is where the command ran.
+        "host": host_name(),
         "host_session": os.environ.get("AGENT_HOST_SESSION_ID") or None,
         "answer": answer, "reason": reason,
     }
     if base is not None:
         entry["base"] = base  # the --base this set gave
     if overrode:
-        entry["overrode"] = list(overrode)  # the negative reviews this lowering went past
+        entry["overrode"] = list(overrode)  # the reviews this set, move or close went past
     return entry
 
 
-def spec_owner(task):
-    """state.json owner for phase analysis: the host class of the @spec
-    occupant in the packet's seats.json, else in docs/agent-configs/seats.json;
-    claude when unknown."""
+def seat_host(task, seat):
+    """The host of a seat's occupant in the packet's seats.json, else in
+    docs/agent-configs/seats.json; None when unknown."""
     try:
         packet = read_json(os.path.join(TASKS_DIR, task, "seats.json"), missing=None)
         if packet is not None:
-            host = packet["seats"]["spec"]["host"]
+            host = packet["seats"][seat]["host"]
         else:
-            host = read_json(SEATS_PATH)["seats"]["spec"]["occupant"]["host"]
+            host = read_json(SEATS_PATH)["seats"][seat]["occupant"]["host"]
     except (TierError, KeyError, TypeError):
+        return None
+    return host if isinstance(host, str) and host else None
+
+
+def seat_owner(task, seat):
+    """state.json owner and occupant for the phase of a seat: the host class
+    of the seat's occupant; claude when unknown."""
+    host = seat_host(task, seat)
+    if host is None:
         return "claude", None
     if host in ("claude", "codex"):
         return host, None
     if host == "human":
         return "user", None
-    if isinstance(host, str) and host:
-        return "agent", {"host": host}
-    return "claude", None
+    return "agent", {"host": host}
+
+
+def spec_owner(task):
+    return seat_owner(task, "spec")
 
 
 def seats_line(*argv):
@@ -1704,19 +1727,21 @@ def verify_human_ok(pairs, push=False):
                             for name, value in pairs if name == "pr")
 
 
-def file_review_state(path, part, seat, push=False):
+def file_review_state(path, part, seat, push=False, newest=False):
     """absent, pending, negative or passed for one review file (spec rule 3).
     absent: no file, or no attempt in it. The latest attempt with a verdict
     for the seat's key decides: negative, or passed when it is also the
     newest attempt; anything else is pending. A value that is not a verdict
-    word (a note in the findings, a template line) is ignored."""
+    word (a note in the findings, a template line) is ignored. newest: only
+    the newest attempt counts, so an attempt left without a verdict is
+    pending whatever an older one said (the review a turn just wrote)."""
     _, key, negative, passing, _ = REVIEWS[seat]
     sections = attempts(path, part)
     if not sections:
         return "absent"
     pairs = next((found for found in reversed(sections)
                   if any(name == key and review_word(value) for name, value in found)), None)
-    if pairs is None:
+    if pairs is None or (newest and pairs is not sections[-1]):
         return "pending"
     words = [word for word in (review_word(value) for name, value in pairs if name == key) if word]
     if any(word in negative for word in words):
@@ -2178,7 +2203,7 @@ def context_event(args, payload, event):
                 check_tool(key)
         elif event == "UserPromptSubmit":
             with ticket.decision() as ordered:
-                token = prompt_event(path, key, payload, event)
+                token = prompt_event(path, key, payload, event, args.host)
             if token and ordered:
                 record_owner(path, key, token, ticket)
         else:
@@ -2247,24 +2272,103 @@ def write_turn(path, state):
     try:
         write_json(path, state)
     except OSError as exc:
-        if exc.errno not in (errno.EFBIG, errno.ENOSPC, errno.EDQUOT) or not state.keys() & {"token", "owner"}:
+        if (exc.errno not in (errno.EFBIG, errno.ENOSPC, errno.EDQUOT)
+                or not state.keys() & {"token", "owner", "prompts"}):
             raise
         state.pop("owner", None)
         state.pop("token", None)
+        state.pop("prompts", None)
         write_json(path, state)
         warn("Saved the turn without window tracking. Check free space and file limits.")
 
 
-def prompt_event(path, key, payload, event):
+# Claude Code tells the agent that a background command or agent ended by
+# sending a prompt, also in the middle of a turn. Only whole notices count:
+# blocks made of parts (<task-id> first, with <status> and <summary>, each
+# given once and holding text), and no text between the parts or outside
+# the blocks.
+# Anything else is the user's message. So is a notice whose prompt id this
+# conversation has not seen: sent_before() below.
+NOTICE_OPEN, NOTICE_CLOSE = "<task-notification>", "</task-notification>"
+NOTICE_PART = re.compile(r"\s*<([a-z][a-z-]*)>(.*?)</\1>", re.S)
+NOTICE_NEEDS = {"task-id", "status", "summary"}
+PROMPT_IDS = 64  # how many prompt ids a conversation keeps
+
+
+def host_notice(host, prompt):
+    """One pass over the text: a hook must stay fast on any paste."""
+    if host != "claude" or not isinstance(prompt, str):
+        return False
+    blocks = prompt.split(NOTICE_CLOSE)
+    if len(blocks) < 2 or blocks.pop().strip():
+        return False
+    for block in blocks:
+        block = block.lstrip()
+        if not block.startswith(NOTICE_OPEN):
+            return False
+        body, names, filled, at = block[len(NOTICE_OPEN):], [], set(), 0
+        while True:
+            part = NOTICE_PART.match(body, at)
+            if not part:
+                break
+            names.append(part.group(1))
+            if part.group(2).strip():
+                filled.add(part.group(1))
+            at = part.end()
+        if (body[at:].strip() or names[:1] != ["task-id"]
+                or any(names.count(name) != 1 or name not in filled for name in NOTICE_NEEDS)):
+            return False
+    return True
+
+
+def prompt_id(payload):
+    """The id Claude Code gives a prompt, when it is a short text."""
+    value = payload.get("prompt_id")
+    return value if isinstance(value, str) and 0 < len(value) <= 128 else None
+
+
+def sent_before(state, payload):
+    """False only for an id this conversation has not kept: a message the
+    user types has an id of its own, while a notice carries the id of a
+    prompt the host sent before (seen on Claude Code 2.1.357, for a command
+    that ended in the turn that started it). The id is a hint, not proof.
+    When the prompt or the turn record has no id, the shape alone decides."""
+    incoming, known = prompt_id(payload), state.get("prompts")
+    return incoming is None or not string_list(known) or not known or incoming in known
+
+
+def keep_prompt_id(state, host, payload):
+    """Keeps the id of a prompt of the user, never its text."""
+    incoming = prompt_id(payload) if host == "claude" else None
+    if incoming:
+        known = state.get("prompts")
+        known = [item for item in known if item != incoming] if string_list(known) else []
+        state["prompts"] = (known + [incoming])[-PROMPT_IDS:]
+
+
+def prompt_event(path, key, payload, event, host=None):
     """Decide a prompt under the lock. Return a token only if a new turn
     was accepted and its window can be tracked."""
     state = turn_state(key)
     turn = payload.get("turn_id") or ""
+    if ((state.get("active") or state.get("paused")) and host_notice(host, payload.get("prompt"))
+            and sent_before(state, payload)):
+        # Not the user's input: it never pauses the turn and is never held
+        # back. A pause the user has not answered yet stays.
+        if state.get("paused"):
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext":
+                  "A background command ended. The conversation is still paused for the user's "
+                  "MERGE or REPLACE answer: start nothing new, and say so in one line."}}))
+        return
     if state.get("active") or state.get("paused"):
         prompt = payload.get("prompt") or ""
         match = re.match(r"^\s*(MERGE|GỘP|REPLACE|NẠP CHỒNG)\s*:\s*(?=\S)", prompt, re.I)
         if not state.get("paused") or not match:
             state["paused"] = True
+            if not host_notice(host, prompt):
+                # Held back, yet a prompt the host sent: a later notice may
+                # carry its id. A notice with an unknown id is not kept.
+                keep_prompt_id(state, host, payload)
             write_turn(path, state)
             print(json.dumps({"decision": "block", "reason":
                   "Tạm dừng. Gửi lại yêu cầu mới với MERGE: để gộp hoặc REPLACE: để dừng phạm vi cũ "
@@ -2294,6 +2398,7 @@ def prompt_event(path, key, payload, event):
             state["recent"] = (recent + [fingerprint])[-4:]
     token = secrets.token_hex(8)
     state.update(active=True, paused=False, turn=turn, owner=None, token=token)
+    keep_prompt_id(state, host, payload)
     write_turn(path, state)
     return turn_token(state)
 
@@ -2314,6 +2419,18 @@ def record_owner(path, key, token, ticket):
         return
 
 
+def codex_dispatch(task, seat):
+    """A sandboxed Mac session cannot start another Seatbelt sandbox."""
+    launcher = f".codex/codex-mode.sh @{seat} --task {task} --exec"
+    if not os.environ.get("CODEX_THREAD_ID"):
+        return launcher
+    tool = f"dispatch_seat(task={task}, seat=@{seat})"
+    if sys.platform == "darwin" and os.environ.get("CODEX_SANDBOX"):
+        return (f"{tool} if available. Otherwise stop and ask the user to resume from the host terminal "
+                f"with .codex/codex-mode.sh coordinate --task {task} --resume <thread-uuid>")
+    return f"{tool} if available, else {launcher}"
+
+
 def print_mode(record):
     if not record.get("declared"):
         return
@@ -2323,8 +2440,8 @@ def print_mode(record):
         print("Ask the user to choose standalone or orchestrator before continuing. "
               f"Record with scripts/agent-guard.sh tier mode <choice> --task {record['task_id']}")
     elif mode == "orchestrator":
-        print("Coordinate one seat at a time in this conversation. For the current Codex seat run "
-              f".codex/codex-mode.sh @<seat> --task {record['task_id']} --exec. "
+        print("Coordinate one seat at a time in this conversation. For the current Codex seat use "
+              f"{codex_dispatch(record['task_id'], '<seat>')}. "
               f"Summarize scripts/agent-guard.sh tier report --task {record['task_id']}. "
               "No native subagents. Stop on failure. Hand off independent Claude reviews.")
 
@@ -2686,6 +2803,20 @@ def op_turn(args):
     with packet_lock(packet, required=True):
         record = load_tier(path, args.task)
         runs = read_runs(packet)
+        if args.command == "turn-interrupt":
+            # A disconnect can arrive before the launcher receives its receipt.
+            # Only finalize the active reservation for this host and launcher.
+            key = coordinator()
+            run = next((r for r in reversed(runs) if r["status"] == "running"
+                        and r["coordinator"] == key and r["pid"] == args.pid), None)
+            if run is None:
+                return
+            run.update(status="interrupted", exit=130, finished=now(), verification="not_run",
+                       seconds=round(max(0, time.time() - run["start_time"]), 2))
+            write_json(os.path.join(packet, "orchestration.json"), runs)
+            with ledger_for(args.task) as ledger:
+                ledger.add(seconds=run["seconds"], unknown=1)
+            return
         if args.command == "turn-start":
             if not record:
                 raise TierError("no declared tier")
@@ -2729,7 +2860,8 @@ def op_turn(args):
                         count = len(attempts(review_path) or [])
                         run["review"] = ("absent" if not count else
                                          "stale" if count <= run["prior_attempts"] else
-                                         file_review_state(review_path, None, tag))
+                                         # The attempt this turn added must hold the verdict.
+                                         file_review_state(review_path, None, tag, newest=True))
                     except TierError:
                         run["review"] = "unreadable"
                     ok = ok and run["review"] in ("passed", "negative")
@@ -2754,6 +2886,24 @@ def op_turn(args):
                         ledger.add(unknown=1)
                     output = run_line(run) + "\n" + ledger.summary()
         write_json(os.path.join(packet, "orchestration.json"), runs)
+        asked = run.get("handoff") if args.command == "turn-end" else None
+        if isinstance(asked, dict):
+            # The seat asked for its handoff while it ran. It takes effect
+            # here, under the same lock, and only after a complete turn.
+            wanted = [asked.get(name) for name in ("to", "reason", "action", "by", "host")]
+            if run["status"] != "complete":
+                output += (f"\nHandoff not applied: @{run['seat']} asked for {asked.get('from')} -> "
+                           f"{asked.get('to')}, and its turn ended {run['status']}.")
+            elif not all(item is None or isinstance(item, str) for item in wanted):
+                output += "\nHandoff not applied: the request kept with the run is damaged. Run tier advance."
+            else:
+                try:
+                    _, _, _, lines, notes = advance_packet(args.task, *wanted[:4], runs, host=wanted[4])
+                    output += "\n" + "\n".join(lines)
+                    for note in notes:
+                        warn(note)
+                except TierError as exc:
+                    output += f"\nHandoff not applied: {exc}"
     print(output)
     if args.command == "turn-end" and run["status"] != "complete":
         raise TierError("seat blocked. Inspect its evidence and ask before retrying")
@@ -2966,6 +3116,18 @@ def op_show(args):
                 line += f" · measured {result['tier']}, above the tier"
             if missing:
                 line += f" · {joined_seats(missing)} review{'s' if len(missing) > 1 else ''} still needed"
+        else:
+            missing = []
+        packet = packet_paths(task)[0]
+        if record["status"] == "open" and declared in TIERS:
+            pending = [name for name in missing_reviews(packet, declared) if name not in missing]
+            if pending:
+                line += f" · {joined_seats(pending)} review{'s' if len(pending) > 1 else ''} not passed yet"
+        else:
+            closing = next((entry for entry in reversed(record["history"]) if entry.get("event") == "close"), {})
+            past = [name for name in closing.get("overrode") or [] if name in REVIEWS]
+            if past:
+                line += f" · closed without {joined_seats(past)} review{'s' if len(past) > 1 else ''}"
         if note:
             line += f" · {note}"
         print(line)
@@ -3077,6 +3239,14 @@ def op_close(args):
             state = minimal_state(task, record["declared"] or "large", record["start_commit"])
         if not isinstance(state, dict):
             raise TierError(f"{display(state_path)} is not a JSON object; fix it, then close again")
+        # A close before the tier's reviews pass is the user's call: it needs
+        # their words, and the record keeps the seats it went past.
+        pending = missing_reviews(packet, record["declared"]) if record["declared"] in TIERS else []
+        if pending and args.reason is None:
+            many = len(pending) > 1
+            raise TierError(f"{joined_seats(pending)} review{'s have' if many else ' has'} no passing latest attempt "
+                            f"({record['declared']} tier). Run {'them' if many else 'it'} first, or close anyway with "
+                            "--reason TEXT (the user's words)")
         at = now()
         # The state contract: closed goes with phase closed and closed_by user;
         # a seat tag, when present, follows the phase (closed -> @owner).
@@ -3084,16 +3254,342 @@ def op_close(args):
         if "seat" in state:
             state["seat"] = "@owner"
         record.update({"status": "closed", "closed_at": at, "closed_by": "user"})
-        record["history"].append(history_entry("close", record["declared"], "user"))
+        record["history"].append(history_entry("close", record["declared"], "user", reason=args.reason,
+                                               overrode=pending))
         # state.json first: if a write fails, the tier stays open and close can run again.
         write_json(state_path, state)
         write_json(tier_path, record)
         if read_active() == task:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(ACTIVE_PATH)
+    if pending:
+        warn(f"closed without a passing {joined_seats(pending)} review (reason: {one_line(args.reason)})")
     print(f"Tier closed: {record['declared'] or 'not set'} (task {task})")
     line = seats_line("close-line", "--task", task)
     if line:
+        print(line)
+
+
+# ---- tier advance: the packet's phase ----
+# The path of each tier, and the moves each seat may make (the Exits lists of
+# docs/agent-configs/agent-mode-contracts.md). A forward move is the next
+# phase of the path; resolution is always the user's.
+PATHS = {
+    "small": ("analysis", "implementation", "resolution"),
+    "medium": ("analysis", "implementation", "verification", "resolution"),
+    "large": ("analysis", "technical_review", "implementation", "verification", "cross_review", "resolution"),
+}
+EXITS = {
+    "analysis": ("technical_review", "implementation", "resolution"),
+    "technical_review": ("analysis", "implementation", "resolution"),
+    "implementation": ("verification", "technical_review", "analysis", "resolution"),
+    "verification": ("implementation", "cross_review", "resolution"),
+    "cross_review": ("implementation", "resolution"),
+}
+PHASE_SEAT = {phase: name for name, phase in PHASES.items()}
+# The review a forward move leaves behind.
+PHASE_REVIEW = {"technical_review": "@gate", "verification": "@verify", "cross_review": "@audit"}
+MAX_ROUNDS = 2
+PHASE_ACTIONS = {
+    "analysis": "@spec: close the spec gap, then tier advance",
+    "technical_review": "@gate: check the spec, write the plan and gate-review.md",
+    "implementation": "@build: implement, then run pre-final",
+    "verification": "@verify: review the diff and the build evidence in verify-review.md",
+    "cross_review": "@audit: independent cross-review in audit-review.md",
+    "resolution": "the user decides: close, another bounded pass or an earlier phase",
+}
+
+
+def allowed_moves(phase, path):
+    """Where a packet may go from phase: back along its seat's Exits, on to
+    the next phase of the path, or to resolution."""
+    if phase == "resolution":
+        return list(path[:-1])
+    here = path.index(phase)
+    return [target for target in EXITS[phase]
+            if target in path and (path.index(target) <= here + 1 or target == "resolution")]
+
+
+def next_line(task, target, mode):
+    """Who has the packet now, and how that seat starts. A packet that still
+    waits for its mode says that first: no seat starts before the choice."""
+    if target == "resolution":
+        return (f"Next: the user decides. Close: scripts/agent-guard.sh tier close --task {task}. "
+                f"Another pass or an earlier phase: tier advance --task {task} --to <phase> --reason TEXT")
+    name = PHASE_SEAT[target]
+    host = seat_host(task, name)
+    if host == "codex":
+        how = ": " + (codex_dispatch(task, name) if mode == "orchestrator"
+                      else f".codex/codex-mode.sh @{name} --task {task}")
+    elif host == "claude":
+        how = f": /{name} {task}"
+    else:
+        how = ""
+    seat = f"@{name}" + (f" on {host}" if host else "") + how
+    if mode == "pending":
+        return ("Next: ask the user for standalone or orchestrator and record it: "
+                f"scripts/agent-guard.sh tier mode <choice> --task {task}. Then {seat}")
+    return "Next: " + seat
+
+
+def roster_gap(task, seat):
+    """The packet roster, when it exists and names no host for the seat."""
+    path = os.path.join(TASKS_DIR, task, "seats.json")
+    if not os.path.lexists(path):
+        return None
+    try:
+        host = read_json(path)["seats"][seat]["host"]
+    except (TierError, KeyError, TypeError):
+        return path
+    return None if isinstance(host, str) and host else path
+
+
+def recorded_rounds(history):
+    """Returns to implementation the history shows since the user last let
+    the packet leave resolution. A move state.json never got is not one."""
+    count = 0
+    for entry in history:
+        if not isinstance(entry, dict) or entry.get("event") != "advance" or entry.get("applied") is False:
+            continue
+        if entry.get("from") == "resolution":
+            count = 0
+        elif entry.get("to") == "implementation" and entry.get("from") in ("verification", "cross_review"):
+            count += 1
+    return count
+
+
+def started_seat():
+    """True inside a seat that a coordinator's launcher started."""
+    return bool(os.environ.get("AGENT_ORCH_PARENT") or os.environ.get("AGENT_ORCH_RUN"))
+
+
+def own_turn(run, task):
+    """True for the seat the launcher started for this run: it holds the id
+    of the run and its task, next to the coordinator's key and the generation
+    the run began with. The key and the generation alone are the same for
+    every seat one conversation starts, also for a run that has ended."""
+    env = os.environ
+    return (env.get("AGENT_ORCH_RUN") == run["id"] and env.get("AGENT_ORCH_TASK") == task
+            and env.get("AGENT_ORCH_PARENT") == run["coordinator"]
+            and env.get("AGENT_ORCH_GENERATION", "") == run["generation"])
+
+
+def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None):
+    """Checks one move under the packet lock and, unless dry, writes what
+    follows from it: phase, seat, owner, status, revision_rounds,
+    requested_action. Returns (the phase state.json held, the target, who
+    moved it, the lines to print, the notes to warn about)."""
+    packet, tier_path, state_path = packet_paths(task)
+    notes, counted = [], False
+    record = load_tier(tier_path, task)
+    if record is None or record["declared"] not in TIERS:
+        raise TierError(f"task {task} has no declared tier; run tier set first")
+    if record["status"] == "closed":
+        raise TierError(f"task {task} is closed; use a new task id for new work")
+    tier = record["declared"]
+    if not os.path.lexists(state_path):
+        state = minimal_state(task, tier, record["start_commit"])
+    else:
+        try:
+            state = read_json(state_path)
+        except TierError as exc:
+            raise TierError(f"{exc}; fix it, then advance again")
+        if not isinstance(state, dict):
+            raise TierError(f"{display(state_path)} is not a JSON object; restore it, or delete it so that "
+                            "the next advance writes a new one at analysis")
+    if state.get("task_id") not in (None, task):
+        raise TierError(f"{display(state_path)} belongs to task {shown(str(state.get('task_id')))}, "
+                        f"not {task}; fix task_id, then advance again")
+    found, target, path = state.get("phase"), to, PATHS[tier]
+    # A phase that is not a word is off every path: only a repair moves it.
+    phase = found if isinstance(found, str) else None
+    if phase == "closed" or state.get("status") == "closed":
+        raise TierError(f"task {task} is closed in state.json; use a new task id for new work")
+    was = phase
+    here = path.index(phase) if phase in path else None
+    route = " -> ".join(path)
+    if target is None:
+        if here is None:
+            raise TierError(f"phase {shown(str(found))} is not on the {tier} path ({route}); "
+                            "repair it with --to <phase> --reason TEXT")
+        if phase == "resolution":
+            raise TierError(f"nothing follows resolution: the user decides. Close with tier close --task {task}, "
+                            "or go back with --to <phase> --reason TEXT")
+        target = path[here + 1]
+    if target == phase:
+        raise TierError(f"task {task} is already in {phase}")
+    if target not in path:
+        raise TierError(f"{target} is not on the {tier} path ({route})")
+    if here is None:
+        kind = "repair"
+    elif phase == "resolution":
+        kind = "decision"
+    elif target not in allowed_moves(phase, path):
+        raise TierError(f"{phase} -> {target} is not a move the seat contracts allow at {tier}; "
+                        f"from {phase}: {', '.join(allowed_moves(phase, path))}")
+    elif path.index(target) == here + 1:
+        kind = "forward"
+    else:
+        kind = "escalation" if target == "resolution" else "return"
+    if reason is None and kind in ("repair", "decision", "escalation"):
+        raise TierError({
+            "repair": f"phase {shown(str(found))} is not on the {tier} path; a repair needs --reason TEXT",
+            "decision": "leaving resolution is the user's decision; give their words with --reason TEXT",
+            "escalation": f"{phase} -> resolution leaves the {tier} path early; say why with --reason TEXT",
+        }[kind])
+    if target != "resolution":
+        gap = roster_gap(task, PHASE_SEAT[target])
+        if gap:
+            raise TierError(f"{display(gap)} names no host for @{PHASE_SEAT[target]}; repair it with "
+                            f"scripts/agent-seats.sh use project --task {task} --reason TEXT, then advance again")
+    # The history is written before state.json, with "applied": false until
+    # state.json has the move. The last move that still carries the mark
+    # either reached state.json after all (only the mark is cleared), or is
+    # finished below by the same request, or stays as a move that never
+    # took place. Entries without the mark are moves that happened.
+    history = record["history"]
+    last = next((entry for entry in reversed(history) if entry.get("event") == "advance"), None)
+    stalled = None
+    if last is not None and last.get("applied") is False:
+        if phase is not None and last.get("to") == phase:
+            del last["applied"]
+        elif last.get("from") == was:
+            stalled = last
+    # The count never falls below what the history shows.
+    rounds = state.get("revision_rounds", 0)
+    recorded = recorded_rounds(history)
+    if type(rounds) is not int or rounds < 0:
+        notes.append(f"revision_rounds was not a count; the history shows {recorded}")
+        rounds = recorded
+    elif rounds < recorded and kind != "decision":
+        notes.append(f"revision_rounds was {rounds}; the history shows {recorded}")
+        rounds = recorded
+    # A seat the coordinator started hands its packet on by ending its turn
+    # complete. After a blocked or interrupted run the user decides.
+    if record.get("mode") == "orchestrator" and phase in PHASE_SEAT:
+        prior = next((run for run in reversed(runs) if run["seat"] == PHASE_SEAT[phase]), None)
+        if prior and prior["status"] in ("blocked", "interrupted") and prior["revision"] >= rounds:
+            ended = "ended blocked" if prior["status"] == "blocked" else "was interrupted"
+            if reason is None:
+                raise TierError(f"the last @{prior['seat']} run {ended}, so {phase} -> {target} waits for the user: "
+                                f"a retry (scripts/agent-guard.sh tier retry --task {task} --run {prior['id']} "
+                                "--reason TEXT), or this move with --reason TEXT")
+            notes.append(f"moving on although the last @{prior['seat']} run {ended} (reason: {one_line(reason)})")
+    overrode = []
+    if kind == "forward" and phase in PHASE_REVIEW:
+        review = PHASE_REVIEW[phase]
+        try:
+            verdict = review_state(packet, review)
+        except TierError as exc:
+            verdict = f"unreadable: {exc}"
+        if verdict != "passed":
+            if reason is None:
+                back = "analysis" if phase == "technical_review" else "implementation"
+                raise TierError(f"{REVIEWS[review][0]} has no passing latest attempt ({verdict}), so {phase} -> "
+                                f"{target} waits. Go back with --to {back}, or move on without it with "
+                                "--reason TEXT")
+            overrode = [review]
+            notes.append(f"moving on although the latest {review} review is {verdict} (reason: {one_line(reason)})")
+    if kind == "return" and target == "implementation" and phase in ("verification", "cross_review"):
+        # The seat contracts: only returns to implementation count, and
+        # after the second one the user decides on another pass.
+        if rounds >= MAX_ROUNDS:
+            raise TierError(f"{MAX_ROUNDS} revision rounds are used, so the user decides on another pass: "
+                            f"tier advance --task {task} --to resolution --reason TEXT")
+        rounds, counted = rounds + 1, True
+    if kind == "decision":
+        rounds = 0  # the user allowed another pass
+    by = by or ("user" if phase == "resolution" or phase not in PHASE_SEAT else "@" + PHASE_SEAT[phase])
+    # The same request as the stalled move finishes it. A request that
+    # differs (another target, reason, reviewer or review state, tier or
+    # host) is a move of its own: the stalled one keeps its mark and is not
+    # counted, and the history names the tier and the host that made the move.
+    finishing = bool(stalled and stalled.get("to") == target and stalled.get("reason") == reason
+                     and (stalled.get("overrode") or []) == overrode and stalled.get("printed_by") == by
+                     and stalled.get("tier") == tier and stalled.get("host") == (host or host_name()))
+    if finishing:
+        notes.append(f"finishing the move the history recorded at {stalled.get('at')}: state.json did not have it")
+    elif stalled:
+        notes.append(f"the history holds a move {shown(str(found))} -> {stalled.get('to')} that state.json never got; "
+                     "it stays there marked as not applied, and this move is recorded after it")
+    if target == "resolution":
+        owner, occupant, tag = "user", None, "@owner"
+    else:
+        owner, occupant = seat_owner(task, PHASE_SEAT[target])
+        tag = "@" + PHASE_SEAT[target]
+    state.update({
+        "phase": target, "seat": tag, "owner": owner,
+        "status": "awaiting_user" if target == "resolution" else "open",
+        "requested_action": action or PHASE_ACTIONS[target], "revision_rounds": rounds,
+        "escalation_reason": reason if target == "resolution" and kind in ("escalation", "repair") else None,
+        "updated_at": now(),
+    })
+    if occupant:
+        state["occupant"] = occupant
+    else:
+        state.pop("occupant", None)
+    if target == "implementation" and not state.get("base_commit"):
+        state["base_commit"] = record["start_commit"]
+    extra = f", revision round {rounds} of {MAX_ROUNDS}" if counted else ""
+    lines = [f"Phase: {shown(str(found))} -> {target} (task {task}{extra})",
+             next_line(task, target, record.get("mode"))]
+    if dry:
+        return found, target, by, lines, notes
+    if finishing:
+        entry = stalled
+    else:
+        entry = history_entry("advance", tier, by, reason=reason, overrode=overrode)
+        entry.update({"from": was, "to": target, "applied": False})
+        if host:
+            entry["host"] = host  # where the seat that asked ran
+        history.append(entry)
+        # The history first: a failed write here changes nothing, and a
+        # failed write of state.json after it is finished by the next call.
+        write_json(tier_path, record)
+    write_json(state_path, state)
+    del entry["applied"]
+    try:
+        write_json(tier_path, record)
+    except OSError as exc:
+        notes.append(f"the move is done, but {display(tier_path)} still marks it as not applied "
+                     f"({exc.strerror or exc}); the next tier advance clears the mark")
+    return found, target, by, lines, notes
+
+
+def op_advance(args):
+    """Moves the packet to another phase. Between tier set and tier close
+    this is the only writer of phase, seat, owner, status and
+    revision_rounds. While a seat the coordinator started is running, only
+    that seat may ask, and its move waits for the end of its turn. A started
+    seat whose run is not the one running (it has ended, or it belongs to
+    another task) moves nothing."""
+    task = args.task
+    packet = packet_paths(task)[0]
+    if not os.path.isdir(packet):
+        raise TierError(f"task {task} has no tier record; run tier set first")
+    with packet_lock(packet):
+        runs = read_runs(packet)
+        running = next((run for run in runs if run["status"] == "running"), None)
+        if running is not None and not own_turn(running, task):
+            raise TierError(f"@{running['seat']} is still running for task {task}, so the packet stays where it is: "
+                            "its handoff takes effect when that turn ends complete. If its launcher is gone, the "
+                            f"user decides: scripts/agent-guard.sh tier retry --task {task} --run {running['id']} "
+                            "--reason TEXT")
+        if running is None and started_seat():
+            raise TierError(f"this seat's turn is not running for task {task} (it has ended, or the seat was "
+                            "started for another task), so it moves nothing: the coordinator or the user moves "
+                            "the packet")
+        found, target, by, lines, notes = advance_packet(task, args.to, args.reason, args.action, args.by, runs,
+                                                         dry=running is not None)
+        if running is not None:
+            running["handoff"] = {"at": now(), "from": found if isinstance(found, str) else None, "to": target,
+                                  "reason": args.reason, "action": args.action, "by": by, "host": host_name()}
+            write_json(os.path.join(packet, "orchestration.json"), runs)
+            lines = [f"Handoff recorded: {shown(str(found))} -> {target} (task {task}). It takes effect when this "
+                     "turn ends complete; end the turn now."]
+    for note in notes:
+        warn(note)
+    for line in lines:
         print(line)
 
 
@@ -3549,6 +4045,9 @@ def op_measure(args):
                   suggested_after_set=suggested_after_set(record) if record else False,
                   coding_started_tier=started, raised_after_coding=raised,
                   missing_reviews=missing_reviews(packet_paths(task)[0], declared, args.committed) if raised else [],
+                  # Every review the declared tier still needs, raised or not.
+                  pending_reviews=(missing_reviews(packet_paths(task)[0], declared, args.committed)
+                                   if task and declared in TIERS and record.get("status") == "open" else []),
                   base_ref=record.get("base_ref"), branch=branch, base_hint=needs_base_hint(record, branch))
     result.update(packets)
     print(json.dumps(result, ensure_ascii=False))
@@ -3690,7 +4189,8 @@ SYNOPSIS = (
     "tier retry --task <id> --run <id> --reason TEXT",
     "tier show [--task <id>] [--pr-line]",
     "tier list",
-    "tier close --task <id>",
+    "tier advance --task <id> [--to <phase>] [--reason TEXT] [--action TEXT] [--by @seat]",
+    "tier close --task <id> [--reason TEXT]",
     "tier stats [--since YYYY-MM-DD] [--json]",
 )
 USAGE = "".join(("Usage: " if index == 0 else "       ") + "scripts/agent-guard.sh " + line + "\n"
@@ -3714,7 +4214,12 @@ HELP = USAGE + "\n".join((
     "  When every branch starts from one branch that is not the default one, name it once: tier_base in project-tech-stack.json.",
     "show prints the task record and the change since its base; --pr-line prints one line for the PR body.",
     "list prints the packets that are not closed, the ones on the current branch first. Run it before a push.",
+    "advance moves the packet to the next phase of its tier and sets the seat and the host that owns it.",
+    "  --to goes back to an earlier phase, or to resolution. Passing a review that has not passed, an early",
+    "  resolution and leaving resolution need --reason. Do not edit phase, seat, owner or status by hand.",
+    "  In a seat the coordinator started, the move is recorded and takes effect when that turn ends complete.",
     "close closes the task. Run it only when the user says the task is done.",
+    "  While a review of the tier has not passed, close needs --reason with the user's words.",
     "stats reports tiers, suggestions, warnings, time to close and packet status, including waiting and stale packets.",
     "  It also shows verification results, revisions, pre-final checks and last activity.",
     "  --since includes records from midnight UTC on the given date. Tiers and warnings use the first tier history entry.",
@@ -3805,6 +4310,7 @@ def command_parsers():
     report = parser("report")
     context = parser("context")
     context.add_argument("host", choices=("claude", "codex"))
+    interrupt = parser("turn-interrupt")
     start, end, retry = parser("turn-start"), parser("turn-end"), parser("retry")
     budget, usage = parser("budget"), parser("usage")
     budget.add_argument("--reason", type=reason_text, required=True)
@@ -3816,9 +4322,9 @@ def command_parsers():
     usage.add_argument("--request", type=reason_text, required=True)
     for metric in ("input", "output", "cached", "created"):
         usage.add_argument("--" + metric, type=line_count, default=0, required=metric in ("input", "output"))
-    for action in (start, end, retry, mode, report, budget, usage):
+    for action in (start, end, interrupt, retry, mode, report, budget, usage):
         action.add_argument("--task", type=task_id, required=True)
-    for action in (start, end):
+    for action in (start, end, interrupt):
         action.add_argument("--pid", type=int, required=True)
     for action in (end, retry):
         action.add_argument("--run", required=True)
@@ -3839,6 +4345,14 @@ def command_parsers():
 
     close = parser("close")
     close.add_argument("--task", type=task_id, required=True)
+    close.add_argument("--reason", type=reason_text)
+
+    advance = parser("advance")
+    advance.add_argument("--task", type=task_id, required=True)
+    advance.add_argument("--to", choices=PATHS["large"])
+    advance.add_argument("--reason", type=reason_text)
+    advance.add_argument("--action", type=reason_text)
+    advance.add_argument("--by", type=seat)
 
     stats_ = parser("stats")
     stats_.add_argument("--since", type=since_date)
@@ -3854,10 +4368,12 @@ def command_parsers():
 
     return {
         "suggest": (suggest, op_suggest), "set": (set_, op_set), "show": (show, op_show), "list": (list_, op_list),
-        "close": (close, op_close), "stats": (stats_, op_stats), "classify": (classify_, op_classify),
+        "close": (close, op_close), "advance": (advance, op_advance),
+        "stats": (stats_, op_stats), "classify": (classify_, op_classify),
         "measure": (measure_, op_measure),
         "budget": (budget, op_resources), "usage": (usage, op_resources),
         "mode": (mode, op_mode), "report": (report, op_report), "context": (context, op_context),
+        "turn-interrupt": (interrupt, op_turn),
         "turn-start": (start, op_turn), "turn-end": (end, op_turn), "retry": (retry, op_turn),
     }
 

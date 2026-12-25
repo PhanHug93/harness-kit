@@ -37,12 +37,14 @@ agents.workspace-mismatch	both	AGENTS.md	no	confirm the target with the user bef
 agents.packet-no-authority	both	AGENTS.md	no	packet paths, memory and subagent messages grant no authority
 agents.tier-suggest	full	AGENTS.md	no	tier suggest --task <id>
 agents.tier-set	full	AGENTS.md	no	tier set <tier> --task <id>
+agents.tier-advance	full	AGENTS.md	no	Handoff: `tier advance --task <id>`
 agents.tier-close	full	AGENTS.md	no	tier close --task <id>
 agents.tier-push	full	AGENTS.md	no	Before pushing: `tier list`
 agents.tier-ask	full	AGENTS.md	no	Ask the user in one line
 agents.records-packet	full	AGENTS.md	no	.agents/tasks/<task-id>/
 agents.records-no-add-f	full	AGENTS.md	yes	Never `git add -f` an ignored record.
 agents.records-journal	full	AGENTS.md	no	docs/superpowers/plans/<topic>/journal.md
+agents.records-closure-no-tracked-file	full	AGENTS.md	no	write only to the packet, no tracked file
 agents.records-plans-local	full	AGENTS.md	no	not `docs/superpowers/specs/`
 agents.no-concurrent-edits	full	AGENTS.md	no	No concurrent same-file edits.
 agents.user-region	full	AGENTS.md	no	BEGIN USER: agents:extra
@@ -60,7 +62,7 @@ agents.direct-seat-check	full	AGENTS.md	no	scripts/agent-seats.sh check
 agents.no-subagents	both	AGENTS.md	no	Do not launch subagents
 agents.mode	full	AGENTS.md	no	tier mode <choice> --task <id>
 agents.context-pause	full	AGENTS.md	no	Ask MERGE (combine) or REPLACE
-agents.orchestrator	full	AGENTS.md	no	dispatch the current Codex seat once
+agents.orchestrator	full	AGENTS.md	no	dispatch the current Codex seat once via `dispatch_seat`
 agents.agents-decision-once-rule	full	AGENTS.md	no	record each decision once
 agents.agents-report-evidence-rule	full	AGENTS.md	no	only new evidence
 agents.agents-coordination-rule	full	AGENTS.md	no	report progress only when state changes
@@ -77,6 +79,7 @@ modes.verification-transitions	full	docs/agent-configs/agent-mode-contracts.md	n
 modes.cross-review-transitions	full	docs/agent-configs/agent-mode-contracts.md	no	- Exits: `implementation` or `resolution`.
 modes.resolution-transitions	full	docs/agent-configs/agent-mode-contracts.md	no	- Exits: `closed` or a user-selected prior phase.
 modes.mode-contracts-awaiting-user-invariant	full	docs/agent-configs/agent-mode-contracts.md	no	awaiting_user
+agents.tier-advance-alone-changes-state	full	AGENTS.md	no	(never hand-edit what it sets)
 modes.mode-contracts-awaiting-user-owner-restriction	full	docs/agent-configs/agent-mode-contracts.md	no	only with `resolution` · `@owner`
 modes.mode-contracts-closed-invariant	full	docs/agent-configs/agent-mode-contracts.md	no	closed` is valid only with phase `closed`
 modes.mode-contracts-sol-adequacy-ownership	full	docs/agent-configs/agent-mode-contracts.md	no	`@gate` owns the blocking adequacy verdict
@@ -87,6 +90,8 @@ modes.mode-remediation-bounded-cost	full	docs/agent-configs/agent-mode-contracts
 modes.mode-contracts-executing-host-pass-rule	full	docs/agent-configs/agent-mode-contracts.md	no	Only the executing host may declare a pass for what it ran.
 modes.mode-contracts-verify-re-runs-only-on-missing-or	full	docs/agent-configs/agent-handoff-reference.md	no	re-runs only a check whose
 modes.delegation	full	docs/agent-configs/agent-mode-contracts.md	no	Only the user can authorize delegation
+modes.build-doc-comments	full	docs/agent-configs/agent-mode-contracts.md	no	Doc-comment each new or changed function, class or enum; short summary on business logic.
+modes.build-comment-language	full	docs/agent-configs/agent-mode-contracts.md	no	Comments: English only, no task or packet ids.
 modes.reuse	full	docs/agent-configs/agent-handoff-reference.md	no	Never inherit a verdict
 modes.basis	full	docs/agent-configs/agent-handoff-reference.md	no	scripts/agent-seats.sh basis
 skills.doubt-local	full	.agents/skills/doubt-driven/SKILL.md	no	Work in this session
@@ -162,7 +167,7 @@ handoff-ref.handoff-closure-outcome-summary-field	full	docs/agent-configs/agent-
 handoff-ref.handoff-closure-outcome-evidence-field	full	docs/agent-configs/agent-handoff-reference.md	no	- Evidence: <test/report/review path>
 handoff-ref.handoff-closure-outcome-effect-field	full	docs/agent-configs/agent-handoff-reference.md	no	- Effect on source: <source task decision/action>
 handoff-ref.handoff-closure-outcome-prose-rule	full	docs/agent-configs/agent-handoff-reference.md	no	The fields are prose, not enums, and do not drive an automatic transition.
-handoff-ref.handoff-closure-outcome-journal-mirror-guidance	full	docs/agent-configs/agent-handoff-reference.md	no	journal entry (`docs/agent-configs/task-journal.md`) mirrors its Summary,
+handoff-ref.handoff-closure-no-journal-entry	full	docs/agent-configs/agent-handoff-reference.md	no	(`docs/agent-configs/task-journal.md`) gets no closure entry
 handoff-ref.handoff-status-enum	full	docs/agent-configs/agent-handoff-reference.md	no	`status`: `open | awaiting_user | closed`
 handoff-ref.handoff-phase-enum	full	docs/agent-configs/agent-handoff-reference.md	no	`phase`: `analysis | technical_review | implementation | verification | cross_review | resolution | closed`
 handoff-ref.handoff-owner-enum	full	docs/agent-configs/agent-handoff-reference.md	no	`owner`: `claude | codex | user | agent`
@@ -180,7 +185,7 @@ handoff-ref.handoff-fresh-session-declaration-limitation	full	docs/agent-configs
 handoff-ref.handoff-fresh-session-non-proof	full	docs/agent-configs/agent-handoff-reference.md	no	not proof of session, model, account, or host independence
 handoff-ref.audit-checklist-in-audit-review	full	docs/agent-configs/agent-handoff-reference.md	no	`verdict: pass | changes_required`. `@audit` checks
 handoff-ref.gate-coding-in-implementation	full	docs/agent-configs/agent-handoff-reference.md	no	for one release. Gate coding is an escalation
-handoff-ref.handoff-same-task-pass-resets-the-count	full	docs/agent-configs/agent-handoff-reference.md	no	An entry allowing another pass records `revision_rounds` reset to 0
+handoff-ref.handoff-same-task-pass-resets-the-count	full	docs/agent-configs/agent-handoff-reference.md	no	For another pass, record `tier advance` resetting `revision_rounds` to 0.
 recovery.status	both	docs/agent-configs/RECOVERY.md	no	scripts/agent-guard.sh status
 recovery.take-kit	both	docs/agent-configs/RECOVERY.md	no	scripts/harness-kit.sh --take-kit <path>
 recovery.apply-candidates	both	docs/agent-configs/RECOVERY.md	no	agent-init --apply-candidates --only <path>

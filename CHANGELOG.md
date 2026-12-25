@@ -1,5 +1,145 @@
 # Changelog
 
+## 2026.12.23.2 — Tier advance, review check at close, visible Stop skips and no pause on background notices
+
+- Claude Code: a notice that a background command or agent ended no longer
+  pauses the conversation. Claude Code delivers that notice the way it
+  delivers a message you type, so the kit took it for a new request during
+  a turn, paused, and refused every tool until you answered `MERGE:` or
+  `REPLACE:`. A message you type during a turn still pauses as before.
+  Only a text made of whole `<task-notification>` blocks counts as a
+  notice, each with one task id, one status and one summary that hold
+  text; a part given twice makes it a message.
+  Claude Code also sends a `prompt_id`: a notice whose id belongs to no
+  earlier prompt of the conversation pauses like a message you type. When
+  no id is sent, the shape decides. Limit: seen on Claude Code 2.1.357
+  for a command that ended in the turn that started it; a notice that a
+  host gave an id of its own would pause, and `MERGE: <text>` goes on.
+  Codex handles background notices as before.
+- Direct Codex coordination on macOS requires a trusted project. Start
+  `.codex/codex-mode.sh coordinate --task <id>` at the project root. The
+  CLI grants `dispatch_seat` for that packet and session only. Host kit
+  code runs from protected `.codex/` copies. The launcher filters host
+  `PATH` through the workspace sandbox. `--resume` repeats that test under
+  the folders the CLI restores for the conversation and refuses one it
+  cannot confirm. Doctor, seat launches and
+  `coordinate` warn when Codex skips modified hooks after an upgrade.
+  Review them in `/hooks`. Project checks, including worker-written tests, run
+  outside the sandbox. A changed verification contract requires a restart.
+  A disconnected coordinator interrupts its active seat. The host forwards
+  selected build variables and the provider's required key. The launcher
+  changes no trust record or persistent MCP settings.
+- New `scripts/agent-guard.sh tier advance --task <id>` moves a packet to
+  the next phase of its tier: it writes `phase`, `seat`, `owner` and
+  `status`, counts returns to `implementation`, and prints the next seat
+  with its host. A move past a review that has not passed, or straight to
+  the user's decision, needs `--reason` and is recorded. After two revision
+  rounds it refuses and names the move to `resolution`. It never blocks a
+  push and edits no review file. Agents no longer edit those state fields
+  by hand. A move cut off by a failed write is finished by the same
+  command once; a retry that differs (a reason given now, a review that
+  turned negative, another tier or host) is recorded as its own move, with
+  its reason, tier and host.
+- Orchestrator mode: while a seat the coordinator started is running,
+  only that seat can ask for the handoff, and the packet moves when its
+  turn ends complete. A seat that ends blocked leaves the packet in its
+  phase, so the next seat cannot start; moving on then needs `--reason`
+  with your words, or a retry you approve. The launcher tells each seat its
+  run and its task: a seat of an earlier run (after a retry), of another
+  task, or whose turn has ended moves nothing. A Codex seat's shell receives
+  that identity through Codex's own filter: the generated
+  `.codex/config.toml` lists the four `AGENT_ORCH_*` names in
+  `include_only`, and the launcher sets them and the seat mark with
+  `shell_environment_policy.set`. Which filter is in force is Codex's
+  choice: the project's file counts only in a project your Codex config
+  trusts. So before each seat the launcher asks Codex which variables a
+  shell receives (`codex sandbox`, no model). When the identity would not
+  arrive, it passes for that turn an `include_only` that names exactly the
+  variables the filter in force lets through, plus the identity: nothing
+  that filter drops comes back, and no file is rewritten. When Codex
+  cannot answer, the seat is not started. Checked on Codex CLI 0.178.0
+  with the project trusted, with no trust record and marked untrusted (there
+  Codex itself refuses the seat's commands). A review turn counts only
+  when the attempt it added holds the verdict: an attempt left as the
+  template ends the turn blocked, whatever an older attempt said, and uses
+  no revision round. Standalone packets work as before.
+- `tier close` on a medium or large packet whose reviews have not passed
+  stops and names them. `--reason` with the user's words closes it and
+  records the reviews it skipped; the PR line then says so. Pre-final and
+  the PR line of an open packet name the reviews still to come. A small
+  packet closes as before. Limit: a review that passed before later work
+  was sent back still counts as passed.
+- Claude Code Stop hook: a Stop that does not check the change now tells
+  the user and is logged (no start snapshot, a Codex seat still running, a
+  second Stop in one turn, work in a linked worktree). A check command
+  that is not on the PATH of the session warns instead of blocking every
+  turn; the next Stop tries again, and `pre-final --run-verify` still
+  fails. The verify report gives that case the reason `command_not_found`
+  (it was `failed_to_start`). A command that PATH holds but that cannot
+  start still blocks and keeps `failed_to_start`.
+- `/doctor` (`scripts/verify-ai-deps.sh`) fails when hooks are turned off
+  and names the file (`disableAllHooks` in Claude settings, also
+  `settings.local.json`; `features.hooks = false` in a Codex config, in
+  any TOML spelling, also on a Python without `tomllib`). A Codex config
+  that cannot be read as TOML is a warning "not checked", not a pass. It
+  also sends canned calls through the hooks, in a state folder of its own,
+  and says when the edit guard could not be tested. This shows that the
+  scripts answer, not that the host calls them.
+- History entries and guard events name the `host` (`claude`, `codex` or
+  `terminal`). Each denied or acknowledged edit of a protected path is
+  logged, and `scripts/agent-guard.sh stats` counts them and the Stops that
+  did not check. `stats` skips an event line that is not JSON, not UTF-8
+  or not an object, and an event whose counted fields are missing or of
+  the wrong type (a close-out: gate status and verification status; an
+  edit: action, path, pattern, time and host); none of them stops the
+  count. A Stop that did not check is counted only as the event schema
+  describes it: a time, one of the five reasons, host `claude` (only
+  Claude Code's Stop hook writes it), and a detail that is a text when it
+  is there. A detail of `null` is not a text. Fields that are not counted
+  are not checked.
+- Claude seat commands (`/spec`, `/gate`, `/build`, `/verify`, `/audit`)
+  request `claude-opus-5-6` (was `claude-opus-5-5`). Effort is unchanged:
+  `xhigh`, and `medium` for `/build`. An upgrade rewrites the five command
+  files. Needs Claude Code 2.1.354 or later. Limits: effort levels are not
+  the same across the two models, so compare a few closed packets before
+  lowering it; an account that cannot use Opus 5.6 (zero data retention)
+  gets an error from these commands.
+- `@build` contract: every function, class or enum that is added or
+  changed gets a documentation comment, business logic gets a short
+  summary, and comments are in English only, without task or packet ids.
+  The rule is in `docs/agent-configs/agent-mode-contracts.md`, which seat
+  sessions and large packets read; a small task in plain chat does not
+  read it. The rule costs 22 words and 34 tokens of the on-demand
+  estimate. Four sentences in the seat contracts and `AGENTS.md` that
+  repeated a rule stated beside them were shortened to pay for 27 of them,
+  so the doctor's notice line stays at 5,900: the kit's test project
+  measures 5,877 (5,875 with the journal rule below). The number moves by a
+  few tokens with the project's name and grows with your own project
+  content, which only warns.
+- The journal: an entry is written in the commit it describes, and closing
+  a packet changes no tracked file. Before, the generated rules told the
+  seat that records closure to add a final entry to
+  `docs/superpowers/plans/<topic>/journal.md`. That file is tracked, so the
+  working tree was modified again after the PR/MR had merged and the packet
+  was closed. Now the committing seat adds the entry in each commit that
+  changes tracked files and completes it before a push or PR/MR, with only
+  what is done and proven by then: no merge, CI pass or acceptance that has
+  not happened. What comes after that commit (remote CI, the PR/MR link,
+  the merge commit, your final decision) goes in the packet, in
+  `user-decision.md`. A fix after a review updates the journal in the
+  commit that holds the fix; a packet that changes no tracked file gets no
+  journal. The rule changed in `AGENTS.md`,
+  `docs/agent-configs/task-journal.md`,
+  `docs/agent-configs/agent-handoff-reference.md` and
+  `docs/superpowers/plans/README.md`; an upgrade replaces the older text
+  and keeps your own blocks. No script changed: `tier close` already
+  changed no tracked file, and a new test keeps it so for every tier, both
+  modes and both hosts, on a clean tree and on one that holds your own
+  changes.
+  Journals already written are not edited. Cost: 2 tokens fewer in the
+  on-demand estimate and 4 words more (8,048 of 8,051); one sentence of the
+  journal guide that repeated the local-only rule was cut to pay for it.
+
 ## 2026.12.23.1 — MCP check for missing CodeGraph and agentmemory tools
 
 - New `scripts/harness-kit.sh --tool mcp` (from any folder:

@@ -670,7 +670,6 @@ Always read at startup:
 - \`docs/agent-configs/project-agent-context.md\`.
 - \`docs/agent-configs/project-brief.md\`; if \`<!-- UNFILLED -->\`, run
   \`docs/agent-configs/project-onboarding.md\` before substantive work.
-- Preflight and detector output.
 
 Read on demand:
 
@@ -725,7 +724,8 @@ large (all seats).
    Small stays standalone. For medium/large when pending, ask separately:
    standalone or orchestrator? Wait, then \`tier mode <choice> --task <id>\`.
 4. Pre-final checks the real change; new scope mid-task: suggest again.
-   When the user says done: \`tier close --task <id>\`. Before pushing: \`tier list\`.
+   Handoff: \`tier advance --task <id>\` (never hand-edit what it sets);
+   user says done: \`tier close --task <id>\`. Before pushing: \`tier list\`.
 
 ## Agentmemory
 
@@ -746,12 +746,12 @@ Contract, read on demand:
 
 ## Working Economy
 
-- App and CLI: check each seat before work with
+- Each seat first runs
   \`scripts/agent-seats.sh check <seat> --host <claude|codex> --task <id>\`.
-  Obey STOP. Clarify ambiguous packets.
+  Obey STOP. Clarify ambiguity.
 - Do not launch subagents in Codex or orchestrator mode. Direct Codex \`@build\` runs its own close-out.
-- Orchestrator only: dispatch the current Codex seat once via
-  \`.codex/codex-mode.sh @<seat> --task <id> --exec\`. Summarize \`tier report --task <id>\`.
+- Orchestrator only: dispatch the current Codex seat once via \`dispatch_seat\`
+  if offered, else \`.codex/codex-mode.sh @<seat> --task <id> --exec\`. Summarize \`tier report --task <id>\`.
   No retries or self-audit. Hand off independent Claude reviews.
 - Mid-turn input, even without a hook? Every coordinator and seat must pause
   at a safe point. Ask MERGE (combine) or REPLACE (retire old scope).
@@ -779,10 +779,10 @@ Local-only mode pushes what was done; work in progress stays local.
   \`docs/superpowers/plans/<topic>/\`.
 - Record what was done, finished or not, as dated entries in
   \`docs/superpowers/plans/<topic>/journal.md\` (pushed): the committing seat adds one
-  with each commit that changes tracked files, and the seat recording closure
-  adds the final one, mirroring the packet's \`## Outcome\`;
-  entries follow \`docs/agent-configs/task-journal.md\`. Add no other summary or
-  report files to pushed paths.
+  in each commit that changes tracked files;
+  entries follow \`docs/agent-configs/task-journal.md\`. For closure, a merge or
+  later results, write only to the packet, no tracked file. Add no other
+  summary or report files to pushed paths.
 
 ## Local State And No-Scan Guard
 
@@ -1075,9 +1075,9 @@ The seat that moves the packet to `resolution` appends one concise section to
 - Effect on source: <source task decision/action>
 ```
 
-The fields are prose, not enums, and do not drive an automatic transition. The
-final journal entry (`docs/agent-configs/task-journal.md`) mirrors its Summary,
-Evidence, and Effect on source.
+The fields are prose, not enums, and do not drive an automatic transition.
+Closing changes no tracked file: the journal
+(`docs/agent-configs/task-journal.md`) gets no closure entry.
 
 Then ask the user to decide: close, another bounded pass, or a prior phase.
 
@@ -1160,8 +1160,9 @@ Check author/reviewer model and session declarations for contradictions.
 ### `user-decision.md`
 
 Append one dated entry per user decision: the user's words, action, scope,
-authorization, and alternatives. An entry allowing another pass records
-`revision_rounds` reset to 0.
+authorization, and alternatives; at close also remote CI, PR/MR link and merge
+commit. For another pass,
+record `tier advance` resetting `revision_rounds` to 0.
 
 ### Packet seats
 
@@ -1170,7 +1171,7 @@ The first `tier set` copies the project roster to
 `scripts/agent-seats.sh use|set ... --task <id> --reason "<the user's words>"`
 changes and logs it (`--help`). `owner` follows the phase's seat
 there; launchers refuse a seat it gives another host; `tier close` prints the
-final arrangement for the journal. `@audit` reads `show --task <id>` facts.
+final arrangement. `@audit` reads `show --task <id>` facts.
 EOF
 
   write_overlay_file "$TARGET_DIR/docs/agent-configs/agent-mode-contracts.md" <<'EOF'
@@ -1197,8 +1198,7 @@ Other active combinations use `open` and the phase's seat.
 - `@gate` owns the blocking adequacy verdict on the spec. `@build` may downgrade `yes`
   for a spec gap it finds, but may never upgrade `no`.
 - `revision_rounds` counts returns to `implementation` only; at 2, that seat
-  moves the packet to `resolution` with `awaiting_user` and asks whether
-  another bounded pass is worth its cost.
+  moves to `resolution` and asks whether another bounded pass is worth its cost.
 - The active seat (the seat the user is talking to) records each user decision,
   the close included, in `user-decision.md`; these are
   the only writes a non-owner seat may make to a resolution packet.
@@ -1236,7 +1236,7 @@ preamble, recap, pleasantry, alarm words or empty hedges.
 - Starts when: phase `analysis`: a new task, or a spec gap comes back.
 - Writes: `task.md` and the design; new behaviour opens with
   `superpowers:brainstorming` (its steps when absent), a bug with systematic
-  debugging. Revise gaps only. Stop before planning.
+  debugging. Revise gaps only.
 - Never: the plan or code.
 - Exits: `technical_review` (large) or `implementation`.
 - By tier: small and medium: request and criteria only.
@@ -1262,14 +1262,12 @@ preamble, recap, pleasantry, alarm words or empty hedges.
 ## `@build`
 
 - Duty: build from the plan.
-- Starts when: phase `implementation`: the latest `@gate` approval (large: a
-  missing or inconsistent verdict blocks coding), or
-  a confirmed small or medium tier.
-  Reuse the plan and test map.
-- Writes: focused root-cause patches with fresh verification;
-  `implementation.md` (large); updates the plan's spec path when the spec moves.
-- Never: change the spec (gaps go to `@spec`) or, at large, the plan (gaps
-  go to `@gate`).
+- Starts when: phase `implementation`; large: the latest `@gate` approval (a
+  missing or inconsistent verdict blocks coding). Reuse the plan and test map.
+- Writes: focused root-cause patches with fresh verification; `implementation.md` (large);
+  updates the plan's spec path when the spec moves. Doc-comment each new or changed function,
+  class or enum; short summary on business logic. Comments: English only, no task or packet ids.
+- Never: change the spec (gaps: `@spec`) or, at large, the plan (gaps: `@gate`).
 - Exits: `verification`, `technical_review` (large: plan gap), `analysis` (spec gap) or `resolution`.
 - By tier: small: one seat checks the request, plans briefly, codes and
   runs `scripts/agent-guard.sh pre-final --run-verify`; medium:
@@ -1392,13 +1390,13 @@ Journals preserve decisions in Git; they never select active tasks. `.agents/tas
 Create `docs/superpowers/plans/<topic>/journal.md` with dated entries to survive
 packet loss/compaction. Bootstrap never creates per-task journals. The journal
 records what was done, finished or not; with `docs/superpowers/specs/` it is the
-only development record pushed in local-only mode. Draft specs, analyses, plans
-for future work, reviews and `.agents/` stay local.
+only development record pushed in local-only mode.
 
 The committing seat adds a dated entry
-with each commit that changes tracked files, so work is recorded finished or
-not. The seat recording closure adds the final entry.
-Manually mirror `task.md` Summary, Evidence, and Effect on source into it.
+in each commit that changes tracked files, complete before a push or PR/MR.
+It states only what is done and proven by then:
+no merge, CI pass or acceptance that has not happened.
+Closure, a merge and later results add no entry: they go in the packet.
 
 ## Optional fields
 
@@ -1421,7 +1419,7 @@ write_claude_seat_command() {
 ---
 description: Seat @$seat, $description.
 argument-hint: <task-id>
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: $effort
 allowed-tools: Bash(scripts/agent-seats.sh check:*)
 ---
@@ -1445,7 +1443,7 @@ first.
 
 - Follow the roster for `@spec` (analysis/specification), `@audit` (independent
   cross-review) and the packet's `@build` (the user picks its host).
-- Seat commands request Opus 5.5 at `xhigh`, except `/build` at `medium`.
+- Seat commands request Opus 5.6 at `xhigh`, except `/build` at `medium`.
 - Seats and gates: `docs/agent-configs/agent-mode-contracts.md`; packets:
   `docs/agent-configs/agent-handoff-schema.md`, under `.agents/tasks/<task-id>/`.
 - Commands in `.claude/commands/`: `/spec`, `/gate`, `/build`, `/verify`,
@@ -1669,23 +1667,20 @@ for remediation after seeing the doctor result.
 EOF
 }
 
-# Codex runs a hook in the session directory, which may be below the project.
-# At the Git root the commands stay byte for byte (Codex trusts a hook by its
-# hash). A project below the Git root or outside Git finds its own kit from the
-# session directory. Prints the JSON-escaped command; $2 is the exit status
-# when no kit is found (2 blocks the tool call or prompt).
+# Codex may run trusted hooks on the host. Existing users must review
+# the new commands that point at the protected hook copy.
 codex_hook_command() {
   if [[ "$CODEX_HOOK_AT_ROOT" == true && "$1" == codex-pretool ]]; then
-    printf '%s' "sh -c 'exec \\\"\$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\\\" codex-pretool'"
+    printf '%s' "sh -c 'exec \\\"\$(git rev-parse --show-toplevel)/.codex/agent-hook.sh\\\" codex-pretool'"
   elif [[ "$CODEX_HOOK_AT_ROOT" == true ]]; then
-    printf '%s' "sh -c 'root=\$(git rev-parse --show-toplevel) && exec \\\"\$root/scripts/agent-hook.sh\\\" $1'"
+    printf '%s' "sh -c 'root=\$(git rev-parse --show-toplevel) && exec \\\"\$root/.codex/agent-hook.sh\\\" $1'"
   else
     # The nearest folder with a kit lock is the boundary (no JSON is read, so
     # no escaping can hide it; a kit without its own Codex hooks counts too),
     # and so is a Git root with a kit hook (a nested repository whose lock is
     # gone keeps its own guard): a hook there that is not an executable file
     # blocks, it never falls through to an outer kit with other protected paths.
-    printf '%s' "sh -c 'd=\$PWD; until [ -f \\\"\$d/docs/agent-configs/agent-bootstrap.lock.json\\\" ] || { [ -e \\\"\$d/.git\\\" ] && [ -f \\\"\$d/scripts/agent-hook.sh\\\" ]; }; do [ \\\"\$d\\\" != / ] || { echo \\\"agent-hook: no kit hooks above \$PWD\\\" >&2; exit $2; }; d=\$(dirname \\\"\$d\\\"); done; [ -f \\\"\$d/scripts/agent-hook.sh\\\" ] && [ -x \\\"\$d/scripts/agent-hook.sh\\\" ] || { echo \\\"agent-hook: \$d/scripts/agent-hook.sh is missing or not executable\\\" >&2; exit $2; }; exec \\\"\$d/scripts/agent-hook.sh\\\" $1'"
+    printf '%s' "sh -c 'd=\$PWD; until [ -f \\\"\$d/docs/agent-configs/agent-bootstrap.lock.json\\\" ] || { [ -e \\\"\$d/.git\\\" ] && [ -f \\\"\$d/.codex/agent-hook.sh\\\" ]; }; do [ \\\"\$d\\\" != / ] || { echo \\\"agent-hook: no kit hooks above \$PWD\\\" >&2; exit $2; }; d=\$(dirname \\\"\$d\\\"); done; [ -f \\\"\$d/.codex/agent-hook.sh\\\" ] && [ -x \\\"\$d/.codex/agent-hook.sh\\\" ] || { echo \\\"agent-hook: \$d/.codex/agent-hook.sh is missing or not executable\\\" >&2; exit $2; }; exec \\\"\$d/.codex/agent-hook.sh\\\" $1'"
   fi
 }
 
@@ -1755,7 +1750,7 @@ enabled = false
 
 [shell_environment_policy]
 inherit = "core"
-include_only = ["PATH", "HOME", "PWD", "SHELL", "TMPDIR", "CODEX_HARNESS_SESSION", "AGENT_HOST_SESSION_ID", "AGENT_WORKSPACE_CONTEXT"]
+include_only = ["PATH", "HOME", "PWD", "SHELL", "TMPDIR", "CODEX_HARNESS_SESSION", "AGENT_HOST_SESSION_ID", "AGENT_WORKSPACE_CONTEXT", "AGENT_ORCH_PARENT", "AGENT_ORCH_GENERATION", "AGENT_ORCH_RUN", "AGENT_ORCH_TASK"]
 ignore_default_excludes = false
 
 [apps._default]
@@ -1765,6 +1760,27 @@ default_tools_approval_mode = "prompt"
 EOF
 
   write_codex_hooks
+
+  # The host never imports the worker's mutable scripts. Render from this
+  # bundle, including when an existing scripts/ file has a local override.
+  local component
+  local -a runtime=(agent-hook.sh agent-guard.sh agent-tier.py agent-resources.py
+    agent-seats.sh detect-agent-tech-stack.sh agent-tech-stack-lib.sh seat-host.py)
+  for component in "${runtime[@]}"; do
+    copy_bundle_file "$component" "$TARGET_DIR/.codex/$component"
+    if [[ "$component" == *.sh ]]; then
+      make_executable "$LAST_WRITTEN_FILE"
+    fi
+  done
+  local digests
+  digests="$(python3 -I -S - "$BUNDLE_DIR" "${runtime[@]}" <<'PY'
+import hashlib, json, pathlib, sys
+source = pathlib.Path(sys.argv[1])
+print(json.dumps({name: hashlib.sha256((source / name).read_bytes()).hexdigest()
+                  for name in sys.argv[2:]}, sort_keys=True, indent=2))
+PY
+)" || return 1
+  write_file "$TARGET_DIR/.codex/host-runtime.json" <<<"$digests"
 
   write_overlay_file "$TARGET_DIR/.codex/README.md" <<'EOF'
 # Codex Mode Helper
@@ -1782,6 +1798,7 @@ Use `docs/agent-configs/agent-mode-contracts.md` and
 .codex/codex-mode.sh run      # relaunch the locked seat (@gate when none)
 .codex/codex-mode.sh status
 .codex/codex-mode.sh doctor
+.codex/codex-mode.sh coordinate --task <id>  # trusted macOS project, protected kit, project checks outside sandbox
 ```
 
 - The launcher runs @build's hand-off check once (do not run it again).
@@ -1815,16 +1832,22 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_DIR="$(cd "$(/usr/bin/dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 # Where the user started the launcher; captured before any directory change.
 LAUNCH_ORIGIN="$(pwd -P)"
 MODE_FILE="$PROJECT_ROOT/.codex-mode-lock"
-AGENT_HOOK="$PROJECT_ROOT/scripts/agent-hook.sh"
-AGENT_GUARD="$PROJECT_ROOT/scripts/agent-guard.sh"
-DETECTOR="$PROJECT_ROOT/scripts/detect-agent-tech-stack.sh"
+# Keep standalone and Claude launches compatible. A host dispatch never
+# falls back to scripts/ even if its protected runtime is incomplete.
+RUNTIME_DIR="$PROJECT_ROOT/scripts"
+if [[ -n "${KIT_COORDINATE_CONTRACT:-}" || "${1:-}" == coordinate ]]; then
+  RUNTIME_DIR="$SCRIPT_DIR"
+fi
+AGENT_HOOK="$RUNTIME_DIR/agent-hook.sh"
+AGENT_GUARD="$RUNTIME_DIR/agent-guard.sh"
+DETECTOR="$RUNTIME_DIR/detect-agent-tech-stack.sh"
 VERIFY_AI_DEPS="$PROJECT_ROOT/scripts/verify-ai-deps.sh"
-SEATS_SCRIPT="$PROJECT_ROOT/scripts/agent-seats.sh"
+SEATS_SCRIPT="$RUNTIME_DIR/agent-seats.sh"
 SEATS_FILE="$PROJECT_ROOT/docs/agent-configs/seats.json"
 LEGACY_PROFILES="$PROJECT_ROOT/docs/agent-configs/model-profiles.json"
 AGENTS_MD="$PROJECT_ROOT/AGENTS.md"
@@ -1877,6 +1900,9 @@ trap cleanup EXIT
 usage() {
   printf '%s\n' \
     "Usage:" \
+    "  .codex/codex-mode.sh coordinate --task <id> [--exec | --resume <thread-uuid>]" \
+    "    From a trusted project root in the host terminal. Approves dispatch_seat for this task and session." \
+    "    The launcher and project checks run on the host. With --exec supply the coordinator prompt on stdin." \
     "  .codex/codex-mode.sh <@seat> [--task <id>] [options] [prompt]" \
     "  .codex/codex-mode.sh run [--task <id>] [options] [prompt]   # relaunch the locked seat; @gate when no lock exists" \
     "  .codex/codex-mode.sh status" \
@@ -2352,8 +2378,7 @@ compute_overlap() {
 codex_hook_trusted() {
   # Codex runs a project hook only after /hooks trusts it; it then records a
   # trusted_hash under [hooks.state."<root>/.codex/hooks.json:pre_tool_use:0:0"]
-  # in its config. The kit cannot recompute that hash, so this finds the
-  # record only: a changed hook entry would still need /hooks again.
+  # in its config. This fallback checks only for a record.
   local slot="$1" config="${CODEX_HOME:-$HOME/.codex}/config.toml"
   [[ -f "$config" ]] || return 1
   awk -v head="[hooks.state.\"$PROJECT_ROOT/.codex/hooks.json:$slot\"]" '
@@ -2366,7 +2391,29 @@ codex_hook_trusted() {
 }
 
 codex_hook_trust_note() {
-  local mode="${1:-launch}" slot label
+  local mode="${1:-launch}" slot label cli warning
+  local config="${CODEX_HOME:-$HOME/.codex}/config.toml"
+  # A saved hash may refer to the previous release. Ask the CLI before
+  # treating any saved approvals as current. Never approve hooks here.
+  if [[ -f "$config" ]] && grep -q 'trusted_hash' "$config"; then
+    if cli="$(resolve_codex_bin 2>/dev/null)" &&
+      warning="$(python3 -I -S "$SCRIPT_DIR/seat-host.py" --hook-status "$cli" 2>/dev/null)"; then
+      if [[ -z "$warning" ]]; then
+        if [[ "$mode" == doctor ]]; then
+          doctor_info "Codex reports the current project hooks enabled and trusted"
+        fi
+        return 0
+      fi
+    else
+      warning="Cannot verify current Codex project hooks. Check /hooks or Settings > Hooks."
+    fi
+    if [[ "$mode" == doctor ]]; then
+      doctor_warn "$warning"
+    else
+      echo "WARN: $warning" >&2
+      return 0
+    fi
+  fi
   while IFS=' ' read -r slot label; do
     if codex_hook_trusted "$slot"; then
       if [[ "$mode" == doctor ]]; then
@@ -2464,6 +2511,10 @@ run_doctor() {
   local path
   DOCTOR_FAIL=0
   DOCTOR_WARN=0
+  local host_check
+  if ! host_check="$(python3 -I -S "$SCRIPT_DIR/seat-host.py" --check 2>&1)"; then
+    doctor_bad "protected host runtime: $host_check"
+  fi
   echo "Codex helper doctor..."
   profile_warning
   doctor_mode="$(read_mode)"
@@ -2519,6 +2570,7 @@ run_doctor() {
     .codex/config.toml \
     .codex/hooks.json \
     .codex/codex-mode.sh \
+    .codex/seat-host.py \
     .codex/README.md \
     .claude/settings.json \
     .claude/README.md \
@@ -2567,7 +2619,7 @@ run_doctor() {
   doctor_bash scripts/detect-agent-tech-stack.sh
   doctor_bash scripts/verify-ai-deps.sh
 
-  if command -v python3 >/dev/null 2>&1 && python3 -m json.tool "$PROJECT_ROOT/.claude/settings.json" >/dev/null 2>&1; then
+  if command -v python3 >/dev/null 2>&1 && python3 -I -S -m json.tool "$PROJECT_ROOT/.claude/settings.json" >/dev/null 2>&1; then
     doctor_ok "Claude settings JSON is valid"
   else
     doctor_bad "Claude settings JSON is invalid"
@@ -2690,7 +2742,7 @@ doctor_context_budget() {
   fi
   # Exits non-zero when kit text is above a gate; the report is still written.
   budget_json="$("$VERIFY_AI_DEPS" --json --context-budget 2>/dev/null || true)"
-  if ! budget_lines="$(printf '%s' "$budget_json" | python3 -c '
+  if ! budget_lines="$(printf '%s' "$budget_json" | python3 -I -S -c '
 import json, sys
 report = json.load(sys.stdin)
 report["context_budget"]["core"]["kit"]
@@ -2767,7 +2819,7 @@ run_status() {
 workspace_environment_override() {
   # JSON basic-string escaping is TOML-compatible with literal UTF-8; escape
   # DEL as well. Keep each override in one argv entry, never evaluate its text.
-  python3 - "$1" <<'PY'
+  python3 -I -S - "$1" <<'PY'
 import json
 import os
 import sys
@@ -2777,12 +2829,101 @@ print("shell_environment_policy.set." + key + "=" + value)
 PY
 }
 
+seat_filter_override() {
+  # usage: seat_filter_override CODEX_BIN [codex option]...
+  # Codex builds a shell's variables in this order: inherit, set, then
+  # include_only. A name the launcher sets reaches the seat's shell only when
+  # the include_only in force lets it through, and which one is in force is
+  # Codex's choice: the project's .codex/config.toml counts only in a project
+  # the user's config trusts; otherwise the user's own policy applies. So the
+  # launcher does not read those files. It asks Codex: `codex sandbox` runs
+  # one command under the policy in force, with no model, and that command
+  # lists the variables it received.
+  # Prints nothing when the turn's identity already arrives. Otherwise prints
+  # an include_only override that names exactly the variables the filter in
+  # force lets through, plus the identity, after checking with Codex that it
+  # works: nothing that filter drops comes back, and no file is rewritten.
+  # Fails, with the reason on stderr, when Codex cannot answer or the answer
+  # cannot be confirmed: the seat would run without its identity.
+  python3 -I -S - "$@" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+codex, options = sys.argv[1], sys.argv[2:]
+IDENTITY = ("AGENT_ORCH_PARENT", "AGENT_ORCH_GENERATION", "AGENT_ORCH_RUN", "AGENT_ORCH_TASK", "CODEX_HARNESS_SESSION")
+MARK = "kit-seat-check"
+# The turn passes the identity twice: exported, and through `set`. So does
+# this check, with a stand-in value: the real ones exist once the turn does.
+env = dict(os.environ)
+env.pop("CODEX_SKIP_CLOSEOUT", None)
+given = []
+for name in IDENTITY:
+    env[name] = MARK
+    given += ["-c", "shell_environment_policy.set.%s=%s" % (name, json.dumps(MARK))]
+
+
+def stop(reason):
+    sys.exit("codex-mode: " + reason)
+
+
+def received(extra):
+    """The names of the variables a shell of this turn receives, and the identity names that arrive whole."""
+    command = [codex, "sandbox"] + options + given + extra + ["--", "/usr/bin/env", "-0"]
+    try:
+        done = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=120)
+    except subprocess.TimeoutExpired:
+        stop("`codex sandbox` did not answer in 120 seconds")
+    except OSError as error:
+        stop("`codex sandbox` did not start: %s" % error.strerror)
+    if done.returncode != 0:
+        said = done.stderr.decode("utf-8", "replace").strip().splitlines()
+        stop("`codex sandbox` failed (exit %d): %s" % (done.returncode, (said[0] if said else "no message")[:300]))
+    names, whole = set(), set()
+    # Only names are kept. A value is compared for the identity alone.
+    for record in done.stdout.split(b"\0"):
+        if not record:
+            continue
+        name, sep, value = record.partition(b"=")
+        try:
+            name = name.decode("utf-8")
+        except UnicodeDecodeError:
+            stop("`codex sandbox` listed a variable whose name is not UTF-8")
+        if not sep or not name or "\n" in name:
+            stop("`codex sandbox` did not list the variables one by one")
+        names.add(name)
+        if name in IDENTITY and value == MARK.encode():
+            whole.add(name)
+    return names, whole
+
+
+names, whole = received([])
+if whole == set(IDENTITY):
+    sys.exit(0)
+# The filter in force drops part of the identity. Name what it lets through,
+# one variable at a time, and add the identity. CODEX_SANDBOX* are Codex's
+# own: it adds them to a sandboxed command after the filter.
+kept = [name for name in names if not name.startswith("CODEX_SANDBOX")]
+if any(char in name for name in kept for char in "*?"):
+    stop("a variable with * or ? in its name passes the filter in force and cannot be listed by name")
+listed = sorted(set(kept) | set(IDENTITY))
+override = "shell_environment_policy.include_only=" + json.dumps(listed, ensure_ascii=False).replace(chr(127), r"\u007f")
+again, whole = received(["-c", override])
+if whole != set(IDENTITY) or again != names | set(IDENTITY):
+    stop("the shell_environment_policy in force drops this turn's identity, and an include_only override does not "
+         "change what the shell receives")
+print(override)
+PY
+}
+
 mint_launch_envelope() {
   # The launcher acts as the host adapter: record the directory where the user
   # started it, only when no envelope exists. Never overwrite existing values.
   local minted
   [[ -z "${AGENT_WORKSPACE_CONTEXT:-}" && -z "${AGENT_HOST_SESSION_ID:-}" ]] || return 0
-  minted="$(LAUNCH_ORIGIN="$LAUNCH_ORIGIN" python3 - <<'PY'
+  minted="$(LAUNCH_ORIGIN="$LAUNCH_ORIGIN" python3 -I -S - <<'PY'
 import json
 import os
 import uuid
@@ -2876,20 +3017,44 @@ run_launch() {
   fi
   codex_hook_trust_note
   if [[ "$ORCHESTRATED" == true ]]; then
-    local receipt
+    local receipt seat_filter
+    # Before the turn is recorded: a seat whose shell would not receive the
+    # turn's identity is not started. The check runs here, in the project,
+    # with the options the turn itself gives Codex.
+    seat_filter="$(seat_filter_override "$codex_bin" -c "agents.enabled=false" -c "$workspace_context_override" \
+      -c "$workspace_session_override")" || {
+      echo "ERROR: the seat is not started: Codex could not confirm this turn's shell identity (reason above)." >&2
+      if [[ -n "${CODEX_THREAD_ID:-}" && -n "${CODEX_SANDBOX:-}" && "$OSTYPE" == darwin* ]]; then
+        echo "Stop. For a trusted project the user can resume from the host terminal with .codex/codex-mode.sh coordinate --task $PACKET_TASK --resume <thread-uuid> and use dispatch_seat." >&2
+      fi
+      return 1
+    }
     # Unlink the event capture before writing. Only usage counters leave it.
     new_temp || return 1
     exec 6>"$NEW_TEMP" 7>/dev/null
     exec 5<"$NEW_TEMP"
     rm -f "$NEW_TEMP" || return 1
-    receipt="$(python3 -I -S "$PROJECT_ROOT/scripts/agent-tier.py" turn-start --task "$PACKET_TASK" \
+    if [[ -n "${KIT_COORDINATE_CONTRACT:-}" ]]; then
+      python3 -I -S "$SCRIPT_DIR/seat-host.py" --check-contract || return 1
+    fi
+    receipt="$(python3 -I -S "$RUNTIME_DIR/agent-tier.py" turn-start --task "$PACKET_TASK" \
       --seat "$requested_seat" --model "$EFFECTIVE_MODEL" --effort "$EFFECTIVE_EFFORT" --pid "$$")" || {
       echo "ERROR: nested Codex launch blocked. Provide a manual handoff." >&2
       return 1
     }
     read -r TURN_ID AGENT_ORCH_PARENT AGENT_ORCH_GENERATION <<<"$receipt"
-    export AGENT_ORCH_PARENT AGENT_ORCH_GENERATION
-    sandbox_argv+=(-c "$(workspace_environment_override AGENT_ORCH_PARENT)" -c "$(workspace_environment_override AGENT_ORCH_GENERATION)")
+    # The run and the task tell this seat from every other seat the same
+    # conversation starts: tier advance takes a handoff only from the seat
+    # of the run that is running. The seat's shell gets them, and the mark
+    # of a started seat, through `set`: under inherit = "core" Codex passes
+    # on none of the variables this launcher merely exports.
+    AGENT_ORCH_RUN="$TURN_ID"
+    AGENT_ORCH_TASK="$PACKET_TASK"
+    export AGENT_ORCH_PARENT AGENT_ORCH_GENERATION AGENT_ORCH_RUN AGENT_ORCH_TASK
+    sandbox_argv+=(-c "$(workspace_environment_override AGENT_ORCH_PARENT)" -c "$(workspace_environment_override AGENT_ORCH_GENERATION)"
+      -c "$(workspace_environment_override AGENT_ORCH_RUN)" -c "$(workspace_environment_override AGENT_ORCH_TASK)"
+      -c 'shell_environment_policy.set.CODEX_HARNESS_SESSION="1"')
+    [[ -z "$seat_filter" ]] || sandbox_argv+=(-c "$seat_filter")
     unset CODEX_SKIP_CLOSEOUT
   fi
   print_launch_summary "$route" "$flow" "$requested_seat" "$EFFECTIVE_MODEL" "$MODEL_SOURCE" "$EFFECTIVE_EFFORT" "$sandbox" "$approval"
@@ -2937,7 +3102,7 @@ run_launch() {
     if [[ "$ORCHESTRATED" != true ]]; then
       exec 6>&1 7>&2
     fi
-    python3 -I -c '
+    python3 -I -S -c '
 import errno, os, signal, sys
 for name in ("SIGINT", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
     if hasattr(signal, name):
@@ -2966,14 +3131,21 @@ except OSError as exc:
     fi
     trap - TERM HUP INT
     unset CODEX_HARNESS_SESSION
+    if [[ -n "${KIT_COORDINATE_PROVIDER_KEY:-}" ]]; then
+      unset "$KIT_COORDINATE_PROVIDER_KEY" KIT_COORDINATE_PROVIDER_KEY
+    fi
     [[ "$LAUNCH_EXEC" != true ]] || report_exec_answer "$exec_answer"
     if [[ "$ORCHESTRATED" == true ]]; then
       if [[ "$closeout" == true && "$codex_rc" == 0 && -z "$CODEX_SIGNAL_PENDING" ]]; then
         run_build_closeout
       fi
       local result=0
-      unset AGENT_ORCH_PARENT AGENT_ORCH_GENERATION
-      python3 -I -S "$PROJECT_ROOT/scripts/agent-tier.py" turn-end --task "$PACKET_TASK" \
+      if [[ -n "${KIT_COORDINATE_CONTRACT:-}" ]] &&
+        ! python3 -I -S "$SCRIPT_DIR/seat-host.py" --check-contract; then
+        TURN_VERIFICATION=error
+      fi
+      unset AGENT_ORCH_PARENT AGENT_ORCH_GENERATION AGENT_ORCH_RUN AGENT_ORCH_TASK
+      python3 -I -S "$RUNTIME_DIR/agent-tier.py" turn-end --task "$PACKET_TASK" \
         --pid "$$" --run "$TURN_ID" --exit "$codex_rc" --verification "$TURN_VERIFICATION" \
         --report "$TURN_REPORT" --evidence "$TURN_EVIDENCE" <&5 || result=$?
       exec 5<&-
@@ -3046,6 +3218,11 @@ run_build_closeout() {
     echo "WARN: @build close-out skipped: scripts/agent-guard.sh is not executable." >&2
     return 0
   fi
+  if [[ -n "${KIT_COORDINATE_CONTRACT:-}" ]] &&
+    ! python3 -I -S "$SCRIPT_DIR/seat-host.py" --check-contract; then
+    TURN_VERIFICATION=error
+    return 0
+  fi
   new_temp || return 0
   closeout_out="$NEW_TEMP"
   if [[ "$ORCHESTRATED" == true ]]; then
@@ -3112,6 +3289,29 @@ if [[ "$#" -gt 0 ]]; then
   shift
 fi
 case "$cmd" in
+  coordinate)
+    if [[ "${1:-}" != --task || -z "${2:-}" ]] ||
+      ! { [[ "$#" == 2 ]] || [[ "$#" == 3 && "$3" == --exec ]] || [[ "$#" == 4 && "$3" == --resume ]]; }; then
+      echo "Usage: .codex/codex-mode.sh coordinate --task <id> [--exec | --resume <thread-uuid>]" >&2
+      exit 2
+    fi
+    shift
+    # Resolve search directories once. A later rename or a new executable
+    # in the checkout must not change what a host dispatch runs.
+    safe_path=""
+    IFS=: read -r -a search_dirs <<<"$PATH"
+    for directory in "${search_dirs[@]}"; do
+      [[ "$directory" == /* ]] || continue
+      resolved="$(cd -P -- "$directory" 2>/dev/null && pwd -P)" || continue
+      case "$resolved" in
+        "$PROJECT_ROOT"|"$PROJECT_ROOT"/*|*:*) continue ;;
+      esac
+      safe_path="${safe_path:+$safe_path:}$resolved"
+    done
+    export PATH="${safe_path:?coordinate requires a host PATH outside the project}"
+    codex_bin="$(resolve_codex_bin)"
+    exec python3 -I -S "$SCRIPT_DIR/seat-host.py" --codex "$codex_bin" "$@"
+    ;;
   -h|--help|help)
     usage
     ;;

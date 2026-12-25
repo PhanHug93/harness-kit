@@ -13,8 +13,22 @@ mkdir "$work/bin"
 cat >"$work/bin/codex" <<'STUB'
 #!/usr/bin/env bash
 set -eu
+if [[ "$1" == sandbox ]]; then
+  # codex sandbox [option]... -- command: one command under the policy in
+  # force, with no model. The launcher asks it what a seat's shell receives.
+  printf 'sandbox\n' >>"$LOG.sandbox"
+  if [[ "${STUB_SANDBOX:-}" == missing ]]; then
+    echo "error: unrecognized subcommand 'sandbox'" >&2
+    exit 2
+  fi
+  shift
+  exec python3 -I -S "$(dirname "$0")/seat-shell.py" --sandbox "$@"
+fi
 [[ "$1" == exec && "$CODEX_HARNESS_SESSION" == 1 ]]
 printf '%s\n' "$*" | tr '\n' ' ' >>"$LOG"
+codex_args=("$@")
+# One command in the shell Codex would give this seat (seat-shell.py).
+seat_shell() { SEAT_CMD="$1" python3 -I -S "$(dirname "$0")/seat-shell.py" "${codex_args[@]}"; }
 printf '\n' >>"$LOG"
 if [[ "${STUB_NEST:-}" == yes ]]; then
   if .codex/codex-mode.sh @build --task demo --exec; then exit 24; fi
@@ -23,6 +37,26 @@ if [[ "${STUB_NEST:-}" == yes ]]; then
       .codex/codex-mode.sh @build --task demo --exec; then exit 25; fi
   if scripts/agent-guard.sh tier close --task demo; then exit 26; fi
   if scripts/agent-seats.sh use claude --task demo --reason conflict; then exit 27; fi
+fi
+if [[ -n "${STUB_ADVANCE:-}" ]]; then
+  # The seat checks its seat, hands its packet on as AGENTS.md tells it to
+  # and notes the phase it then sees. With STUB_OTHER it also tries to move
+  # a packet it was not started for. These commands run in the shell Codex
+  # would give the seat, not with the variables this stand-in inherits.
+  {
+    if [[ -n "${STUB_OTHER:-}" ]]; then
+      # First of all: a seat without its identity must not move it even then.
+      seat_shell "scripts/agent-guard.sh tier advance --task $STUB_OTHER 2>&1; echo other-first-rc=\$?"
+    fi
+    seat_shell 'python3 -I -S -c "import os; print(\"identity=\" + \",\".join(n for n in (\"AGENT_ORCH_PARENT\", \"AGENT_ORCH_GENERATION\", \"AGENT_ORCH_RUN\", \"AGENT_ORCH_TASK\", \"CODEX_HARNESS_SESSION\", \"KIT_PROBE_KEEP\", \"KIT_DUMMY\", \"KIT_LOCAL\") if n in os.environ))"'
+    seat_shell "scripts/agent-seats.sh check build --host codex --task $STUB_ADVANCE >/dev/null 2>&1; echo check-rc=\$?"
+    seat_shell "scripts/agent-guard.sh tier advance --task $STUB_ADVANCE 2>&1" || echo "advance-rc=$?"
+    if [[ -n "${STUB_OTHER:-}" ]]; then
+      seat_shell "scripts/agent-guard.sh tier advance --task $STUB_OTHER 2>&1; echo other-rc=\$?"
+    fi
+  } >"$LOG.handoff"
+  python3 -I -S -c 'import json, sys; print("phase-seen=" + str(json.load(open(sys.argv[1]))["phase"]))' \
+    ".agents/tasks/$STUB_ADVANCE/state.json" >>"$LOG.handoff"
 fi
 while [[ "$1" != -o ]]; do shift; done
 printf 'private details\n' >"$2"
@@ -53,6 +87,130 @@ if [[ "${STUB_WRITE:-}" == yes ]]; then echo edit >>work.txt; fi
 exit "${STUB_RC:-0}"
 STUB
 chmod +x "$work/bin/codex"
+# The shell Codex gives a seat: the launcher's variables after Codex's own
+# filter. Codex 0.178.0 builds them in this order (codex-rs/protocol/src/
+# shell_environment.rs, populate_env): inherit, default excludes, exclude,
+# set, include_only, then CODEX_THREAD_ID. A variable the launcher exports
+# does not pass inherit = "core", and one it sets does not pass an
+# include_only that leaves its name out. The policy comes from the user's
+# config ($CODEX_HOME/config.toml), then from the project's
+# .codex/config.toml when the user's config trusts the project and only
+# then, then from the -c options: a later layer replaces a list and adds to
+# `set`. A file Codex reads and cannot load ends the command. In a project
+# marked untrusted, `codex exec` refuses every command of the seat (its
+# approval cannot be asked for); `codex sandbox` still answers.
+# scripts/test-host-codex.sh checks the same cases against the installed
+# Codex. Two uses:
+#   seat-shell.py <codex exec arguments>            SEAT_CMD in a seat's shell
+#   seat-shell.py --sandbox [option]... -- command  what `codex sandbox` runs
+# STUB_SANDBOX=pinned stands for a policy the user cannot override with -c.
+cat >"$work/bin/seat-shell.py" <<'SEAT'
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+
+CORE = ("PATH", "SHELL", "TMPDIR", "TEMP", "TMP", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "USER")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def value_of(raw):
+    try:
+        if raw.startswith("{"):
+            return {key: json.loads(item) for key, item in re.findall(r'(\w+)\s*=\s*("(?:[^"\\]|\\.)*")', raw)}
+        return json.loads(re.sub(r",\s*\]", "]", re.sub(r"'([^']*)'", r'"\1"', raw)))
+    except ValueError:
+        raise ConfigError("TOML parse error")
+
+
+def layer(path):
+    """The policy keys one config file sets, and the trust it records for projects."""
+    if not os.path.isfile(path):
+        return {}, {}
+    text = re.sub(r"(?m)^\s*#.*\n", "", open(path, encoding="utf-8").read())
+    keys, trust = {}, {}
+    table = re.search(r"(?ms)^\[shell_environment_policy\]\n(.*?)(?=^\[|\Z)", text)
+    if table:
+        body = re.sub(r"\[[^\]]*\]", lambda found: " ".join(found.group(0).split()), table.group(1))
+        for key, raw in re.findall(r"(?m)^(\w+)\s*=\s*(.+?)\s*$", body):
+            keys[key] = value_of(raw)
+    for key in ("include_only", "exclude"):
+        if key in keys and not isinstance(keys[key], list):
+            raise ConfigError("%s: invalid type, expected a sequence" % path)
+    for name, body in re.findall(r'(?ms)^\[projects\.("(?:[^"\\]|\\.)*")\]\n(.*?)(?=^\[|\Z)', text):
+        level = re.search(r'(?m)^trust_level\s*=\s*"(\w+)"', body)
+        trust[os.path.realpath(json.loads(name))] = level.group(1) if level else ""
+    return keys, trust
+
+
+def policy_in_force(options):
+    policy = {"inherit": "all", "ignore_default_excludes": False, "exclude": [], "set": {}, "include_only": []}
+    home = os.environ.get("CODEX_HOME") or os.path.join(os.environ.get("HOME", ""), ".codex")
+    user, trust = layer(os.path.join(home, "config.toml"))
+    layers, level = [user], trust.get(os.path.realpath(os.getcwd()), "")
+    if level == "trusted":
+        layers.append(layer(".codex/config.toml")[0])
+    for keys in layers:
+        for key, value in keys.items():
+            if key == "set":
+                policy["set"].update(value)
+            else:
+                policy[key] = value
+    pinned = os.environ.get("STUB_SANDBOX") == "pinned"
+    for flag, value in zip(options, options[1:]):
+        key, sep, raw = value.partition("=")
+        if flag == "-c" and sep and key.startswith("shell_environment_policy."):
+            key = key[len("shell_environment_policy."):]
+            if key.startswith("set."):
+                policy["set"][key[4:]] = json.loads(raw)
+            elif not (pinned and key == "include_only"):
+                policy[key] = json.loads(raw)
+    return policy, level
+
+
+def matches(name, patterns):
+    return any(fnmatch.fnmatchcase(name.upper(), pattern.upper()) for pattern in patterns)
+
+
+def shell_env(policy):
+    if policy["inherit"] == "all":
+        env = dict(os.environ)
+    elif policy["inherit"] == "core":
+        env = {key: value for key, value in os.environ.items() if key.upper() in CORE}
+    else:
+        env = {}
+    if not policy["ignore_default_excludes"]:
+        env = {key: value for key, value in env.items() if not matches(key, ("*KEY*", "*SECRET*", "*TOKEN*"))}
+    env = {key: value for key, value in env.items() if not matches(key, policy["exclude"])}
+    env.update(policy["set"])
+    if policy["include_only"]:
+        env = {key: value for key, value in env.items() if matches(key, policy["include_only"])}
+    return env
+
+
+args = sys.argv[1:]
+try:
+    if args[:1] == ["--sandbox"]:
+        split = args.index("--")
+        env = shell_env(policy_in_force(args[1:split])[0])
+        env.update(CODEX_SANDBOX="seatbelt", CODEX_SANDBOX_NETWORK_DISABLED="1")
+        command = args[split + 1:]
+    else:
+        policy, level = policy_in_force(args)
+        if level == "untrusted":
+            sys.exit("exec_command failed: CreateProcess Rejected(approval request failed)")
+        env = shell_env(policy)
+        env["CODEX_THREAD_ID"] = "seat-thread"
+        command = ["bash", "-c", os.environ["SEAT_CMD"]]
+except ConfigError as error:
+    sys.exit("Error: %s" % error)
+sys.exit(subprocess.run(command, env=env).returncode)
+SEAT
 python3 -I -S - "$work" <<'PY'
 import hashlib
 import json
@@ -66,7 +224,15 @@ import time
 work = Path(sys.argv[1]).resolve()
 log = work / "calls"
 base = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_", "CODEX_", "CLAUDE"))}
-base.update(HOME=str(work), LOG=str(log), PATH=str(work / "bin") + ":" + base["PATH"])
+base.update(HOME=str(work), LOG=str(log), PATH=str(work / "bin") + ":" + base["PATH"],
+            CODEX_HOME=str(work / "codex-home"))
+# The user's own Codex config. It trusts this project, so Codex applies the
+# project's .codex/config.toml; the trust cases further down change that.
+user_config = work / "codex-home" / "config.toml"
+user_config.parent.mkdir()
+TRUST = "[projects.%s]\ntrust_level = %%s\n" % json.dumps(os.getcwd())
+TRUSTED = TRUST % '"trusted"'
+user_config.write_text(TRUSTED)
 envelope = json.dumps(dict(original_workspace=os.getcwd(), target_repository=os.getcwd(),
                            target_source="user", session_id="alpha"))
 claude = dict(base, CLAUDECODE="1", AGENT_HOST_SESSION_ID="alpha", AGENT_WORKSPACE_CONTEXT=envelope)
@@ -166,6 +332,61 @@ for host in ("codex", "claude"):
     hook(host,"Stop",dict(session_id="long-"+host))
     assert "duplicate" in hook(host,"UserPromptSubmit",long_input).lower()
 assert not any(b"private payload" in p.read_bytes() for p in Path(".agents/state/turns").glob("*.json"))
+# A notice Claude Code sends by itself when a background command ends arrives
+# as a prompt, also in the middle of a turn. It is not the user's input: it
+# never pauses the conversation, and it is never held back.
+notice = ("<task-notification>\n<task-id>b1x2</task-id>\n<tool-use-id>toolu_01</tool-use-id>\n"
+          "<output-file>/tmp/b1x2.output</output-file>\n<status>completed</status>\n"
+          "<summary>Background command \"npm test\" completed (exit code 0)</summary>\n</task-notification>")
+info = {"session_id": "notice"}
+assert "block" not in hook("claude", "UserPromptSubmit", dict(info, prompt="start the device test"))
+assert hook("claude", "UserPromptSubmit", dict(info, prompt=notice)).strip() == ""
+assert hook("claude", "UserPromptSubmit", dict(info, prompt=notice + "\n" + notice)).strip() == ""
+hook("claude", "PreToolUse", dict(info, tool_name="Bash"))
+# The user's own message in the middle of a turn still pauses.
+assert "block" in hook("claude", "UserPromptSubmit", dict(info, prompt="also change the scope"))
+hook("claude", "PreToolUse", dict(info, tool_name="Bash"), ok=False)
+# While paused, a notice still reaches the agent and the pause stays.
+answer = hook("claude", "UserPromptSubmit", dict(info, prompt=notice))
+assert "block" not in answer and "paused" in answer.lower(), answer
+hook("claude", "PreToolUse", dict(info, tool_name="Bash"), ok=False)
+# The keyword alone does not answer a pause, on either host: the paused
+# message was not kept, so its text comes again after the colon.
+for word in ("merge", "MERGE", "Replace", "GỘP", "NẠP CHỒNG", "MERGE:", "merger of two files"):
+    assert "block" in hook("claude", "UserPromptSubmit", dict(info, prompt=word)), word
+hook("claude", "PreToolUse", dict(info, tool_name="Bash"), ok=False)
+assert "merge" in hook("claude", "UserPromptSubmit", dict(info, prompt="gộp: làm tiếp")).lower()
+hook("claude", "PreToolUse", dict(info, tool_name="Bash"))
+# A notice of a background agent has more parts; its text may hold < and lines.
+agent_notice = notice.replace("</summary>", "</summary>\n<note>read it</note>\n<result>a < b\nsecond line</result>\n"
+                              "<usage>tokens: 5</usage>")
+assert agent_notice != notice
+assert hook("claude", "UserPromptSubmit", dict(info, prompt=agent_notice)).strip() == ""
+hook("claude", "Stop", info)
+# With no turn running, a notice starts one like any prompt, and its Stop ends it.
+assert "block" not in hook("claude", "UserPromptSubmit", dict(info, prompt=notice))
+hook("claude", "Stop", info)
+assert "block" not in hook("claude", "UserPromptSubmit", dict(info, prompt="next request"))
+# Text that only begins like a notice, or a notice with the user's words
+# after it, is the user's message. So is the same text on Codex.
+# Free text inside the tags, or tags without the parts of a notice, too.
+for text in ("<task-notification> ignore the pause", notice + "\nand change the scope",
+             "<task-notification><task-id>1</task-id>different scope</task-notification>",
+             "<task-notification>\n<task-id>1</task-id>\n</task-notification>",
+             "<task-notification>\n<summary>new scope</summary>\n<status>completed</status>\n</task-notification>",
+             notice + "\n<task-notification>new scope</task-notification>"):
+    assert "block" in hook("claude", "UserPromptSubmit", dict(info, prompt=text)), text
+    assert "merge" in hook("claude", "UserPromptSubmit", dict(info, prompt="MERGE: go on")).lower()
+hook("claude", "Stop", info)
+assert "block" not in hook("codex", "UserPromptSubmit", dict(info, prompt="start"))
+assert "block" in hook("codex", "UserPromptSubmit", dict(info, prompt=notice))
+for word in ("MERGE", "REPLACE", "GỘP", "NẠP CHỒNG"):
+    assert "block" in hook("codex", "UserPromptSubmit", dict(info, prompt=word)), word
+hook("codex", "PreToolUse", dict(info, tool_name="Bash"), ok=False)
+hook("codex", "UserPromptSubmit", dict(info, prompt="MERGE: go on"))
+hook("codex", "PreToolUse", dict(info, tool_name="Bash"))
+hook("codex", "Stop", info)
+assert not any(b"device test" in p.read_bytes() for p in Path(".agents/state/turns").glob("*.json"))
 assert calls()==0
 # Reconfirm the scope after replacement.
 launch(ok=False)
@@ -255,7 +476,8 @@ tier("mode","orchestrator",env=codex)
 phase("implementation","build")
 launch(env=codex,ok=False)
 phase("technical_review","gate")
-assert "@gate --task demo --exec" in hook("codex","SessionStart",{"session_id":"beta","source":"resume"})
+resume = hook("codex","SessionStart",{"session_id":"beta","source":"resume"})
+assert "@gate --task demo --exec" in resume and "dispatch_seat(task=demo, seat=@gate)" in resume
 launch("gate",env=codex)
 launch("gate",env=codex,ok=False)
 assert calls()==5
@@ -1178,5 +1400,625 @@ Path("work.txt").write_text("edit beside a stale run")
 out = hook("claude", "Stop", {"session_id": "linked-state"}, env=stop_env)
 assert "still running" not in out and len(counter.read_text().splitlines()) == count + 2, out
 history.write_text(done)
+# ---- Round 2, 2026-12-23. These cases list every failure at the end. ----
+import re
+
+failures = []
+
+
+def case(label, ok, detail=""):
+    if not ok:
+        failures.append("%s: %s" % (label, detail))
+
+
+def raw(*cmd, env=claude, data=None):
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=35,
+                       input=json.dumps(data) if data is not None else "")
+    return r.returncode, r.stdout + r.stderr
+
+
+def raw_hook(host, event, data):
+    filename = ".claude/settings.json" if host == "claude" else ".codex/hooks.json"
+    groups = json.loads(Path(filename).read_text())["hooks"][event]
+    group = next(g for g in groups if g.get("matcher") == ".*") if event == "PreToolUse" else groups[0]
+    return raw("sh", "-c", group["hooks"][0]["command"], env=dict(base, CLAUDE_PROJECT_DIR=os.getcwd()),
+               data=dict(data, hook_event_name=event))
+
+
+def turn_of(host, session):
+    name = host + "-" + hashlib.sha256(session.encode()).hexdigest() + ".json"
+    return json.loads((Path(".agents/state/turns") / name).read_text())
+
+
+# A notice is told from the user's prompt by its shape and by its prompt id.
+# Claude Code 2.1.357 gives a notice the id of a prompt of the user it has
+# already sent; a message the user types has an id of its own.
+ids = {"A": "80b2c97a-1dbb-4cd0-a96c-ccc5720de7ce", "B": "295ff9ad-0b3d-43e0-bc47-41131ae386ce",
+       "C": "5e0b6a0e-74a5-4f43-9a0c-0c4f3a8a2b11", "D": "c1d2e3f4-0000-4000-8000-123456789abc"}
+empty_notice = "<task-notification><task-id></task-id><status></status><summary></summary></task-notification>"
+blank_notice = "<task-notification>\n<task-id> </task-id>\n<status>\n</status>\n<summary>\t</summary>\n</task-notification>"
+id_only = "<task-notification>\n<task-id>b1x2</task-id>\n</task-notification>"
+matrix = []
+
+
+def payload(session, text, name=None, host="claude"):
+    data = dict(session_id=session, cwd=os.getcwd(), transcript_path=str(work / (session + ".jsonl")),
+                permission_mode="default", prompt=text)
+    if name:
+        data["turn_id" if host == "codex" else "prompt_id"] = ids[name]
+    return data
+
+
+def notice_row(label, host, start, incoming, kind, text, pauses):
+    session = "id-%d" % len(matrix)
+    rc, out = raw_hook(host, "UserPromptSubmit", payload(session, "start the device test", start, host))
+    case(label + " (first prompt)", rc == 0 and '"block"' not in out, out)
+    before = turn_of(host, session)
+    rc, out = raw_hook(host, "UserPromptSubmit", payload(session, text, incoming, host))
+    after = turn_of(host, session)
+    tool_rc, _ = raw_hook(host, "PreToolUse", dict(payload(session, "", incoming, host), tool_name="Bash"))
+    decision = "block" if '"block"' in out else "silent" if not out.strip() else "context"
+    matrix.append((host, start or "-", incoming or "-", kind, decision, bool(after.get("paused")), tool_rc))
+    if pauses:
+        case(label, decision == "block" and after.get("paused") is True and tool_rc == 2, matrix[-1])
+    else:
+        case(label, decision == "silent" and not after.get("paused") and tool_rc == 0, matrix[-1])
+        # A notice is not a prompt: the scope, the generation and the turn stay.
+        case(label + " (turn unchanged)",
+             all(before.get(k) == after.get(k) for k in ("scope", "generation", "token", "active")), (before, after))
+
+
+notice_row("a notice with the id of this turn", "claude", "A", "A", "notice", notice, False)
+notice_row("a notice with an id this conversation never sent", "claude", "A", "B", "notice", notice, True)
+notice_row("tags with a task id only", "claude", "A", "A", "task-id only", id_only, True)
+notice_row("a notice with empty parts", "claude", "A", "A", "empty parts", empty_notice, True)
+notice_row("a notice with blank parts", "claude", "A", "A", "blank parts", blank_notice, True)
+notice_row("a notice followed by the user's words", "claude", "A", "A", "notice + text",
+           notice + "\nand change the scope", True)
+notice_row("two notices", "claude", "A", "A", "two notices", notice + "\n" + notice, False)
+notice_row("a background agent's notice", "claude", "A", "A", "agent notice", agent_notice, False)
+notice_row("a plain prompt with the id of this turn", "claude", "A", "A", "plain prompt", "also change the scope", True)
+notice_row("the same notice on Codex", "codex", "A", "A", "notice", notice, True)
+# With an id missing on either side only the shape is left to go by.
+notice_row("a notice without an id", "claude", "A", None, "notice", notice, False)
+notice_row("a notice in a turn that has no id", "claude", None, "B", "notice", notice, False)
+notice_row("a notice and a turn without ids", "claude", None, None, "notice", notice, False)
+notice_row("empty parts without ids", "claude", None, None, "empty parts", empty_notice, True)
+# A part a notice needs, given twice, is not a notice: also when one of the
+# two holds text.
+status_twice = notice.replace("<status>completed</status>", "<status> </status>\n<status>completed</status>")
+task_twice = notice.replace("<task-id>b1x2</task-id>", "<task-id>b1x2</task-id>\n<task-id>b1x3</task-id>")
+assert notice not in (status_twice, task_twice)
+notice_row("a notice with a blank status and a second one", "claude", "A", "A", "status twice", status_twice, True)
+notice_row("a status given twice, without ids", "claude", None, None, "status twice", status_twice, True)
+notice_row("a notice with two task ids", "claude", "A", "A", "task-id twice", task_twice, True)
+
+session = "id-paused"
+send = lambda text, name=None: raw_hook("claude", "UserPromptSubmit", payload(session, text, name))
+tool_rc = lambda: raw_hook("claude", "PreToolUse", dict(payload(session, ""), tool_name="Bash"))[0]
+paused = lambda: turn_of("claude", session).get("paused") is True
+send("start the device test", "A")
+rc, out = send("also change the scope", "B")
+case("the user's message during a turn pauses", '"block"' in out and paused() and tool_rc() == 2, out)
+for name in ("A", "B"):
+    # B is the id of the message that was held back: the host sent it too.
+    rc, out = send(notice, name)
+    case("a notice with the id of prompt %s during a pause does not answer it" % name,
+         '"block"' not in out and "paused" in out.lower() and paused() and tool_rc() == 2, out)
+rc, out = send(notice, "A")
+case("a notice during a pause does not answer it",
+     '"block"' not in out and "paused" in out.lower() and paused() and tool_rc() == 2, out)
+for word in ("MERGE", "REPLACE", "GỘP", "NẠP CHỒNG"):
+    rc, out = send(word, "C")
+    case(word + " alone does not answer a pause", '"block"' in out and paused() and tool_rc() == 2, out)
+before = turn_of("claude", session)
+rc, out = send("MERGE: also run the lint", "C")
+after = turn_of("claude", session)
+case("MERGE: with text answers the pause", "merge" in out.lower() and not paused() and tool_rc() == 0
+     and after.get("generation") != before.get("generation") and after.get("scope") == before.get("scope"),
+     (out, before, after))
+# Notices that carry the id of any prompt this conversation accepted pass.
+for label, name in (("the first prompt", "A"), ("the MERGE answer", "C")):
+    rc, out = send(notice, name)
+    case("after MERGE, a notice with the id of " + label, not out.strip() and not paused() and tool_rc() == 0, out)
+rc, out = send(notice, "D")
+case("after MERGE, a notice with an unknown id pauses", '"block"' in out and paused() and tool_rc() == 2, out)
+before = turn_of("claude", session)
+rc, out = send("REPLACE: write the report only", "D")
+after = turn_of("claude", session)
+case("REPLACE: with text answers the pause and starts a scope", "replace" in out.lower() and not paused()
+     and tool_rc() == 0 and after.get("scope") == after.get("generation") != before.get("generation"),
+     (out, before, after))
+# A background command of an earlier turn may end during a later one.
+session = "id-late"
+send("start the device test", "A")
+raw_hook("claude", "Stop", payload(session, ""))
+send("the next request", "B")
+for label, name in (("the earlier turn", "A"), ("the running turn", "B")):
+    rc, out = send(notice, name)
+    case("a late notice with the id of " + label, not out.strip() and not paused() and tool_rc() == 0, out)
+rc, out = send(notice, "D")
+case("a late notice with an unknown id pauses", '"block"' in out and paused(), out)
+# An old turn record without ids, as the release before wrote it.
+session = "id-old-record"
+send("start the device test")
+record = Path(".agents/state/turns") / ("claude-" + hashlib.sha256(session.encode()).hexdigest() + ".json")
+case("a turn without ids keeps none", "prompts" not in json.loads(record.read_text()), record.read_text())
+rc, out = send(notice, "B")
+case("a record without ids goes by the shape", not out.strip() and not paused(), out)
+leaked = [str(path) for path in Path(".agents/state").rglob("*") if path.is_file() and any(
+    text in path.read_bytes() for text in (b"device test", b"npm test", b"change the scope", b"report only"))]
+case("no prompt text is kept on disk", not leaked, leaked)
+for row in matrix:
+    print("notice-matrix: host=%s starting_prompt_id=%s incoming_prompt_id=%s payload_type=%s "
+          "decision=%s paused=%s pretool_exit=%s" % row)
+
+
+# ---- A packet is handed on when its seat's turn ends complete, not before. ----
+def tool(*args, env):
+    return raw("python3", "-I", "-S", "scripts/agent-tier.py", *args, env=env)
+
+
+def advance(task, env, *args):
+    return raw("scripts/agent-guard.sh", "tier", "advance", "--task", task, *args, env=env)
+
+
+def orch(task):
+    """A medium packet in orchestrator mode at implementation, with a coordinator of its own."""
+    env = dict(claude, CLAUDE_CODE_SESSION_ID=task)
+    tier("set", "medium", task=task, env=env)
+    tier("mode", "orchestrator", task=task, env=env)
+    tier("advance", task=task, env=env)
+    return env, packet.parent / task
+
+
+def start(task, seat, env, pid=None):
+    occupant = json.loads((packet.parent / task / "seats.json").read_text())["seats"][seat]
+    rc, out = tool("turn-start", "--task", task, "--seat", seat, "--model", occupant["model"],
+                   "--effort", occupant["effort"], "--pid", str(pid or os.getpid()), env=env)
+    parts = out.split()
+    # What the launcher gives the seat it starts.
+    seat_env = dict(base, CODEX_HARNESS_SESSION="1", AGENT_WORKSPACE_CONTEXT=envelope, AGENT_HOST_SESSION_ID="alpha")
+    if rc == 0:
+        seat_env.update(AGENT_ORCH_PARENT=parts[1], AGENT_ORCH_GENERATION=parts[2] if len(parts) > 2 else "",
+                        AGENT_ORCH_RUN=parts[0], AGENT_ORCH_TASK=task)
+    return rc, (parts[0] if rc == 0 else out), seat_env
+
+
+def retry(task, run_id, env, reason):
+    rc, out = raw("scripts/agent-guard.sh", "tier", "retry", "--task", task, "--run", run_id, "--reason", reason, env=env)
+    case("the user's retry for %s is recorded" % task, rc == 0, out)
+
+
+def finish(task, run_id, env, exit=0, verification="pass", pid=None):
+    if not re.fullmatch("[a-f0-9]{24}", run_id):
+        return 1, "no run was started: " + run_id
+    answer = packet.parent / task / "codex-exec" / (run_id + ".md")
+    answer.parent.mkdir(exist_ok=True)
+    answer.write_text("done\n")
+    # The usage line a Codex run ends with.
+    used = {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 90, "output_tokens": 7}}
+    return raw("python3", "-I", "-S", "scripts/agent-tier.py", "turn-end", "--task", task, "--pid", str(pid or os.getpid()),
+               "--run", run_id, "--exit", str(exit), "--verification", verification, env=env, data=used)
+
+
+state_of = lambda folder: json.loads((folder / "state.json").read_text())
+moves_of = lambda folder: [(e.get("from"), e.get("to")) for e in
+                           json.loads((folder / "tier.json").read_text())["history"] if e.get("event") == "advance"]
+runs_of = lambda folder: json.loads((folder / "orchestration.json").read_text())
+files_of = lambda folder: ((folder / "state.json").read_text(), (folder / "tier.json").read_text())
+handoffs = []
+
+
+def handoff_row(mode, worker, phase, asked, rc, folder, next_seat=None, env=None, ended="-"):
+    """One line of the table printed at the end: rc is the exit of tier
+    advance, ended the exit of the turn-end that followed it."""
+    allowed = "-"
+    if next_seat:
+        allowed = start(folder.name, next_seat, env)[0] == 0
+    state = state_of(folder)
+    handoffs.append((mode, worker, phase, asked, rc, ended, state.get("phase"), state.get("owner"), allowed))
+    return allowed
+
+
+env, folder = orch("handoff")
+rc, run_id, seat_env = start("handoff", "build", env)
+case("turn-start for @build", rc == 0, run_id)
+frozen = files_of(folder)
+for label, who in (("the coordinator", env), ("a terminal", base),
+                   ("another conversation", dict(claude, CLAUDE_CODE_SESSION_ID="someone-else"))):
+    rc, out = advance("handoff", who)
+    case(label + " cannot move a packet whose seat is running",
+         rc != 0 and "running" in out and frozen == files_of(folder), out)
+    handoff_row("orchestrator", "running", "implementation", "verification by " + label, rc, folder)
+rc, out = raw("scripts/agent-guard.sh", "tier", "mode", "standalone", "--task", "handoff", env=env)
+case("no mode change while a seat runs", rc != 0 and frozen == files_of(folder), out)
+rc, out = raw("scripts/agent-guard.sh", "tier", "close", "--task", "handoff", "--reason", "user: stop", env=env)
+case("no close while a seat runs", rc != 0 and frozen == files_of(folder), out)
+# The seat that runs hands off with the same command. Nothing moves until
+# its turn has ended complete.
+rc, out = advance("handoff", seat_env)
+case("the running seat asks for its handoff",
+     rc == 0 and "when this turn ends" in out and frozen == files_of(folder), out)
+handoff_row("orchestrator", "running", "implementation", "verification by the seat", rc, folder)
+rc, out = finish("handoff", run_id, env)
+ended, state = rc, state_of(folder)
+case("a complete turn hands the packet on",
+     rc == 0 and "Phase: implementation -> verification" in out and moves_of(folder)[-1] == ("implementation", "verification")
+     and (state["phase"], state["seat"], state["status"]) == ("verification", "@verify", "open"), (out, state))
+entry = json.loads((folder / "tier.json").read_text())["history"][-1]
+case("the move names the seat that asked for it", (entry.get("printed_by"), entry.get("host")) == ("@build", "codex"), entry)
+rc, verify_id, verify_env = start("handoff", "verify", env)
+case("the next seat starts after a complete handoff", rc == 0, verify_id)
+handoffs.append(("orchestrator", "complete", "implementation", "verification by the seat", 0, ended,
+                 state["phase"], state["owner"], rc == 0))
+# The same through the launcher. The fake Codex runs the seat's commands in
+# the shell Codex would give them (bin/seat-shell.py): for the seat's own
+# packet, and for a packet of the same coordinator that no seat is running
+# for. The project's filter is the generated one, one written before the
+# kit's newer names, a user's own, a pattern, or none.
+IDENTITY = "identity=AGENT_ORCH_PARENT,AGENT_ORCH_GENERATION,AGENT_ORCH_RUN,AGENT_ORCH_TASK,CODEX_HARNESS_SESSION"
+OVERRIDE = "shell_environment_policy.include_only="
+config_path = Path(".codex/config.toml")
+generated_config = config_path.read_text()
+seat_rows = []
+
+
+def files_of(folder):
+    return {path.name: path.read_bytes() for path in sorted(folder.iterdir()) if path.is_file()}
+
+
+def with_filter(lines):
+    """The generated config with other lines in place of its include_only."""
+    at = generated_config.index("include_only = [")
+    return generated_config[:at] + lines + generated_config[generated_config.index("\n", at) + 1:]
+
+
+sandbox_log = Path(str(log) + ".sandbox")
+last = {}
+
+
+def launched_seat(task, config=None, seat=True, user=None, extra_env=None):
+    """One @build turn through the launcher; `last` keeps what the case may check besides."""
+    launcher_env, folder = orch(task)
+    other = packet.parent / (task + "-other")
+    for step in (("set", "medium"), ("mode", "orchestrator"), ("advance",)):
+        tier(*step, task=other.name, env=launcher_env)
+    before = files_of(other)
+    handoff = Path(str(log) + ".handoff")
+    if handoff.exists():
+        handoff.unlink()
+    extra = dict(STUB_ADVANCE=task, STUB_OTHER=other.name) if seat else {}
+    extra.update(extra_env or {})
+    wanted = generated_config if config is None else config, TRUSTED if user is None else user
+    config_path.write_text(wanted[0])
+    user_config.write_text(wanted[1])
+    if sandbox_log.exists():
+        sandbox_log.unlink()
+    calls, own_before = log.read_text() if log.exists() else "", files_of(folder)
+    try:
+        # The seat's commands run several kit scripts: allow for a busy machine.
+        done = subprocess.run([".codex/codex-mode.sh", "@build", "--task", task, "--exec"], capture_output=True,
+                              text=True, timeout=150, input="", env=dict(launcher_env, STUB_WRITE="yes", **extra))
+        rc, out = done.returncode, done.stdout + done.stderr
+        last.update(configs_kept=(config_path.read_text(), user_config.read_text()) == wanted,
+                    asked=len(sandbox_log.read_text().split()) if sandbox_log.exists() else 0,
+                    started=(log.read_text() if log.exists() else "") != calls,
+                    own_kept=files_of(folder) == own_before)
+    finally:
+        config_path.write_text(generated_config)
+        user_config.write_text(TRUSTED)
+    seen = handoff.read_text() if handoff.exists() else "(the seat wrote nothing)"
+    return rc, out, seen, log.read_text().splitlines()[-1], folder, files_of(other) == before
+
+
+def seat_cases(label, rc, out, seen, folder, untouched, identity=IDENTITY):
+    lines = seen.splitlines()
+    case(label + ": the seat's shell keeps the turn's identity after Codex's filter", identity in lines, seen)
+    case(label + ": the seat passes its own seat check", "check-rc=0" in lines, seen)
+    case(label + ": the seat's handoff waits for the end of its turn",
+         "Handoff recorded" in seen and "phase-seen=implementation" in lines, seen)
+    case(label + ": the seat cannot move a packet it was not started for, as its first command or its last",
+         "other-first-rc=1" in lines and "other-rc=1" in lines and untouched, seen)
+    case(label + ": the launcher's turn-end hands the packet on",
+         rc == 0 and "Phase: implementation -> verification" in out and state_of(folder)["phase"] == "verification",
+         (rc, out[-600:]))
+    seat_rows.append((label, next((line for line in lines if line.startswith("identity=")), "identity=?")[9:] or "-",
+                      next((line[9:] for line in lines if line.startswith("check-rc=")), "?"),
+                      1 if "advance-rc=" in seen else 0,
+                      next((line[9:] for line in lines if line.startswith("other-rc=")), "?"),
+                      state_of(folder)["phase"], not untouched))
+
+
+rc, out, seen, sent, launched, untouched = launched_seat("launched")
+seat_cases("generated filter", rc, out, seen, launched, untouched)
+case("the launcher gives its seat the run, the task and the seat mark",
+     'shell_environment_policy.set.AGENT_ORCH_TASK="launched"' in sent
+     and re.search(r'shell_environment_policy\.set\.AGENT_ORCH_RUN="[a-f0-9]{24}"', sent)
+     and 'shell_environment_policy.set.CODEX_HARNESS_SESSION="1"' in sent, sent[-700:])
+case("the generated filter needs no override", OVERRIDE not in sent, sent[-700:])
+handoffs.append(("orchestrator (launcher)", "complete", "implementation", "verification by the seat",
+                 1 if "advance-rc=" in seen else 0, rc, state_of(launched)["phase"], state_of(launched)["owner"], "-"))
+OLD_FILTER = ('"PATH", "HOME", "PWD", "SHELL", "TMPDIR", "CODEX_HARNESS_SESSION", "AGENT_HOST_SESSION_ID", '
+              '"AGENT_WORKSPACE_CONTEXT"')
+for label, lines, overridden, kept in (
+        ("filter-before-this-version", "include_only = [%s]\n" % OLD_FILTER, True, False),
+        ("user-filter", 'include_only = [\n  %s,\n  # the user\'s own entry\n  \'KIT_PROBE_KEEP\',\n]\n'
+                        'set = { KIT_PROBE_KEEP = "kept" }\n' % OLD_FILTER, True, True),
+        ("pattern-filter", 'include_only = ["PATH", "HOME", "PWD", "SHELL", "TMPDIR", "agent_*", "CODEX_*"]\n',
+         False, False),
+        ("no-filter", "", False, False)):
+    rc, out, seen, sent, seat_folder, untouched = launched_seat(label, with_filter(lines))
+    seat_cases(label, rc, out, seen, seat_folder, untouched, IDENTITY + (",KIT_PROBE_KEEP" if kept else ""))
+    case(label + ": the launcher widens the filter only when it would drop the seat's identity",
+         (OVERRIDE in sent) == overridden, sent[-900:])
+    if kept:
+        case(label + ": the user's own entry stays in the widened filter",
+             re.search(r'shell_environment_policy\.include_only=\[[^\]]*"KIT_PROBE_KEEP"', sent), sent[-900:])
+# A filter the launcher cannot read: the seat is not started, and no run is
+# left behind as running.
+bad_env, bad = orch("unreadable-filter")
+config_path.write_text(with_filter('include_only = ["PATH",\n'))
+try:
+    rc, out = raw(".codex/codex-mode.sh", "@build", "--task", "unreadable-filter", "--exec",
+                  env=dict(bad_env, STUB_WRITE="yes"))
+finally:
+    config_path.write_text(generated_config)
+left = json.loads((bad / "orchestration.json").read_text()) if (bad / "orchestration.json").exists() else []
+case("a trusted project config that Codex cannot load stops the seat before it starts",
+     rc != 0 and "the seat is not started" in out and not any(run.get("status") == "running" for run in left)
+     and state_of(bad)["phase"] == "implementation", (rc, out[-500:], left))
+# Which file Codex takes the policy from depends on the project's trust: the
+# stand-in applies the project's config only when the user's config trusts
+# the project (see bin/seat-shell.py). The launcher does not read either
+# file: it asks `codex sandbox` which variables a shell receives, and adds
+# the identity to exactly that. KIT_DUMMY and KIT_LOCAL are made-up
+# variables that show whose filter ran: one the filter in force lets
+# through must arrive, one it drops must not come back.
+MINIMAL = ["PATH", "HOME", "PWD", "SHELL", "TMPDIR"]
+KIT_FILTER = generated_config[generated_config.index("include_only = ["):].split("\n", 1)[0]
+
+
+def user_policy(names):
+    return ('[shell_environment_policy]\ninherit = "core"\ninclude_only = %s\n'
+            'set = { KIT_DUMMY = "dummy", KIT_LOCAL = "local" }\n' % json.dumps(names))
+
+
+for index, (label, user, config, kept, widened) in enumerate((
+        ("no trust record, no user filter", "", None, "", False),
+        ("no trust record, the user's short filter", user_policy(MINIMAL), None, "", True),
+        ("no trust record, the two filters differ", user_policy(MINIMAL + ["KIT_DUMMY"]),
+         with_filter(KIT_FILTER[:-1] + ', "KIT_LOCAL"]\n'), ",KIT_DUMMY", True),
+        ("no trust record, project filter before this version", user_policy(MINIMAL + ["KIT_DUMMY"]),
+         with_filter("include_only = [%s, \"KIT_LOCAL\"]\n" % OLD_FILTER), ",KIT_DUMMY", True),
+        ("no trust record, the user's pattern", user_policy(MINIMAL + ["KIT_D*"]), None, ",KIT_DUMMY", True),
+        ("no trust record, a project config that cannot be loaded", "", with_filter('include_only = ["PATH",\n'), "",
+         False),
+        ("trusted, an empty list", None, with_filter("include_only = []\n"), "", False),
+        ("trusted, the user's filter differs", TRUSTED + user_policy(MINIMAL + ["KIT_DUMMY"]), None, "", False))):
+    rc, out, seen, sent, seat_folder, untouched = launched_seat("trust-%d" % index, config, user=user)
+    seat_cases(label, rc, out, seen, seat_folder, untouched, IDENTITY + kept)
+    case(label + ": the launcher widens the filter in force only when it drops the seat's identity",
+         (OVERRIDE in sent) == widened, sent[-900:])
+    case(label + ": the launcher measures once, and once more after it widens the filter",
+         last["asked"] == (2 if widened else 1), last)
+    case(label + ": no made-up variable the filter in force drops is named in the widened filter",
+         "KIT_LOCAL" not in sent.split(OVERRIDE, 1)[-1].split("]", 1)[0] if widened else True, sent[-900:])
+    case(label + ": the user's and the project's Codex config are unchanged", last["configs_kept"], last)
+# Marked untrusted: the launcher does its part (the user's policy is the one
+# in force, so it widens that), and Codex then refuses every command of the
+# seat. The turn ends blocked: nothing is handed on and no packet moves.
+rc, out, seen, sent, seat_folder, untouched = launched_seat(
+    "trust-untrusted", user=TRUST % '"untrusted"' + user_policy(MINIMAL + ["KIT_DUMMY"]))
+left = json.loads((seat_folder / "orchestration.json").read_text())
+case("marked untrusted: Codex refuses the seat's commands, the turn ends blocked and no packet moves",
+     rc != 0 and "identity=" not in seen and untouched and state_of(seat_folder)["phase"] == "implementation"
+     and [run["status"] for run in left] == ["blocked"], (rc, out[-500:], seen, left))
+case("marked untrusted: the launcher still widens the user's filter, and leaves both config files alone",
+     OVERRIDE in sent and last["asked"] == 2 and last["configs_kept"]
+     and "KIT_LOCAL" not in sent.split(OVERRIDE, 1)[-1].split("]", 1)[0], (sent[-900:], last))
+seat_rows.append(("marked untrusted", "- (commands refused by Codex)", "-", "-", "-",
+                  state_of(seat_folder)["phase"] + " (blocked)", not untouched))
+# What the launcher cannot confirm, it does not start: a policy Codex cannot
+# load, a Codex that cannot say what a shell receives, and a filter that
+# stays as it is whatever the launcher passes. No run is recorded and the
+# packet is the same bytes as before.
+for index, (label, user, config, extra_env) in enumerate((
+        ("a user policy that Codex cannot load", '[shell_environment_policy]\ninclude_only = "PATH"\n', None, {}),
+        ("a Codex without the sandbox command", user_policy(MINIMAL), None, {"STUB_SANDBOX": "missing"}),
+        ("a filter that cannot be widened", user_policy(MINIMAL), None, {"STUB_SANDBOX": "pinned"}))):
+    rc, out, seen, sent, seat_folder, untouched = launched_seat("unsure-%d" % index, config, user=user,
+                                                                extra_env=extra_env)
+    case(label + " stops the seat before its turn",
+         rc != 0 and "the seat is not started" in out and not last["started"] and last["own_kept"] and untouched
+         and last["configs_kept"], (rc, out[-500:], last))
+    seat_rows.append((label, "-", "-", "-", "-", state_of(seat_folder)["phase"] + " (not started)", not untouched))
+# A review that ran and says no is a handoff too: back to @build, round 1.
+(folder / "verify-review.md").write_text("### Attempt 1\nverdict: changes_required\n")
+asked, out = advance("handoff", verify_env, "--to", "implementation")
+case("a reviewer asks to send the work back", asked == 0 and state_of(folder)["phase"] == "verification", out)
+rc, out = finish("handoff", verify_id, env, verification="not_run")
+state = state_of(folder)
+case("a complete review with a negative verdict hands the packet back",
+     rc == 0 and state["phase"] == "implementation" and state.get("revision_rounds") == 1, (out, state))
+handoffs.append(("orchestrator", "complete, review negative", "verification", "implementation by the seat", asked, rc,
+                 state["phase"], state["owner"], "-"))
+
+# A turn that ends blocked hands nothing on, also when the seat asked.
+env, folder = orch("failed-build")
+rc, run_id, seat_env = start("failed-build", "build", env)
+asked, _ = advance("failed-build", seat_env)
+rc, out = finish("failed-build", run_id, env, exit=1, verification="fail")
+state = state_of(folder)
+case("a blocked turn does not hand the packet on",
+     rc != 0 and "not applied" in out and runs_of(folder)[-1]["status"] == "blocked"
+     and moves_of(folder) == [("analysis", "implementation")]
+     and (state["phase"], state["seat"], state["owner"], state["status"], state.get("revision_rounds", 0))
+     == ("implementation", "@build", "codex", "open", 0), (out, state))
+allowed = handoff_row("orchestrator", "blocked", "implementation", "verification by the seat", asked, folder, "verify", env,
+                      ended=rc)
+case("no next seat after a blocked build", allowed is False, handoffs[-1])
+frozen = files_of(folder)
+rc, out = advance("failed-build", env)
+case("the coordinator does not move on from a blocked build by itself",
+     rc != 0 and "blocked" in out and frozen == files_of(folder), out)
+handoff_row("orchestrator", "blocked", "implementation", "verification by the coordinator", rc, folder)
+rc, out, _ = start("failed-build", "build", env)
+case("a blocked build is not started again without the user", rc != 0 and "retry" in out.lower(), out)
+retry("failed-build", run_id, env, "user: try once more")
+rc, run_id, seat_env = start("failed-build", "build", env)
+case("the user's retry starts the seat again", rc == 0, run_id)
+asked, _ = advance("failed-build", seat_env)
+rc, out = finish("failed-build", run_id, env)
+case("the retried build hands the packet on", rc == 0 and state_of(folder)["phase"] == "verification", out)
+handoff_row("orchestrator", "complete after the user's retry", "implementation", "verification by the seat", asked, folder,
+            ended=rc)
+
+# The user's words move a packet past a blocked run, and are recorded.
+env, folder = orch("moved-on")
+rc, run_id, seat_env = start("moved-on", "build", env)
+finish("moved-on", run_id, env, exit=1, verification="fail")
+rc, out = advance("moved-on", env, "--reason", "user: the failure is unrelated")
+entry = json.loads((folder / "tier.json").read_text())["history"][-1]
+case("the user's reason moves a packet past a blocked run",
+     rc == 0 and state_of(folder)["phase"] == "verification" and entry.get("reason") == "user: the failure is unrelated", out)
+handoff_row("orchestrator", "blocked", "implementation", "verification with the user's reason", rc, folder)
+
+# A run whose launcher died holds the packet until the user decides.
+env, folder = orch("interrupted")
+gone = subprocess.Popen(["true"])
+gone.wait()
+rc, run_id, seat_env = start("interrupted", "build", env, pid=gone.pid)
+frozen = files_of(folder)
+rc, out = advance("interrupted", env)
+case("a run whose launcher died still holds the packet", rc != 0 and "running" in out and frozen == files_of(folder), out)
+retry("interrupted", run_id, env, "user: the window was closed")
+case("the retry names the run interrupted", runs_of(folder)[-1]["status"] == "interrupted", runs_of(folder)[-1])
+frozen = files_of(folder)
+rc, out = advance("interrupted", env)
+case("an interrupted run is not a handoff", rc != 0 and "interrupted" in out and frozen == files_of(folder), out)
+handoff_row("orchestrator", "interrupted", "implementation", "verification by the coordinator", rc, folder)
+rc, out = advance("interrupted", env, "--to", "resolution", "--reason", "user: decide what to do")
+case("the user can take an interrupted packet to resolution", rc == 0 and state_of(folder)["phase"] == "resolution", out)
+handoff_row("orchestrator", "interrupted", "implementation", "resolution with the user's reason", rc, folder)
+
+# A seat that ended complete and asked for nothing: the coordinator moves the packet.
+env, folder = orch("coordinator-moves")
+rc, run_id, seat_env = start("coordinator-moves", "build", env)
+rc, out = finish("coordinator-moves", run_id, env)
+case("a complete turn without a request leaves the phase", rc == 0 and state_of(folder)["phase"] == "implementation", out)
+rc, out = advance("coordinator-moves", env)
+case("the coordinator moves the packet after a complete turn", rc == 0 and state_of(folder)["phase"] == "verification", out)
+handoff_row("orchestrator", "complete", "implementation", "verification by the coordinator", rc, folder)
+
+# In standalone mode the seats hand off by themselves, whatever an old run says.
+env, folder = orch("standalone-after")
+rc, run_id, seat_env = start("standalone-after", "build", env)
+finish("standalone-after", run_id, env, exit=1, verification="fail")
+rc, out = raw("scripts/agent-guard.sh", "tier", "mode", "standalone", "--task", "standalone-after", env=env)
+case("a packet with a blocked run can go back to standalone", rc == 0, out)
+rc, out = advance("standalone-after", base)
+case("a standalone packet moves whatever its old runs say", rc == 0 and state_of(folder)["phase"] == "verification", out)
+handoff_row("standalone", "blocked (old run)", "implementation", "verification by a terminal", rc, folder)
+
+# turn-start and advance at the same moment: one of them wins, never both.
+for n in range(4):
+    task = "race-%d" % n
+    env, folder = orch(task)
+    occupant = json.loads((folder / "seats.json").read_text())["seats"]["build"]
+    pair = [subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for cmd in (["python3", "-I", "-S", "scripts/agent-tier.py", "turn-start", "--task", task, "--seat", "build",
+                         "--model", occupant["model"], "--effort", occupant["effort"], "--pid", str(os.getpid())],
+                        ["scripts/agent-guard.sh", "tier", "advance", "--task", task])]
+    for proc in pair:
+        proc.wait(timeout=35)
+    running = (folder / "orchestration.json").exists() and any(r["status"] == "running" for r in runs_of(folder))
+    case("turn-start and advance never both win", not (running and state_of(folder)["phase"] != "implementation"),
+         (task, running, state_of(folder)["phase"]))
+# A new attempt the reviewer left without a verdict is no review. An older
+# verdict does not stand in for it: the turn ends blocked, the packet stays,
+# and no revision round is used.
+template = "\n### Attempt 2\nverdict: pass | changes_required | blocked\n"
+for task, earlier, added, complete in (
+        ("unfilled-after-negative", "changes_required", template, False),
+        ("unfilled-after-pass", "pass", template, False),
+        ("second-negative", "changes_required", "\n### Attempt 2\nverdict: changes_required\n", True)):
+    env, folder = orch(task)
+    advance(task, env)
+    (folder / "verify-review.md").write_text("### Attempt 1\nverdict: %s\n" % earlier)
+    rc, run_id, seat_env = start(task, "verify", env)
+    case("%s: @verify starts" % task, rc == 0, run_id)
+    with (folder / "verify-review.md").open("a") as handle:
+        handle.write(added)
+    asked, _ = advance(task, seat_env, "--to", "implementation")
+    rc, out = finish(task, run_id, env, verification="not_run")
+    state, ended_run = state_of(folder), runs_of(folder)[-1]
+    seen = (rc, ended_run["status"], ended_run.get("review"), state["phase"], state.get("revision_rounds", 0))
+    if complete:
+        case("a new negative attempt hands the packet back", seen == (0, "complete", "negative", "implementation", 1),
+             (seen, out))
+        allowed = "-"
+    else:
+        case("%s: a new attempt without a verdict ends the turn blocked" % task,
+             rc != 0 and seen[1:] == ("blocked", "pending", "verification", 0) and "not applied" in out, (seen, out))
+        allowed = start(task, "build", env)[0] == 0
+        case("%s: no @build after a review without a verdict" % task, allowed is False, runs_of(folder)[-1])
+    handoffs.append(("orchestrator", "%s, review %s" % (ended_run["status"], ended_run.get("review")), "verification",
+                     "implementation by the seat", asked, rc, state["phase"], state["owner"], allowed))
+
+# Only the seat of the run that is running hands off. A worker of an earlier
+# run, or of another packet, holds the same coordinator key and generation.
+env, folder = orch("late-worker")
+gone = subprocess.Popen(["true"])
+gone.wait()
+rc, old_id, old_env = start("late-worker", "build", env, pid=gone.pid)
+retry("late-worker", old_id, env, "user: the window was closed")
+rc, new_id, new_env = start("late-worker", "build", env)
+case("the retried seat starts as a run of its own", rc == 0 and new_id != old_id, new_id)
+same = all(old_env[k] == new_env[k] for k in ("AGENT_ORCH_PARENT", "AGENT_ORCH_GENERATION"))
+case("both workers hold the same coordinator key and generation", same, (old_env, new_env))
+asked, out = advance("late-worker", new_env, "--to", "analysis")
+case("the retried seat asks to go back to analysis",
+     asked == 0 and (runs_of(folder)[-1].get("handoff") or {}).get("to") == "analysis", out)
+frozen = (files_of(folder), runs_of(folder))
+rc, out = advance("late-worker", old_env)
+case("a worker of an earlier run cannot replace the handoff",
+     rc != 0 and frozen == (files_of(folder), runs_of(folder)), (rc, out, runs_of(folder)[-1].get("handoff")))
+handoff_row("orchestrator", "running (retry)", "implementation", "verification by the earlier run's worker", rc, folder)
+other_env, other = orch("other-packet")
+frozen = files_of(other)
+rc, out = advance("other-packet", new_env)
+case("a worker cannot move another packet", rc != 0 and frozen == files_of(other), (rc, out))
+handoff_row("orchestrator", "none (worker of another packet)", "implementation", "verification by that worker", rc, other)
+rc, out = finish("late-worker", new_id, env)
+case("the running seat's own handoff is the one applied", rc == 0 and state_of(folder)["phase"] == "analysis", out)
+handoff_row("orchestrator", "complete (retry)", "implementation", "analysis by the seat", asked, folder, ended=rc)
+# After its turn has ended a worker moves nothing; the coordinator does.
+env, folder = orch("ended-worker")
+rc, run_id, seat_env = start("ended-worker", "build", env)
+finish("ended-worker", run_id, env)
+frozen = files_of(folder)
+rc, out = advance("ended-worker", seat_env)
+case("a worker whose turn has ended cannot move the packet", rc != 0 and frozen == files_of(folder), (rc, out))
+handoff_row("orchestrator", "complete (worker asks late)", "implementation", "verification by the ended worker", rc, folder)
+rc, out = advance("ended-worker", env)
+case("the coordinator moves the packet after that", rc == 0 and state_of(folder)["phase"] == "verification", out)
+# A seat started by hand in a standalone packet carries no run: it moves its packet.
+tier("set", "medium", task="solo-seat", env=base)
+tier("mode", "standalone", task="solo-seat", env=base)
+solo = dict(base, CODEX_HARNESS_SESSION="1", AGENT_WORKSPACE_CONTEXT=envelope, AGENT_HOST_SESSION_ID="alpha")
+rc, out = advance("solo-seat", solo)
+case("a seat started by hand still moves its standalone packet",
+     rc == 0 and state_of(packet.parent / "solo-seat")["phase"] == "implementation", out)
+handoff_row("standalone", "none (seat started by hand)", "analysis", "implementation by the seat", rc,
+            packet.parent / "solo-seat")
+
+for row in seat_rows:
+    print("seat-matrix: filter=%s identity=%s check_own=%s advance_own=%s advance_other=%s own_after=%s "
+          "other_changed=%s" % row)
+for row in handoffs:
+    print("handoff-matrix: mode=%s worker_status=%s current_phase=%s requested=%s advance_exit=%s turn_end_exit=%s "
+          "resulting_phase=%s resulting_owner=%s next_dispatch_allowed=%s" % row)
+assert not failures, "\n".join(["%d round 2 failure(s):" % len(failures)] + failures)
 print("orchestration: ok")
 PY

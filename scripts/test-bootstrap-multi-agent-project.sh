@@ -1878,6 +1878,10 @@ EOF_FEATURE_MANIFEST
   bash -n scripts/agent-tech-stack-lib.sh
   bash -n scripts/detect-agent-tech-stack.sh
   bash -n scripts/agent-hook.sh
+  for host_file in agent-hook.sh agent-guard.sh agent-tier.py agent-resources.py agent-seats.sh \
+    agent-tech-stack-lib.sh detect-agent-tech-stack.sh seat-host.py; do
+    cmp -s "$BOOTSTRAP_BUNDLE/$host_file" ".codex/$host_file" || fail "protected runtime drift: $host_file"
+  done
   bash -n scripts/agent-guard.sh
   bash -n scripts/agent-onboarding.sh
   bash -n scripts/verify-ai-deps.sh
@@ -1968,6 +1972,7 @@ for canonical_file in \
   agent-hook.sh \
   agent-guard.sh \
   agent-tier.py \
+  seat-host.py \
   agent-resources.py \
   agent-seats.sh \
   agent-onboarding.sh \
@@ -2102,6 +2107,7 @@ for root_runtime_snapshot in \
   agent-hook.sh \
   agent-guard.sh \
   agent-tier.py \
+  seat-host.py \
   agent-resources.py \
   agent-seats.sh \
   agent-onboarding.sh \
@@ -2379,6 +2385,15 @@ group_end
 fi
 
 if group_begin contracts; then
+# This group runs the generated doctor, verifier and launcher, some with a
+# stand-in CLI that records every call. Doctor asks the CLI about hooks when
+# the Codex config holds approvals, so the caller's home and CODEX_HOME stay
+# out of the group. Both are restored at its end.
+CONTRACTS_CALLER_HOME="$HOME"
+CONTRACTS_CALLER_CODEX_HOME="${CODEX_HOME:-}"
+export HOME="$FIXTURE_DIR/contracts-home"
+export CODEX_HOME="$HOME/.codex"
+mkdir -p "$CODEX_HOME"
 setup_canonical_home
 setup_main_target
 setup_root_direct_target
@@ -2708,8 +2723,8 @@ handoff_contract="$(cat "$TMP_DIR/docs/agent-configs/agent-handoff-schema.md" "$
 mode_contracts="$(cat "$TMP_DIR/docs/agent-configs/agent-mode-contracts.md")"
 
 task_journal="$(cat "$TMP_DIR/docs/agent-configs/task-journal.md")"
-need_contains "$task_journal" 'Manually mirror `task.md` Summary, Evidence, and Effect on source' "task journal closure outcome copy guidance"
-need_contains "$task_journal" 'with each commit that changes tracked files' "task journal entry with each tracked commit"
+need_contains "$task_journal" 'Closure, a merge and later results add no entry' "task journal keeps closure in the packet"
+need_contains "$task_journal" 'in each commit that changes tracked files' "task journal entry in each tracked commit"
 handoff_core="$(cat "$TMP_DIR/docs/agent-configs/agent-handoff-schema.md")"
 need_not_contains "$handoff_core" "Packet mapping examples" "handoff core keeps per-seat examples out"
 need_not_contains "$handoff_core" "### \`gate-review.md\`" "handoff core keeps review formats out"
@@ -3335,6 +3350,12 @@ PY
 (cd "$GUARD_DIR" && scripts/agent-guard.sh stats >"$TMP_DIR"/out/bootstrap-guard-stats.txt)
 need_contains "$(cat "$TMP_DIR/out/bootstrap-guard-stats.txt")" "verification:none rate" "stats surfaces none-rate"
 need_contains "$(cat "$TMP_DIR/out/bootstrap-guard-stats.txt")" "skill_usage: mobile-optimization=1" "stats surfaces skill usage"
+export HOME="$CONTRACTS_CALLER_HOME"
+if [[ -n "$CONTRACTS_CALLER_CODEX_HOME" ]]; then
+  export CODEX_HOME="$CONTRACTS_CALLER_CODEX_HOME"
+else
+  unset CODEX_HOME
+fi
 group_end
 fi
 
@@ -3672,7 +3693,7 @@ assert report["summary"]["error"] == 1, report
 assert any(
     item["command"] == "definitely-missing-agent-bootstrap-command"
     and item["status"] == "error"
-    and item["reason"] == "failed_to_start"
+    and item["reason"] == "command_not_found"
     for item in report["results"]
 ), report
 last = [json.loads(line) for line in open(sys.argv[2], encoding="utf-8") if line.strip()][-1]

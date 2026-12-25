@@ -70,6 +70,7 @@
             "coding_started_tier": { "enum": ["small", "medium", "large", null] },
             "raised_after_coding": { "type": "boolean", "description": "The declared tier is above coding_started_tier (the tier when a change other than *.md or *.mdx was first seen)." },
             "missing_reviews": { "type": "array", "items": { "enum": ["@gate", "@verify", "@audit"] }, "description": "After a raise: the reviews the new tier needs whose latest attempt does not pass. Also listed on a stale result; it makes the status exceeded only when the result is not stale." },
+            "pending_reviews": { "type": "array", "items": { "enum": ["@gate", "@verify", "@audit"] }, "description": "Every review the declared tier still needs (latest attempt not passed), raised or not. It ends the summary and changes no status: a build runs before its review. Absent in older records." },
             "committed": { "type": "boolean", "description": "True when pre-final ran with --committed (the pre-push hook): the commits alone were measured. Absent in older records." }
           }
         },
@@ -101,6 +102,35 @@
         "skill": { "enum": ["mobile-optimization"] },
         "telemetry": { "const": "self-report" },
         "measurement": { "const": "convention" }
+      }
+    },
+    {
+      "title": "Edit guard event: a protected edit was denied, or opened with an acknowledgement",
+      "type": "object",
+      "required": ["schema", "event", "generated_at", "action", "path", "pattern", "host"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "agent-guard-event/v2" },
+        "event": { "const": "edit_guard" },
+        "generated_at": { "type": "string", "minLength": 1 },
+        "action": { "enum": ["denied", "acknowledged"] },
+        "path": { "type": "string", "description": "Project-relative path of the protected file." },
+        "pattern": { "type": "string", "description": "The protected-path pattern that matched." },
+        "host": { "enum": ["claude", "codex", "terminal"], "description": "Where the guard ran." }
+      }
+    },
+    {
+      "title": "Close-out skip event: a Stop ended without checking the turn's changes",
+      "type": "object",
+      "required": ["schema", "event", "generated_at", "reason", "host"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "agent-guard-event/v2" },
+        "event": { "const": "closeout_skipped" },
+        "generated_at": { "type": "string", "minLength": 1 },
+        "reason": { "enum": ["no_snapshot", "seat_running", "not_rechecked", "other_worktree", "command_not_found"] },
+        "detail": { "type": "string", "description": "The command that was not found, or the worktree the session works in." },
+        "host": { "const": "claude" }
       }
     }
   ]

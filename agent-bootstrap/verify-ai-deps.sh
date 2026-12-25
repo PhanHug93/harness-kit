@@ -171,7 +171,7 @@ fi
 
 json_escape() {
   if command -v python3 >/dev/null 2>&1; then
-    JSON_ESCAPE_VALUE="$1" python3 - <<'PY'
+    JSON_ESCAPE_VALUE="$1" python3 -I -S - <<'PY'
 import json
 import os
 
@@ -319,7 +319,7 @@ hash_text() {
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 | awk '{print $1}'
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+    python3 -I -S -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
   else
     echo "ERROR: missing SHA-256 tool: install sha256sum, shasum, or python3" >&2
     return 1
@@ -329,7 +329,7 @@ hash_text() {
 lock_value() {
   local key="$1"
   command -v python3 >/dev/null 2>&1 || return 0
-  python3 - "$ROOT_DIR/docs/agent-configs/agent-bootstrap.lock.json" "$key" <<'PY' 2>/dev/null || true
+  python3 -I -S - "$ROOT_DIR/docs/agent-configs/agent-bootstrap.lock.json" "$key" <<'PY' 2>/dev/null || true
 import json
 import sys
 
@@ -572,7 +572,7 @@ finish_report() {
 }
 
 validate_json_contracts() {
-  python3 - "$ROOT_DIR" <<'PY'
+  python3 -I -S - "$ROOT_DIR" <<'PY'
 import json
 import pathlib
 import re
@@ -757,7 +757,7 @@ PY
 }
 
 validate_project_tech_stack_contract() {
-  python3 - "$ROOT_DIR" <<'PY'
+  python3 -I -S - "$ROOT_DIR" <<'PY'
 import json
 import pathlib
 import re
@@ -978,7 +978,7 @@ if [[ "$WORKFLOW_PRESET" != "infra" && "$WORKFLOW_PRESET" != "none" ]]; then
 
   if [[ -e "$ROOT_DIR/docs/agent-configs/model-profiles.json" ]]; then
     warn "inactive legacy model-profiles.json is present; seats.json is authoritative"
-    if python3 -m json.tool "$ROOT_DIR/docs/agent-configs/model-profiles.json" >/dev/null 2>&1; then
+    if python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/model-profiles.json" >/dev/null 2>&1; then
       ok "inactive legacy model profile JSON parses"
     else
       warn "inactive legacy model profile JSON is malformed; seats.json is authoritative"
@@ -993,19 +993,19 @@ else
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-  if python3 -m json.tool "$ROOT_DIR/docs/agent-configs/context-policy.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-context-policy-v1.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-model-profiles-v1.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-seats-v1.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-project-tech-stack-v1.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-bootstrap-lock-v1.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-bootstrap-status-v1.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-bootstrap-verify-report-v1.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-guard-event-v2.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-guard-verification-v2.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/harness-project-knowledge-v1.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/harness-kit-run-report-v1.schema.json" >/dev/null 2>&1 &&
-    python3 -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/harness-tier-v1.schema.json" >/dev/null 2>&1; then
+  if python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/context-policy.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-context-policy-v1.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-model-profiles-v1.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-seats-v1.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-project-tech-stack-v1.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-bootstrap-lock-v1.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-bootstrap-status-v1.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-bootstrap-verify-report-v1.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-guard-event-v2.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/agent-guard-verification-v2.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/harness-project-knowledge-v1.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/harness-kit-run-report-v1.schema.json" >/dev/null 2>&1 &&
+    python3 -I -S -m json.tool "$ROOT_DIR/docs/agent-configs/bootstrap-multi-agent-project/schemas/harness-tier-v1.schema.json" >/dev/null 2>&1; then
     ok "schema JSON parses"
   else
     bad "schema JSON is invalid"
@@ -1037,6 +1037,7 @@ if [[ "$WORKFLOW_PRESET" != "infra" && "$WORKFLOW_PRESET" != "none" ]]; then
   .codex/config.toml \
   .codex/hooks.json \
   .codex/codex-mode.sh \
+  .codex/seat-host.py \
   .codex/README.md \
   .agents/skills/doubt-driven/SKILL.md \
   .claude/commands/spec.md \
@@ -1078,10 +1079,10 @@ if [[ "$WORKFLOW_PRESET" != "infra" && "$WORKFLOW_PRESET" != "none" ]]; then
   fi
   if [[ -x "$ROOT_DIR/scripts/agent-onboarding.sh" ]]; then
     onboarding_status_json="$("$ROOT_DIR/scripts/agent-onboarding.sh" status --json 2>/dev/null || true)"
-    if printf '%s' "$onboarding_status_json" | python3 -m json.tool >/dev/null 2>&1; then
+    if printf '%s' "$onboarding_status_json" | python3 -I -S -m json.tool >/dev/null 2>&1; then
       onboarding_status="$(
         printf '%s' "$onboarding_status_json" |
-          python3 -c 'import json,sys; print(json.load(sys.stdin).get("status","invalid"))'
+          python3 -I -S -c 'import json,sys; print(json.load(sys.stdin).get("status","invalid"))'
       )"
       case "$onboarding_status" in
         filled) ok "onboarding contract is filled" ;;
@@ -1127,7 +1128,7 @@ if [[ "$WORKFLOW_PRESET" != "infra" && "$WORKFLOW_PRESET" != "none" ]]; then
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-  if python3 -m json.tool "$ROOT_DIR/.claude/settings.json" >/dev/null 2>&1; then
+  if python3 -I -S -m json.tool "$ROOT_DIR/.claude/settings.json" >/dev/null 2>&1; then
     ok "Claude settings JSON is valid"
   else
     bad "Claude settings JSON is invalid"
@@ -1165,16 +1166,16 @@ def codex_hook(sub, missing, root):
     """Accepted commands, byte for byte (Codex trusts a hook by its hash). Below the
     Git root only the command that finds the kit from the session directory works."""
     walk = ("sh -c 'd=$PWD; until [ -f \"$d/docs/agent-configs/agent-bootstrap.lock.json\" ] || "
-            "{ [ -e \"$d/.git\" ] && [ -f \"$d/scripts/agent-hook.sh\" ]; }; do "
+            "{ [ -e \"$d/.git\" ] && [ -f \"$d/.codex/agent-hook.sh\" ]; }; do "
             "[ \"$d\" != / ] || { echo \"agent-hook: no kit hooks above $PWD\" >&2; exit %d; }; "
-            "d=$(dirname \"$d\"); done; [ -f \"$d/scripts/agent-hook.sh\" ] && [ -x \"$d/scripts/agent-hook.sh\" ] || "
-            "{ echo \"agent-hook: $d/scripts/agent-hook.sh is missing or not executable\" >&2; exit %d; }; "
-            "exec \"$d/scripts/agent-hook.sh\" %s'") % (missing, missing, sub)
+            "d=$(dirname \"$d\"); done; [ -f \"$d/.codex/agent-hook.sh\" ] && [ -x \"$d/.codex/agent-hook.sh\" ] || "
+            "{ echo \"agent-hook: $d/.codex/agent-hook.sh is missing or not executable\" >&2; exit %d; }; "
+            "exec \"$d/.codex/agent-hook.sh\" %s'") % (missing, missing, sub)
     if not at_git_root(root):
         return (walk,)
     if sub == "codex-pretool":
-        return (walk, "sh -c 'exec \"$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\" codex-pretool'")
-    return (walk, "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" %s'" % sub)
+        return (walk, "sh -c 'exec \"$(git rev-parse --show-toplevel)/.codex/agent-hook.sh\" codex-pretool'")
+    return (walk, "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/.codex/agent-hook.sh\" %s'" % sub)
 
 
 def hooks(name):
@@ -1228,6 +1229,227 @@ for host, config, guard in (
         check(host + "-" + event, config, command,
               ".*" if event == "PreToolUse" else None,
               block=(host == "claude" and event in ("PreToolUse", "UserPromptSubmit", "StopFailure")), event=event)
+# Hooks that are switched off: none of the checks above then means anything.
+# The project file, the local file and the file in the home folder all count.
+import os
+
+home = Path(os.path.expanduser("~"))
+
+
+def claude_hooks_off(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("disableAllHooks") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+class Unread(Exception):
+    """This reader cannot follow the file."""
+
+
+BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+PLAIN_VALUE = re.compile(r"[0-9A-Za-z_+.:-]+(?: [0-9][0-9:.+Zz-]*)?")
+
+
+def read_toml(text):
+    """What the Python without tomllib needs to answer one question: the
+    tables and keys of a TOML 1.0 file, with strings, arrays and inline
+    tables followed to their end and every other value kept as text. It
+    raises Unread for what it cannot follow. It is not a validator: it
+    accepts some files that TOML rejects (a table opened twice, a wrong
+    number or date)."""
+    size, doc = len(text), {}
+    state = {"at": 0}
+
+    def here():
+        return text[state["at"]] if state["at"] < size else ""
+
+    def skip(lines):
+        while state["at"] < size:
+            ch = text[state["at"]]
+            if ch in " \t" or (lines and ch in "\r\n"):
+                state["at"] += 1
+            elif ch == "#":
+                while state["at"] < size and text[state["at"]] != "\n":
+                    state["at"] += 1
+            else:
+                break
+
+    def string():
+        at, quote = state["at"], here()
+        if text.startswith(quote * 3, at):
+            end = at + 3
+            while end < size and not text.startswith(quote * 3, end):
+                end += 2 if quote == '"' and text[end] == "\\" else 1
+            if end >= size:
+                raise Unread()
+            while text.startswith(quote * 3, end + 1):
+                end += 1  # up to two quotes before the end belong to the text
+            state["at"] = end + 3
+            return text[at + 3:end]
+        end = at + 1
+        while end < size and text[end] not in (quote, "\n"):
+            end += 2 if quote == '"' and text[end] == "\\" else 1
+        if end >= size or text[end] != quote:
+            raise Unread()
+        state["at"] = end + 1
+        return text[at + 1:end]
+
+    def key():
+        parts = []
+        while True:
+            skip(False)
+            quote = here()
+            if quote and quote in "\"'":
+                if text.startswith(quote * 3, state["at"]):
+                    raise Unread()
+                part = string()
+                if quote == '"' and "\\" in part:
+                    raise Unread()  # an escaped key is not worth guessing
+            else:
+                found = BARE_KEY.match(text, state["at"])
+                if not found:
+                    raise Unread()
+                part, state["at"] = found.group(0), found.end()
+            parts.append(part)
+            skip(False)
+            if here() != ".":
+                return parts
+            state["at"] += 1
+
+    def put(table, parts, item):
+        for part in parts[:-1]:
+            table = table.setdefault(part, {})
+            if not isinstance(table, dict):
+                raise Unread()
+        if parts[-1] in table:
+            raise Unread()
+        table[parts[-1]] = item
+
+    def pair(table):
+        parts = key()
+        if here() != "=":
+            raise Unread()
+        state["at"] += 1
+        put(table, parts, value())
+
+    def value():
+        skip(False)
+        ch = here()
+        if ch and ch in "\"'":
+            return string()
+        if ch == "[":
+            state["at"] += 1
+            while True:
+                skip(True)
+                if here() != "]":
+                    value()
+                    skip(True)
+                    if here() == ",":
+                        state["at"] += 1
+                        continue
+                if here() != "]":
+                    raise Unread()
+                state["at"] += 1
+                return []
+        if ch == "{":
+            state["at"] += 1
+            inner = {}
+            skip(False)
+            while here() != "}":
+                pair(inner)
+                skip(False)
+                if here() == ",":
+                    state["at"] += 1
+                    skip(False)
+                    if here() == "}":
+                        raise Unread()
+                elif here() != "}":
+                    raise Unread()
+            state["at"] += 1
+            return inner
+        found = PLAIN_VALUE.match(text, state["at"])
+        if not found:
+            raise Unread()
+        word = found.group(0)
+        if word[0].isalpha() and word not in ("true", "false", "inf", "nan"):
+            raise Unread()  # not a TOML value: False, yes, a bare word
+        state["at"] = found.end()
+        return {"true": True, "false": False}.get(word, word)
+
+    table = doc
+    while True:
+        skip(True)
+        if state["at"] >= size:
+            return doc
+        if here() == "[":
+            many = text.startswith("[[", state["at"])
+            state["at"] += 2 if many else 1
+            parts = key()
+            if not text.startswith("]]" if many else "]", state["at"]):
+                raise Unread()
+            state["at"] += 2 if many else 1
+            table = doc
+            for part in parts[:-1]:
+                table = table.setdefault(part, {})
+                if isinstance(table, list) and table:
+                    table = table[-1]
+                if not isinstance(table, dict):
+                    raise Unread()
+            if many:
+                rows = table.setdefault(parts[-1], [])
+                if not isinstance(rows, list):
+                    raise Unread()
+                table = {}
+                rows.append(table)
+            else:
+                table = table.setdefault(parts[-1], {})
+                if not isinstance(table, dict):
+                    raise Unread()
+        else:
+            pair(table)
+        skip(False)
+        if here() and here() not in "\r\n":
+            raise Unread()
+
+
+def codex_hooks_off(path):
+    """True: the file turns Codex hooks off. False: it does not, or there is
+    no file. None: the file is there and cannot be read as TOML, so nothing
+    is known about the hooks."""
+    if not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    try:
+        import tomllib
+    except ImportError:
+        # Older system Python: the reader above, the same answers for the
+        # same file.
+        try:
+            features = read_toml(text).get("features")
+        except (Unread, RecursionError):
+            return None
+    else:
+        try:
+            features = tomllib.loads(text).get("features")
+        except (ValueError, RecursionError):
+            return None
+    return isinstance(features, dict) and features.get("hooks") is False
+
+
+for label, path in ((".claude/settings.json", root / ".claude/settings.json"),
+                    (".claude/settings.local.json", root / ".claude/settings.local.json"),
+                    ("~/.claude/settings.json", home / ".claude/settings.json")):
+    if claude_hooks_off(path):
+        print("hooks-off\t%s\tclaude" % label)
+for label, path in ((".codex/config.toml", root / ".codex/config.toml"),
+                    ("~/.codex/config.toml", home / ".codex/config.toml")):
+    off = codex_hooks_off(path)
+    if off is not False:
+        print("%s\t%s\tcodex" % ("hooks-off" if off else "hooks-unread", label))
 config = root / ".codex/config.toml"
 if config.is_file():
     content = config.read_text(encoding="utf-8")
@@ -1242,6 +1464,81 @@ if config.is_file():
         print("codex-disabled")
 PY
 )"
+while IFS=$'\t' read -r hook_kind hook_where hook_host; do
+  if [[ "$hook_kind" == hooks-unread ]]; then
+    warn "$hook_where cannot be read as TOML, so Codex hooks were not checked (features.hooks is unknown). Repair the file, then run this again"
+    continue
+  fi
+  [[ "$hook_kind" == hooks-off ]] || continue
+  if [[ "$hook_host" == codex ]]; then
+    bad "Codex hooks are turned off (features.hooks = false in $hook_where): the edit guard and the turn checks do not run"
+  else
+    bad "Claude hooks are turned off (disableAllHooks in $hook_where): the edit guard, the turn checks and close-out do not run"
+  fi
+done <<<"$host_checks"
+
+# Hook self-test: three canned payloads must each be blocked with exit 2. It
+# proves that the scripts answer; only a real session proves that the host
+# calls them. Stored acknowledgements do not count and no event is written.
+hook_selftest() {
+  local label sub payload rc guard_rc=0 failed="" ran=0 state
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found; skipped the hook self-test"
+    return 0
+  fi
+  [[ -x "$ROOT_DIR/scripts/agent-hook.sh" && -x "$ROOT_DIR/scripts/agent-guard.sh" ]] || return 0
+  # The probes get a state folder of their own: they must not refresh the
+  # context pack, or change any other state, of the project they check.
+  if ! state="$(mktemp -d "${TMPDIR:-/tmp}/agent-doctor-selftest.XXXXXX" 2>/dev/null)" || [[ -z "$state" ]]; then
+    warn "hook self-test skipped: no temporary folder for its state"
+    return 0
+  fi
+  # The guard itself says whether the kit file is protected in this project.
+  (cd "$ROOT_DIR" && env -u AGENT_GUARD_EDIT_ACK AGENT_STATE_DIR="$state" AGENT_GUARD_SELFTEST=1 AGENT_GUARD_ACK_TTL_SECONDS=0 \
+    scripts/agent-guard.sh pre-edit --strict --use-ack-log -- scripts/agent-guard.sh >/dev/null 2>&1) || guard_rc=$?
+  for label in claude-edit claude-agent codex-patch; do
+    case "$label" in
+      claude-edit) sub=claude-pretool ;;
+      claude-agent) sub=claude-delegate ;;
+      *) sub=codex-pretool ;;
+    esac
+    if [[ "$label" != claude-agent && "$guard_rc" -ne 3 ]]; then
+      continue
+    fi
+    payload="$(python3 -I -S - "$label" "$ROOT_DIR" <<'PY'
+import json
+import sys
+
+label, root = sys.argv[1:3]
+if label == "claude-edit":
+    doc = {"session_id": "doctor-selftest", "hook_event_name": "PreToolUse", "tool_name": "Edit",
+           "tool_input": {"file_path": root + "/scripts/agent-guard.sh"}}
+elif label == "claude-agent":
+    doc = {"session_id": "doctor-selftest", "hook_event_name": "PreToolUse", "tool_name": "Agent",
+           "permission_mode": "default", "tool_input": {"description": "self-test", "run_in_background": True}}
+else:
+    doc = {"session_id": "doctor-selftest", "hook_event_name": "PreToolUse", "tool_name": "apply_patch", "cwd": root,
+           "tool_input": {"command": "*** Begin Patch\n*** Update File: scripts/agent-guard.sh\n@@\n-a\n+b\n*** End Patch\n"}}
+print(json.dumps(doc))
+PY
+)"
+    rc=0
+    printf '%s' "$payload" | (cd "$ROOT_DIR" && env -u AGENT_GUARD_EDIT_ACK AGENT_STATE_DIR="$state" \
+      AGENT_GUARD_SELFTEST=1 AGENT_GUARD_ACK_TTL_SECONDS=0 scripts/agent-hook.sh "$sub" >/dev/null 2>&1) || rc=$?
+    ran=$((ran + 1))
+    [[ "$rc" -eq 2 ]] || failed="${failed}${failed:+, }$label exited $rc"
+  done
+  rm -rf "$state"
+  if [[ -n "$failed" ]]; then
+    bad "hook self-test: a call that must be blocked was let through ($failed; expected exit 2)"
+  elif [[ "$ran" -eq 3 ]]; then
+    ok "hook self-test: 3 canned calls are blocked (a protected edit, a background agent)"
+  else
+    warn "hook self-test: the edit guard was not tested, because the protected paths of this project do not cover scripts/agent-guard.sh; the background agent call is blocked"
+  fi
+}
+hook_selftest
+
 if [[ "$host_checks" == *claude-delegate* ]]; then
   ok "Claude settings include the kit's Agent/Task confirmation hook"
 else
@@ -1341,16 +1638,16 @@ def codex_hook(sub, missing, root):
     """Accepted commands, byte for byte (Codex trusts a hook by its hash). Below the
     Git root only the command that finds the kit from the session directory works."""
     walk = ("sh -c 'd=$PWD; until [ -f \"$d/docs/agent-configs/agent-bootstrap.lock.json\" ] || "
-            "{ [ -e \"$d/.git\" ] && [ -f \"$d/scripts/agent-hook.sh\" ]; }; do "
+            "{ [ -e \"$d/.git\" ] && [ -f \"$d/.codex/agent-hook.sh\" ]; }; do "
             "[ \"$d\" != / ] || { echo \"agent-hook: no kit hooks above $PWD\" >&2; exit %d; }; "
-            "d=$(dirname \"$d\"); done; [ -f \"$d/scripts/agent-hook.sh\" ] && [ -x \"$d/scripts/agent-hook.sh\" ] || "
-            "{ echo \"agent-hook: $d/scripts/agent-hook.sh is missing or not executable\" >&2; exit %d; }; "
-            "exec \"$d/scripts/agent-hook.sh\" %s'") % (missing, missing, sub)
+            "d=$(dirname \"$d\"); done; [ -f \"$d/.codex/agent-hook.sh\" ] && [ -x \"$d/.codex/agent-hook.sh\" ] || "
+            "{ echo \"agent-hook: $d/.codex/agent-hook.sh is missing or not executable\" >&2; exit %d; }; "
+            "exec \"$d/.codex/agent-hook.sh\" %s'") % (missing, missing, sub)
     if not at_git_root(root):
         return (walk,)
     if sub == "codex-pretool":
-        return (walk, "sh -c 'exec \"$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\" codex-pretool'")
-    return (walk, "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/scripts/agent-hook.sh\" %s'" % sub)
+        return (walk, "sh -c 'exec \"$(git rev-parse --show-toplevel)/.codex/agent-hook.sh\" codex-pretool'")
+    return (walk, "sh -c 'root=$(git rev-parse --show-toplevel) && exec \"$root/.codex/agent-hook.sh\" %s'" % sub)
 
 
 from pathlib import Path

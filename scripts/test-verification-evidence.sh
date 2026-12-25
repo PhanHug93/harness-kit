@@ -35,7 +35,7 @@ doc_lacks() {  # <generated file> <phrase>...
     [[ "$text" != *"$phrase"* ]] || fail "$file must not contain: $phrase"
   done
 }
-journal_rule='with each commit that changes tracked files'
+journal_rule='in each commit that changes tracked files'
 severity_rule='Severity names its trigger condition and frequency, or is marked as an estimate.'
 modes=docs/agent-configs/agent-mode-contracts.md
 doc_has "$modes" "$severity_rule" 'the close included' 'the seat the user is talking to' \
@@ -68,7 +68,7 @@ doc_lacks AGENTS.md 'Before completion, run' 'do not commit them until' 'not a c
 # Change tiers: AGENTS.md says how to pick one; the contracts give each tier's
 # phases and the coding rule; the schema says who writes tier.json.
 doc_has AGENTS.md '## Pick a tier' 'scripts/agent-guard.sh tier suggest' 'new scope mid-task: suggest again' \
-  'tier suggest --task' 'When the user says done: `tier close --task <id>`'
+  'tier suggest --task' 'Handoff: `tier advance --task <id>` (never hand-edit what it sets);' 'user says done:' '`tier close --task <id>`. Before pushing: `tier list`.'
 doc_has "$modes" 'a confirmed small or medium tier (in `tier.json`)' \
   'small: `analysis` -> `implementation` -> `resolution`' \
   'medium: `analysis` -> `implementation` -> `verification` -> `resolution`' \
@@ -79,7 +79,7 @@ doc_has docs/agent-configs/agent-handoff-schema.md 'tier.json' 'written only by 
 # The journal rule lives in AGENTS.md (read at startup), the journal guide and the plans README.
 for journal_doc in AGENTS.md docs/agent-configs/task-journal.md docs/superpowers/plans/README.md; do
   doc_has "$journal_doc" "$journal_rule"
-  doc_lacks "$journal_doc" 'when the task changed tracked files'
+  doc_lacks "$journal_doc" 'when the task changed tracked files' 'recording closure' 'with each commit'
 done
 doc_lacks docs/agent-configs/task-journal.md 'Mirroring is optional'
 ignore_file=.git/info/exclude; [[ -f "$target/.gitignore" ]] && ignore_file=.gitignore
@@ -439,7 +439,7 @@ PY
 # 23 no snapshot skips; an unsafe session id is refused; a command that cannot
 # start blocks; unverified warns and advances the snapshot
 rc=0; err="$(close_out nosnap 2>&1 >/dev/null)" || rc=$?
-[[ "$rc" -eq 0 && "$err" == *"agent-hook: close-out skipped (no session snapshot); run scripts/agent-guard.sh pre-final --run-verify"* ]] ||
+[[ "$rc" -eq 0 && "$err" == *"agent-hook: close-out did not check this turn: the session has no start snapshot. Run scripts/agent-guard.sh pre-final --run-verify"* ]] ||
   fail "missing snapshot must skip with exit 0 (got $rc): $err"
 out="$(hook_json '../s1' | (cd "$target" && scripts/agent-hook.sh claude-session-start) 2>"$TMP_ROOT/start.err")" || fail "unsafe session id must not fail session start"
 python3 -c 'import json,sys; json.loads(sys.argv[1])' "$out" || fail "session start stdout must stay JSON: $out"
@@ -470,6 +470,92 @@ close_out s2 || fail "second session must not block"
 [[ -f "$state/$(report_for s2)" && -f "$s1_report" && "$(report_for s2)" != "$(report_for s1)" ]] ||
   fail "each session must write its own close-out report"
 [[ -f "$state/closeout-$(printf s2 | shasum -a 256 | cut -c1-12).err" ]] || fail "each session must write its own close-out log"
+# 23b a Stop that does not check says so three ways: the stderr line, a
+# systemMessage on stdout and one closeout_skipped event
+events="$state/session-events.jsonl"
+skipped() {  # <reason>: how many closeout_skipped events have it
+  python3 - "$events" "$1" <<'PY'
+import json, sys
+try:
+    rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+except FileNotFoundError:
+    rows = []
+print(sum(1 for row in rows if row.get("event") == "closeout_skipped" and row.get("reason") == sys.argv[2]
+          and row.get("schema") == "agent-guard-event/v2" and row.get("host") == "claude"))
+PY
+}
+message() { python3 -c 'import json,sys; print(json.loads(sys.argv[1])["systemMessage"])' "$1"; }
+before="$(skipped no_snapshot)"
+out="$(close_out nosnap2 2>/dev/null)" || fail "a missing snapshot must not block"
+[[ "$(message "$out")" == *"did not check this turn"* ]] || fail "a missing snapshot must reach the user: $out"
+[[ "$(skipped no_snapshot)" -eq $((before + 1)) ]] || fail "a missing snapshot must be logged"
+# a verification command that is not on PATH warns instead of blocking, and
+# the next Stop tries again; an explicit pre-final still fails
+start_session k1
+write_contract '{"verification":[{"command":"no-such-tool-for-closeout test","purpose":"absent","source":"test"}]}'
+echo k1 >> "$target/via-bash.txt"
+rc=0; out="$(close_out k1 2>"$TMP_ROOT/k1.err")" || rc=$?
+[[ "$rc" -eq 0 ]] || fail "a command that is not on PATH must not block (got $rc): $(cat "$TMP_ROOT/k1.err")"
+[[ "$(message "$out")" == *"no-such-tool-for-closeout"*"PATH"* ]] || fail "the warning must name the command and PATH: $out"
+[[ "$(skipped command_not_found)" -eq 1 ]] || fail "a command that is not on PATH must be logged"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"] == "error" and d["results"][0]["reason"] == "command_not_found", d' \
+  "$state/$(report_for k1)" || fail "the report must keep status error and say command_not_found"
+rc=0; close_out k1 >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 0 && "$(skipped command_not_found)" -eq 2 ]] || fail "the snapshot must be kept, so the next Stop tries again (got $rc)"
+rc=0; (cd "$target" && scripts/agent-guard.sh pre-final --run-verify >/dev/null 2>&1) || rc=$?
+[[ "$rc" -eq 2 ]] || fail "an explicit pre-final must still fail for a missing command (got $rc)"
+# a command that PATH does hold but that cannot start (its interpreter is
+# missing) is a wrong contract, not a missing tool: it blocks as before
+mkdir -p "$TMP_ROOT/brokenbin"
+printf '#!/no-such-interpreter-for-closeout\n' >"$TMP_ROOT/brokenbin/closeout-broken-tool"
+chmod +x "$TMP_ROOT/brokenbin/closeout-broken-tool"
+write_contract '{"verification":[{"command":"closeout-broken-tool test","purpose":"broken","source":"test"}]}'
+rc=0; PATH="$TMP_ROOT/brokenbin:$PATH" close_out k1 >/dev/null 2>"$TMP_ROOT/k1.err" || rc=$?
+[[ "$rc" -eq 2 ]] || fail "a command on PATH that cannot start must block (got $rc): $(cat "$TMP_ROOT/k1.err")"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["results"][0]["reason"] == "failed_to_start", d' \
+  "$state/$(report_for k1)" || fail "a command that cannot start is failed_to_start"
+[[ "$(skipped command_not_found)" -eq 2 ]] || fail "a command that cannot start is not counted as missing from PATH"
+# the second Stop of a turn is not checked again: said only while changes are unchecked
+write_contract '{"verification":[{"command":"false","purpose":"red","source":"test"}]}'
+rc=0; close_out k1 >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 2 ]] || fail "a red change must block (got $rc)"
+before="$(skipped not_rechecked)"
+out="$(close_out k1 true 2>/dev/null)" || fail "stop_hook_active must not block"
+[[ "$(message "$out")" == *"again"* ]] || fail "a second Stop with unchecked changes must say so: $out"
+[[ "$(skipped not_rechecked)" -eq $((before + 1)) ]] || fail "a second Stop with unchecked changes must be logged"
+write_contract "{\"verification\":[{\"command\":\"$(stub after)\",\"purpose\":\"stub\",\"source\":\"test\"}]}"
+close_out k1 >/dev/null || fail "the fixed change must pass"
+out="$(close_out k1 true 2>/dev/null)" || fail "stop_hook_active must not block"
+[[ -z "$out" ]] || fail "a second Stop with nothing unchecked stays silent: $out"
+# a session that works in a linked worktree: close-out covers the main
+# checkout only, said once per session and worktree
+git -C "$target" worktree add -q "$TMP_ROOT/wt1" -b wt1 >/dev/null 2>&1 || fail "git worktree add"
+wt_stop() {  # [worktree]
+  python3 -c 'import json,sys; print(json.dumps({"session_id": "k1", "stop_hook_active": False, "cwd": sys.argv[1]}))' "${1:-$TMP_ROOT/wt1}" |
+    (cd "$target" && scripts/agent-hook.sh close-out)
+}
+out="$(wt_stop 2>/dev/null)" || fail "a Stop from a worktree must not block"
+[[ "$(message "$out")" == *"main checkout only"* ]] || fail "a Stop from a worktree must say what close-out covers: $out"
+[[ "$(skipped other_worktree)" -eq 1 ]] || fail "a Stop from a worktree must be logged"
+out="$(wt_stop 2>/dev/null)" || fail "a second Stop from the worktree must not block"
+[[ -z "$out" && "$(skipped other_worktree)" -eq 1 ]] || fail "the worktree note is given once per session: $out"
+git -C "$target" worktree remove --force "$TMP_ROOT/wt1" >/dev/null 2>&1 || fail "git worktree remove"
+git -C "$target" branch -q -D wt1 >/dev/null 2>&1 || fail "git branch -D wt1"
+# a Stop that blocks cannot show the note, so the next Stop that can still does
+git -C "$target" worktree add -q "$TMP_ROOT/wt2" -b wt2 >/dev/null 2>&1 || fail "git worktree add wt2"
+write_contract '{"verification":[{"command":"false","purpose":"red","source":"test"}]}'
+echo wt2 >> "$target/via-bash.txt"
+rc=0; out="$(wt_stop "$TMP_ROOT/wt2" 2>/dev/null)" || rc=$?
+[[ "$rc" -eq 2 && -z "$out" ]] || fail "a red change must block from a worktree too (got $rc): $out"
+write_contract "{\"verification\":[{\"command\":\"$(stub after)\",\"purpose\":\"stub\",\"source\":\"test\"}]}"
+out="$(wt_stop "$TMP_ROOT/wt2" 2>/dev/null)" || fail "the fixed change must pass from the worktree"
+[[ "$(message "$out")" == *"main checkout only"* ]] || fail "the worktree note must come once a Stop can show it: $out"
+out="$(wt_stop "$TMP_ROOT/wt2" 2>/dev/null)" || fail "a later Stop from the worktree must not block"
+[[ -z "$out" ]] || fail "the worktree note is then given once: $out"
+git -C "$target" worktree remove --force "$TMP_ROOT/wt2" >/dev/null 2>&1 || fail "git worktree remove wt2"
+git -C "$target" branch -q -D wt2 >/dev/null 2>&1 || fail "git branch -D wt2"
+out="$(cd "$target" && scripts/agent-guard.sh stats)" || fail "stats"
+[[ "$out" == *"close-out not checked:"*"command_not_found=2"* ]] || fail "stats must count the unchecked close-outs: $out"
 # AGENT_STATE_DIR inside the tree (not ignored): the snapshot follows it like
 # the guard, and files under it never count as changes
 inner="$target/inner-state"
@@ -794,9 +880,27 @@ base_core_kit="$(budget_field "$base_json" core kit)"
 base_core_project="$(budget_field "$base_json" core project)"
 base_on_demand="$(budget_field "$base_json" on_demand estimate)"
 base_on_demand_kit="$(budget_field "$base_json" on_demand kit)"
-# Change tiers: the tier text is paid for by trimming duplicates; the kit text
-# must not grow past the 5203-token baseline it had before tiers.
-[[ "$base_on_demand_kit" -le 5203 ]] || fail "on-demand kit text must be at most 5203 tokens, got $base_on_demand_kit"
+# Change tiers: the tier text is paid for by trimming duplicates. The kit text
+# must not grow past the baseline it had before tiers (5203 tokens) plus what
+# is left of the @build rule on documentation comments (34 tokens, owner
+# request 2026-12-24) after the duplicates trimmed for it (27 tokens). That
+# keeps this project about 20 tokens under the on-demand notice line.
+[[ "$base_on_demand_kit" -le 5210 ]] || fail "on-demand kit text must be at most 5210 tokens, got $base_on_demand_kit"
+# The project name is counted text: a long one must not start a fresh project
+# with a notice either.
+budget_long="$TMP_ROOT/budget-long"
+mkdir -p "$budget_long"
+git -C "$budget_long" init -q
+bash "$ROOT_DIR/agent-bootstrap/bootstrap-multi-agent-project.sh" --target "$budget_long" --workflow full \
+  --project-name a-project-with-a-rather-long-name-2026 >/dev/null 2>&1
+(cd "$budget_long" && scripts/verify-ai-deps.sh --json </dev/null >"$TMP_ROOT/budget-long.json" 2>&1) ||
+  fail "a fresh target with a long name must verify: $(cat "$TMP_ROOT/budget-long.json")"
+python3 -B - "$TMP_ROOT/budget-long.json" <<'PY' || fail "fresh long-name budget: $(cat "$TMP_ROOT/budget-long.json")"
+import json, sys
+budget = json.load(open(sys.argv[1]))["context_budget"]
+for key in ("core", "on_demand"):
+    assert (budget[key]["status"], budget[key]["kit_status"]) == ("ok", "ok"), budget[key]
+PY
 # Budget by tier: small is core, large is on-demand, medium adds tier-medium.md
 # (reported only; large sessions never read it).
 python3 -B - "$base_json" "$budget/docs/agent-configs/tier-medium.md" <<'PY' || fail "tier budgets: $(cat "$base_json")"
@@ -812,12 +916,12 @@ assert tiers["medium"]["estimate"] == tiers["small"]["estimate"] + medium_doc, (
 assert (tiers["small"]["amber"], tiers["small"]["gate"]) == (3800, 4000), tiers
 assert (tiers["large"]["amber"], tiers["large"]["gate"]) == (5900, 6200), tiers
 assert "gate" not in tiers["medium"] and "amber" not in tiers["medium"], tiers
-assert tiers["large"]["kit"] <= 5203, tiers
+assert tiers["large"]["kit"] <= 5210, tiers
 PY
 saved_target="$target"; target="$budget"
 doc_has docs/agent-configs/tier-medium.md '## Planned files' 'same_vendor' 'reviewer_model: human' \
   'CODEX_REASONING_EFFORT=high'
-doc_has AGENTS.md 'tier-medium.md' 'When the user says done: `tier close --task <id>`'
+doc_has AGENTS.md 'tier-medium.md' 'Handoff: `tier advance --task <id>` (never hand-edit what it sets);' 'user says done:' '`tier close --task <id>`. Before pushing: `tier list`.'
 target="$saved_target"
 budget_run "$TMP_ROOT/budget-only.json" --json --context-budget
 python3 -B -c 'import json,sys; a, b = (json.load(open(p))["context_budget"] for p in sys.argv[1:]); assert a == b, (a, b)' \

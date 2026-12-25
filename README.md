@@ -4,7 +4,7 @@ Use this multi-agent harness kit to coordinate Claude Code and Codex in
 an existing Git project. It adds local instructions, task records and
 verification commands and leaves your application code unchanged.
 
-Current release: [`2026.12.23.1`](agent-bootstrap/VERSION)
+Current release: [`2026.12.23.2`](agent-bootstrap/VERSION)
 
 > The installer below works once the matching tag is published. See the
 > [release notes](CHANGELOG.md) for changes. To try a checkout before tagging,
@@ -47,11 +47,11 @@ Both run the same commands.
 ## Set up by hand
 
 **1. Install the kit** from the project root.
-This installs release `2026.12.23.1`:
+This installs release `2026.12.23.2`:
 
 ```bash
 cd /path/to/project
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.23.1/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.23.2/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Options go after `| bash -s --`: `--to latest` installs the newest release,
@@ -268,9 +268,28 @@ following in the conversation that will handle the packet.
 Older packets without a mode use standalone. Confirming the same tier
 keeps the choice. Switching to a different medium or large tier asks again.
 
+For direct Codex on macOS, review the project and trust it in Codex first.
+A missing or disabled trust record stops the launch. From a host terminal
+at the project root, run
+
+```bash
+.codex/codex-mode.sh coordinate --task settings-screen
+```
+
+Select orchestrator in that conversation. Call `dispatch_seat` once for
+the current seat, then read the tier report. This session grants the tool
+for the named task. The launcher uses protected kit files in `.codex/`
+and removes sandbox-writable directories from the host `PATH`. After an
+upgrade, run `.codex/codex-mode.sh doctor` and review modified hooks in
+`/hooks`. Codex skips them until you approve the new commands.
+**Project checks run on the host outside the sandbox**, including tests
+the worker writes. Review contract changes and restart `coordinate`.
+The launcher passes selected build variables and the active provider key.
+See [host environment and resume](docs/agent-configs/bootstrap-multi-agent-project/README.md#packet-coordination).
+
 In orchestrator mode the coordinator checks the current owner and phase.
-For example, **only after** the packet enters implementation with Codex
-assigned to `@build`, the coordinator runs the following commands.
+For example, a Claude coordinator can use the following commands **only
+after** the packet enters implementation with Codex assigned to `@build`.
 
 ```bash
 .codex/codex-mode.sh @build --task settings-screen --exec
@@ -318,7 +337,8 @@ with one of these prefixes. The kit keeps no copy of the blocked text.
 Covered tools and dispatches wait for the decision. An already running
 command can finish. Replacing scope leaves earlier messages in the
 conversation. A message queued until after the previous turn ends can
-arrive as a new request. See [mid-turn input](docs/agent-configs/bootstrap-multi-agent-project/README.md#mid-turn-input)
+arrive as a new request. In Claude Code, a notice that a background
+command or agent ended is not a new request and does not pause. See [mid-turn input](docs/agent-configs/bootstrap-multi-agent-project/README.md#mid-turn-input)
 for hook coverage and recovery.
 
 ### How the kit suggests a tier
@@ -342,9 +362,16 @@ change grows, pre-final, Claude Stop and the optional pre-push hook suggest
 raising the tier or splitting the work. The coordinated launcher separately
 checks whether the current seat may run.
 
+`tier advance` moves a packet along the phases of its tier and counts
+revision rounds, so agents do not edit `state.json` by hand. Skipping a
+review that has not passed, or closing a medium or large packet without
+its reviews, needs `--reason` with your words and is recorded. A seat the
+coordinator started hands its packet on when its turn ends complete.
+
 ```bash
 scripts/agent-guard.sh tier show --task settings-screen --pr-line  # copy into the PR
 scripts/agent-guard.sh tier list                                   # open packets
+scripts/agent-guard.sh tier advance --task settings-screen         # hand off: next phase and seat
 scripts/agent-guard.sh tier close --task settings-screen           # only when you say done
 scripts/agent-guard.sh tier stats --since 2026-10-23               # packets, tiers and pre-final checks
 scripts/agent-guard.sh tier stats --json                           # all packets waiting on you
@@ -357,15 +384,16 @@ The full preset starts with these assignments for new projects.
 
 | Seat | Responsibility | Default host and model | Effort |
 | --- | --- | --- | --- |
-| `@spec` | Define the request and acceptance criteria | Claude Opus 5.5 | `xhigh` |
+| `@spec` | Define the request and acceptance criteria | Claude Opus 5.6 | `xhigh` |
 | `@gate` | Check the spec and write the plan | Codex `gpt-6.3-astra` | `xhigh` |
 | `@build` | Implement and verify the change | Codex `gpt-6.3-astra` | `xhigh` |
 | `@verify` | Independently review the diff and build evidence | Codex `gpt-6.3-astra` | `xhigh` |
-| `@audit` | Cross-check coverage, decisions and unresolved risks | Claude Opus 5.5 | `xhigh` |
+| `@audit` | Cross-check coverage, decisions and unresolved risks | Claude Opus 5.6 | `xhigh` |
 | `@owner` | Resolve open questions and close the task | You | — |
 
 Claude Code offers `/spec`, `/gate`, `/build`, `/verify` and `/audit`.
-Each requests `claude-opus-5-5`. If you assign `@build` to Claude, `/build`
+Each requests `claude-opus-5-6`, which needs Claude Code 2.1.354 or later.
+If you assign `@build` to Claude, `/build`
 requests `medium` effort. The other commands request `xhigh`.
 
 The default Codex seats share a model. Use a fresh session for independent
@@ -644,7 +672,7 @@ it to `.gitignore` instead).
 |---|---|
 | Project files | Source, tests, build and project configuration; the kit does not change them. |
 | `docs/superpowers/specs/<topic>/` | Specs of work that has started or shipped. |
-| `docs/superpowers/plans/<topic>/journal.md` | Dated record of what was done, finished or not. |
+| `docs/superpowers/plans/<topic>/journal.md` | Dated record of what was done, finished or not. An entry is written in the commit it describes; closing a packet or a merge adds none. |
 
 **Local only:**
 

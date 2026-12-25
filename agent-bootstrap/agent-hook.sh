@@ -5,11 +5,11 @@ set -euo pipefail
 WORKFLOW_PRESET="full"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
-DETECTOR="$PROJECT_ROOT/scripts/detect-agent-tech-stack.sh"
+DETECTOR="$SCRIPT_DIR/detect-agent-tech-stack.sh"
 LOCK_FILE="$PROJECT_ROOT/docs/agent-configs/agent-bootstrap.lock.json"
 CODEX_HELPER="$PROJECT_ROOT/.codex/codex-mode.sh"
 VERIFY_AI_DEPS="$PROJECT_ROOT/scripts/verify-ai-deps.sh"
-AGENT_GUARD="$PROJECT_ROOT/scripts/agent-guard.sh"
+AGENT_GUARD="$SCRIPT_DIR/agent-guard.sh"
 
 NO_SCAN_PATHS=(
   ".claude/worktrees/"
@@ -353,9 +353,9 @@ guard_claude_edit_tool() {
     exit 2
   fi
   if [[ -n "${AGENT_GUARD_EDIT_ACK:-}" ]]; then
-    classification="$("$AGENT_GUARD" pre-edit --strict --use-ack-log --workspace-checked --ack "$AGENT_GUARD_EDIT_ACK" "$edit_path")" || rc=$?
+    classification="$(AGENT_GUARD_HOST=claude "$AGENT_GUARD" pre-edit --strict --use-ack-log --workspace-checked --ack "$AGENT_GUARD_EDIT_ACK" "$edit_path")" || rc=$?
   else
-    classification="$("$AGENT_GUARD" pre-edit --strict --use-ack-log --workspace-checked "$edit_path")" || rc=$?
+    classification="$(AGENT_GUARD_HOST=claude "$AGENT_GUARD" pre-edit --strict --use-ack-log --workspace-checked "$edit_path")" || rc=$?
   fi
   # Stdout must be pure JSON when the hook asks the user; otherwise keep the
   # classification on stdout (debug log only), so denials stay two stderr lines.
@@ -896,7 +896,7 @@ codex_pretool() {
   # bash 3.2 treats an empty "${paths[@]}" as unbound under set -u.
   for path in ${paths[@]+"${paths[@]}"}; do
     rc=0
-    "$AGENT_GUARD" pre-edit --strict --use-ack-log --workspace-checked "$path" >/dev/null || rc=$?
+    AGENT_GUARD_HOST=codex "$AGENT_GUARD" pre-edit --strict --use-ack-log --workspace-checked "$path" >/dev/null || rc=$?
     case "$rc" in
       0|4) ;;
       5)
@@ -1016,6 +1016,92 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob("*/orchestration.json")):
 PY
 }
 
+# A Stop that ends without checking the turn's changes says so three ways: a
+# stderr line, a systemMessage on stdout (the only hook text Claude Code shows
+# the user when the hook exits 0) and one closeout_skipped event. Stdout
+# carries one JSON object for each Stop: CLOSEOUT_NOTE holds a message for a
+# later output of the same Stop.
+CLOSEOUT_NOTE=""
+CLOSEOUT_MARK=""
+CLOSEOUT_MARK_LINE=""
+closeout_event() {  # <reason> [detail]
+  command -v python3 >/dev/null 2>&1 || return 0
+  [[ -n "${HOOK_STATE_DIR:-}" ]] || resolve_hook_state_dir || return 0
+  python3 -I -S - "$1" "${2:-}" "$HOOK_STATE_DIR/session-events.jsonl" <<'PY' 2>/dev/null || true
+import json
+import os
+import sys
+import time
+
+reason, detail, path = sys.argv[1:4]
+event = {"schema": "agent-guard-event/v2", "event": "closeout_skipped",
+         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "reason": reason, "host": "claude"}
+if detail:
+    event["detail"] = detail
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with open(path, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(event, separators=(",", ":")) + "\n")
+PY
+}
+
+closeout_say() {  # <message>...: one systemMessage for this Stop
+  [[ $# -gt 0 ]] || return 0
+  local note
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I -S -c 'import json, sys; print(json.dumps({"systemMessage": " ".join("agent-hook: " + note for note in sys.argv[1:])}))' \
+      "$@" || true
+    # The worktree note counts as said only now that the user can see it: a
+    # Stop that blocked before this point says it again.
+    for note in "$@"; do
+      if [[ -n "$CLOSEOUT_MARK" && "$note" == "$CLOSEOUT_NOTE" ]]; then
+        mkdir -p "${CLOSEOUT_MARK%/*}" 2>/dev/null && printf '%s\n' "$CLOSEOUT_MARK_LINE" >>"$CLOSEOUT_MARK" 2>/dev/null || true
+        CLOSEOUT_MARK=""
+      fi
+    done
+  else
+    # No interpreter to escape with: a fixed text.
+    printf '%s\n' '{"systemMessage":"agent-hook: close-out did not check this turn (python3 is missing). Run scripts/agent-guard.sh pre-final --run-verify"}'
+  fi
+}
+
+closeout_skip() {  # <reason> <message> [detail]
+  printf 'agent-hook: %s\n' "$2" >&2
+  closeout_event "$1" "${3:-}"
+  if [[ -n "$CLOSEOUT_NOTE" ]]; then
+    closeout_say "$CLOSEOUT_NOTE" "$2"
+  else
+    closeout_say "$2"
+  fi
+}
+
+git_common_dir() {
+  (cd "$1" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)
+}
+
+# The session works in a linked worktree of this repository, where close-out
+# sees nothing: it compares the main checkout. Said once for each session
+# and worktree (always, when the session id cannot name a marker file).
+closeout_worktree_note() {  # <hook input> <session id>
+  local cwd top here marker=""
+  cwd="$(hook_input_field "$1" cwd)"
+  [[ -n "$cwd" && -d "$cwd" && "$cwd" != "$PROJECT_ROOT" ]] || return 0
+  top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || return 0
+  here="$(git -C "$PROJECT_ROOT" rev-parse --show-toplevel 2>/dev/null)" || return 0
+  [[ -n "$top" && -n "$here" && "$top" != "$here" ]] || return 0
+  [[ "$(git_common_dir "$cwd")" == "$(git_common_dir "$PROJECT_ROOT")" ]] || return 0
+  if set_session_snapshot "$2"; then
+    marker="$HOOK_STATE_DIR/sessions/$2.worktrees"
+    if [[ -f "$marker" ]] && grep -Fxq -- "$top" "$marker"; then
+      return 0
+    fi
+    CLOSEOUT_MARK="$marker"
+    CLOSEOUT_MARK_LINE="$top"
+  fi
+  CLOSEOUT_NOTE="close-out covers the main checkout only, and this session works in the worktree $top. Run the checks there before calling the work done."
+  printf 'agent-hook: %s\n' "$CLOSEOUT_NOTE" >&2
+  closeout_event other_worktree "$top"
+}
+
 close_out() {
   # Claude Code Stop hook. Verify only when the paths changed since this
   # session's snapshot (written at SessionStart, advanced after each
@@ -1039,21 +1125,33 @@ close_out() {
       echo "agent-hook: warn: could not record the end of this turn" >&2
     [[ "$turn_status" != paused ]] || exit 0
   fi
-  [[ "$(hook_input_field "$input" stop_hook_active)" == "true" ]] && exit 0
   session="$(hook_input_field "$input" session_id)"
+  if [[ "$(hook_input_field "$input" stop_hook_active)" == "true" ]]; then
+    # A Stop that continues after a block is not checked again: a block here
+    # would repeat. While this turn's changes are still unchecked, say so.
+    if command -v python3 >/dev/null 2>&1 && set_session_snapshot "$session" && [[ -f "$SESSION_SNAPSHOT" ]] &&
+      ! change_map same "$SESSION_SNAPSHOT"; then
+      closeout_skip not_rechecked "close-out did not check this turn's changes again after the first Stop. The next Stop checks them."
+    fi
+    exit 0
+  fi
   local running
   if [[ "$WORKFLOW_PRESET" == full && -n "$session" ]] && running="$(running_seat "$session")" && [[ -n "$running" ]]; then
     # The tree is still changing. Keep the snapshot so the next Stop checks it.
-    echo "agent-hook: $running is still running for this conversation; this Stop skips verification. Report its result when it ends." >&2
+    closeout_skip seat_running "$running is still running for this conversation; this Stop skips verification. Report its result when it ends." "$running"
     exit 0
   fi
+  closeout_worktree_note "$input" "$session"
   if ! command -v python3 >/dev/null 2>&1 || ! set_session_snapshot "$session" ||
     [[ ! -f "$SESSION_SNAPSHOT" ]]; then
-    echo "agent-hook: close-out skipped (no session snapshot); run scripts/agent-guard.sh pre-final --run-verify" >&2
+    closeout_skip no_snapshot "close-out did not check this turn: the session has no start snapshot. Run scripts/agent-guard.sh pre-final --run-verify"
     exit 0
   fi
   snapshot="$SESSION_SNAPSHOT"
-  change_map same "$snapshot" && exit 0
+  if change_map same "$snapshot"; then
+    [[ -z "$CLOSEOUT_NOTE" ]] || closeout_say "$CLOSEOUT_NOTE"
+    exit 0
+  fi
   err_file="$HOOK_STATE_DIR/closeout-$SESSION_TAG.err"
   # The total budget overrides the fast default in the guard; cap it at 300 s.
   budget="${AGENT_GUARD_VERIFY_TOTAL_TIMEOUT_SECONDS:-${AGENT_GUARD_VERIFY_TOTAL_FAST_SECONDS:-300}}"
@@ -1064,7 +1162,7 @@ close_out() {
     echo "agent-hook: reusing this session's unchanged build verification $report" >&2
   else
     out="$(AGENT_GUARD_VERIFY_REPORT_NAME="closeout-$SESSION_TAG-verify.json" \
-      AGENT_GUARD_VERIFY_TOTAL_TIMEOUT_SECONDS="$((10#$budget))" \
+      AGENT_GUARD_VERIFY_TOTAL_TIMEOUT_SECONDS="$((10#$budget))" AGENT_GUARD_HOST=claude \
       "$AGENT_GUARD" pre-final --run-verify --verify-scope fast --advisory 2>"$err_file" || true)"
     report="$(printf '%s\n' "$out" | sed -n 's/^agent-guard: verify_report=//p' | tail -n 1)"
   fi
@@ -1085,7 +1183,16 @@ for item in doc.get("results", []):
     if isinstance(item, dict) and item.get("status") in ("fail", "error", "timeout"):
         counts[item["status"]] = counts.get(item["status"], 0) + 1
 # Two lines: the verification verdict, then the tier note ("-" for none).
-if counts or status in ("fail", "error"):
+failing = [item for item in doc.get("results", [])
+           if isinstance(item, dict) and item.get("status") in ("fail", "error", "timeout")]
+if failing and all(item.get("reason") == "command_not_found" for item in failing):
+    # The tools are not on the PATH of this session: nothing the model can fix,
+    # so the Stop warns and the next one tries again.
+    names = sorted({"".join(c for c in str(item.get("command") or "?").split()[0] if c.isprintable())[:60] or "?"
+                    for item in failing})
+    print("unavailable " + ", ".join(names))
+    print("-")
+elif counts or status in ("fail", "error"):
     detail = ", ".join("{} {}".format(n, s) for s, n in sorted(counts.items()))
     print("block {}{}".format(status, " (" + detail + ")" if detail else ""))
     print("-")
@@ -1122,9 +1229,15 @@ PY
   # Warnings: on stderr, and as systemMessage JSON on stdout, the only way
   # Claude Code shows a hook's message to the user when the hook exits 0.
   notes=()
+  [[ -z "$CLOSEOUT_NOTE" ]] || notes+=("$CLOSEOUT_NOTE")
   local keep_snapshot=false
   case "$verdict" in
     pass) ;;
+    "unavailable "*)
+      keep_snapshot=true
+      closeout_event command_not_found "${verdict#unavailable }"
+      notes+=("warn: close-out could not run ${verdict#unavailable }: not on the PATH of this session, so this turn's changes are unverified. Start the app from a shell that has it on PATH, or give the full path in verification[] of docs/superpowers/specs/project-tech-stack.json.")
+      ;;
     busy)
       keep_snapshot=true
       notes+=("warn: verification is busy: another seat is verifying this checkout. The next Stop verifies this change.")
@@ -1161,8 +1274,7 @@ PY
   esac
   if [[ ${#notes[@]} -gt 0 ]]; then
     printf 'agent-hook: %s\n' "${notes[@]}" >&2
-    python3 -I -S -c 'import json, sys; print(json.dumps({"systemMessage": " ".join("agent-hook: " + note for note in sys.argv[1:])}))' \
-      "${notes[@]}" || true
+    closeout_say "${notes[@]}"
   fi
   [[ "$keep_snapshot" == false ]] || exit 0
   change_map write "$snapshot" ||

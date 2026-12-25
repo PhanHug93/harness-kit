@@ -134,7 +134,8 @@ evaluate_common_onboarding() {
   need_not_contains "$mode_contracts" "at most two remediation rounds" "mode remediation hard cap removed"
   need_contains "$mode_contracts" "another bounded pass is worth its cost" "mode remediation bounded cost"
   local handoff_reference; handoff_reference="$(cat "$dir/docs/agent-configs/agent-handoff-reference.md")"
-  need_contains "$handoff_reference" "An entry allowing another pass records" "handoff same-task pass resets the count"
+  # The entry in user-decision.md records the reset; tier advance does it.
+  need_contains "$handoff_reference" 'record `tier advance` resetting `revision_rounds` to 0.' "handoff same-task pass records the reset"
   need_contains "$handoff_reference" "keeping review retries in it" "handoff keeps retries in the same task"
   need_contains "$mode_contracts" "not an authorization or security boundary" "mode contracts security-boundary limitation"
   need_contains "$agents" ".agents/tasks/" "AGENTS points to collaboration task packets"

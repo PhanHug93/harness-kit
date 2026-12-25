@@ -18,7 +18,10 @@ INVENTORY="$ROOT_DIR/scripts/rule-inventory.tsv"
 # 2026-11-23: 29 of 43 actions had a project value no session used).
 # 7,987 until Claude runs a Codex seat's turn itself with `--exec` (+42 words
 # in CLAUDE.md and .codex/README.md, owner decision 2026-12-03).
-WORD_CEILING=8029
+# 8,029 until the @build rule on documentation comments (+22 words, owner
+# request 2026-12-24: doc comment on each new or changed function, class or
+# enum, English only, no task or packet ids).
+WORD_CEILING=8051
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/rule-inventory.XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 

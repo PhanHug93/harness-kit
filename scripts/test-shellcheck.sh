@@ -30,6 +30,7 @@ shellcheck --external-sources --exclude="$exclude" \
   scripts/test-harness-kit-staging.sh \
   scripts/test-harness-kit-oneshot.sh \
   scripts/test-change-tiers.sh \
+  scripts/test-workflow-reliability.sh \
   scripts/test.sh \
   scripts/test-fast.sh \
   scripts/test-runner-selftest.sh \
