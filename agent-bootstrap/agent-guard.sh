@@ -224,7 +224,7 @@ context_pack_display() {
   esac
 }
 ACK_LOG="$STATE_DIR/guard-ack.log"
-DETECTOR="$PROJECT_ROOT/scripts/detect-agent-tech-stack.sh"
+DETECTOR="$SCRIPT_DIR/detect-agent-tech-stack.sh"
 VERIFY_REPORT="$STATE_DIR/last-verify-report.json"
 VERIFY_LOG_DIR="$STATE_DIR/verify-logs"
 VERIFY_TIMEOUT_SECONDS="${AGENT_GUARD_VERIFY_TIMEOUT_SECONDS:-900}"
@@ -1251,6 +1251,41 @@ append_ack_log() {
   )
 }
 
+# Where the guard runs, for its events. A hook names the host it serves
+# (AGENT_GUARD_HOST); a direct call is read like host_name in agent-tier.py.
+guard_host() {
+  case "${AGENT_GUARD_HOST:-}" in
+    claude|codex)
+      printf '%s' "$AGENT_GUARD_HOST"
+      return 0
+      ;;
+  esac
+  if [[ -n "${CODEX_THREAD_ID:-}" || "${CODEX_HARNESS_SESSION:-}" == "1" ]]; then
+    printf 'codex'
+  elif [[ "${CLAUDECODE:-}" == "1" || -n "${CLAUDE_CODE_SESSION_ID:-}" ]]; then
+    printf 'claude'
+  else
+    printf 'terminal'
+  fi
+}
+
+# One edit_guard event for each denial and each acknowledgement, so stats
+# shows how often the guard was opened. Pure bash: no interpreter is started
+# on the edit path. The doctor's self-test (AGENT_GUARD_SELFTEST=1) logs nothing.
+append_edit_guard_event() {
+  local action="$1" relpath="$2" pattern="$3"
+  [[ "$STATE_WRITABLE" == "true" && "${AGENT_GUARD_SELFTEST:-}" != "1" ]] || return 0
+  mkdir -p "$(dirname "$SESSION_EVENTS")" 2>/dev/null || return 0
+  # The log stays valid UTF-8: a path that is not gets ? for each byte
+  # outside printable ASCII.
+  if ! printf '%s' "$relpath" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
+    relpath="$(printf '%s' "$relpath" | LC_ALL=C tr -c ' -~' '?')"
+  fi
+  printf '{"schema":"agent-guard-event/v2","event":"edit_guard","generated_at":"%s","action":"%s","path":"%s","pattern":"%s","host":"%s"}\n' \
+    "$(utc_now)" "$action" "$(json_escape "$relpath")" "$(json_escape "$pattern")" "$(guard_host)" \
+    >>"$SESSION_EVENTS" 2>/dev/null || true
+}
+
 ack_log_usable() {
   local relpath="$1"
   local ttl="${AGENT_GUARD_ACK_TTL_SECONDS:-3600}" key tmp_log shared_log primary_kind=state
@@ -1671,6 +1706,7 @@ pre_edit() {
     ack_source=none
     if [[ "$strict" == "true" && -n "$ack" ]]; then
       append_ack_log "$relpath" "$pattern" "$reason" "$ack"
+      append_edit_guard_event acknowledged "$relpath" "$pattern"
       ack_source=ack
     elif [[ "$strict" == "true" && "$use_ack_log" == "true" ]]; then
       if [[ "$relpath" != *$'\r'* && "$relpath" != *$'\n'* && "$relpath" != *$'\t'* ]] &&
@@ -1688,7 +1724,10 @@ pre_edit() {
       "$(json_escape "$pattern")" \
       "$(json_escape "$reason")" \
       "$ack_source"
-    [[ "$ack_source" != "none" ]] || deny "$canonical_path"
+    if [[ "$ack_source" == "none" ]]; then
+      append_edit_guard_event denied "$relpath" "$pattern"
+      deny "$canonical_path"
+    fi
   else
     printf 'path=%s protected_path=false\n' "$(json_escape "$relpath")"
   fi
@@ -2223,9 +2262,25 @@ target_paths = {}
 
 def load_commands():
     """Return (command, declared class) pairs; the class is None for detector guesses."""
+    # Never reopen the mutable contract between checking and parsing it.
+    # Pin the detector fallback as well when the project declares no checks.
+    bound = os.environ.get("KIT_COORDINATE_CONTRACT")
+    if bound:
+        import hashlib
+        try:
+            raw = pathlib.Path(os.environ["CONTRACT_PATH"]).read_bytes()
+            frozen = raw
+            if source == "detector":
+                detected = json.loads(os.environ["DETECTOR_JSON"])["verification_commands"]
+                frozen += b"\0" + json.dumps(detected, sort_keys=True).encode()
+            if hashlib.sha256(frozen).hexdigest() != bound:
+                raise ValueError()
+        except (ValueError, KeyError, TypeError, OSError):
+            write_error_report("Verification contract changed. Review it and restart coordinate.")
+            sys.exit(2)
     if source == "contract":
         try:
-            contract = json.loads(pathlib.Path(os.environ["CONTRACT_PATH"]).read_text(encoding="utf-8"))
+            contract = json.loads(raw if bound else pathlib.Path(os.environ["CONTRACT_PATH"]).read_bytes())
         except Exception as exc:
             write_error_report(f"project tech-stack contract is invalid: {exc}")
             sys.exit(2)
@@ -2377,6 +2432,12 @@ for index, (command, declared_class) in enumerate(commands, 1):
             exit_code = 127
             timed_out = False
             start_error = str(exc)
+            # A bare name that PATH does not hold: the environment lacks the
+            # tool. A path that does not exist, or a command PATH does hold
+            # that cannot start (a missing interpreter), is a wrong contract.
+            import shutil
+            not_on_path = (isinstance(exc, FileNotFoundError) and "/" not in argv[0]
+                           and shutil.which(argv[0]) is None)
             log.write(f"\nFAILED TO START: {exc}\n")
         else:
             try:
@@ -2418,7 +2479,7 @@ for index, (command, declared_class) in enumerate(commands, 1):
         "log_path": path_for_report(log_path),
     }
     if start_error is not None:
-        item["reason"] = "failed_to_start"
+        item["reason"] = "command_not_found" if not_on_path else "failed_to_start"
         item["error"] = start_error
     results.append(item)
     if status in ("fail", "error", "timeout"):
@@ -2630,6 +2691,9 @@ if declared and covers and rank(declared) < rank(covers) and reason:
 started = m.get("coding_started_tier") if m.get("coding_started_tier") in TIERS else None
 raised = m.get("raised_after_coding") is True and started is not None
 missing = [seat for seat in REVIEW_FILES if raised and seat in (m.get("missing_reviews") or [])]
+# Every review the declared tier still needs. A build runs before its review,
+# so these only end the summary: no warning and no change of status.
+pending = [seat for seat in REVIEW_FILES if seat in (m.get("pending_reviews") or [])]
 over = declared is not None and rank(measured) > rank(allowed)
 size = plural(m["counted_files"], "file") + (", partial" if partial else "")
 details, kind = [], ""
@@ -2684,6 +2748,8 @@ elif lowered:
     warn(f"tier {declared} is below the suggested {covers} (reason: {one_line(reason)})")
 else:
     status, summary = "ok", f"TIER: {declared} ok (measured {measured}, {size})"
+    if pending:
+        summary += f"; {joined(pending)} review{'s' if len(pending) > 1 else ''} to come"
 block = {
     "task": m.get("task"),
     "declared": declared,
@@ -2703,6 +2769,7 @@ block = {
     "coding_started_tier": started,
     "raised_after_coding": raised,
     "missing_reviews": missing,
+    "pending_reviews": pending,
     "committed": os.environ.get("TIER_COMMITTED") == "true",
 }
 if status not in ("none", "stale") and partial:
@@ -3149,31 +3216,77 @@ path = os.environ["SESSION_EVENTS"]
 gate = {"pass": 0, "warn": 0, "fail": 0}
 vstat = {"pass": 0, "fail": 0, "none": 0, "skipped": 0, "error": 0, "unverified": 0}
 skill_usage = {}
+edit_guard = {"denied": 0, "acknowledged": 0}
+skipped = {}
 total = 0
+
+
+def texts(event, *names):
+    """True when each named field of the event is a text."""
+    return all(isinstance(event.get(name), str) for name in names)
+
+
+# The reasons the Stop hook gives for a close-out it skipped, as the event
+# schema lists them (schemas/agent-guard-event-v2.schema.json).
+SKIP_REASONS = ("no_snapshot", "seat_running", "not_rechecked", "other_worktree", "command_not_found")
+
+
+def skipped_stop(event):
+    """True when the event is a skipped close-out as the schema describes it.
+
+    Only Claude Code's Stop hook writes one, so the host is claude. The
+    detail may be left out; when it is there it is a text, and null is not.
+    """
+    reason, stamp = event.get("reason"), event.get("generated_at")
+    return (isinstance(reason, str) and reason in SKIP_REASONS and isinstance(stamp, str) and bool(stamp)
+            and event.get("host") == "claude" and ("detail" not in event or isinstance(event["detail"], str)))
+
+
 try:
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
+    # A damaged line is skipped and never stops the count: bytes that are
+    # not UTF-8, text that is not a JSON object, or an event whose counted
+    # fields are missing or of the wrong type. Every event the kit has
+    # written since the first v2 one holds them.
+    with open(path, "rb") as fh:
+        for raw in fh:
+            try:
+                line = raw.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                continue
             if not line:
                 continue
             try:
                 event = json.loads(line)
             except Exception:
                 continue
-            if event.get("schema") != "agent-guard-event/v2":
+            if not isinstance(event, dict) or event.get("schema") != "agent-guard-event/v2":
                 continue
-            if event.get("event") == "skill_note":
+            kind = event.get("event")
+            if kind == "skill_note":
                 skill = event.get("skill")
                 if isinstance(skill, str) and skill:
                     skill_usage[skill] = skill_usage.get(skill, 0) + 1
                 continue
-            if event.get("event") != "pre_final":
+            if kind == "edit_guard":
+                if (texts(event, "action", "path", "pattern", "generated_at") and event["action"] in edit_guard
+                        and event.get("host") in ("claude", "codex", "terminal")):
+                    edit_guard[event["action"]] += 1
+                continue
+            if kind == "closeout_skipped":
+                if skipped_stop(event):
+                    skipped[event["reason"]] = skipped.get(event["reason"], 0) + 1
+                continue
+            if kind != "pre_final":
+                continue
+            gate_status, verification = event.get("gate_status"), event.get("verification")
+            if not isinstance(gate_status, str) or not isinstance(verification, dict):
+                continue
+            verification_status = verification.get("status")
+            if not isinstance(verification_status, str):
                 continue
             total += 1
-            gate_status = event.get("gate_status")
             if gate_status in gate:
                 gate[gate_status] += 1
-            verification_status = (event.get("verification") or {}).get("status")
             if verification_status in vstat:
                 vstat[verification_status] += 1
 except FileNotFoundError:
@@ -3188,6 +3301,8 @@ report = {
     "verification_status": vstat,
     "verification_none_rate": round(none_rate, 3),
     "skill_usage": skill_usage,
+    "edit_guard": edit_guard,
+    "closeout_skipped": skipped,
 }
 if os.environ["AS_JSON"] == "true":
     print(json.dumps(report, indent=2))
@@ -3203,6 +3318,11 @@ else:
     if skill_usage:
         usage = " ".join(f"{skill}={count}" for skill, count in sorted(skill_usage.items()))
         print(f"  skill_usage: {usage}")
+    if skipped:
+        reasons = " ".join(f"{reason}={count}" for reason, count in sorted(skipped.items()))
+        print(f"  close-out not checked: {sum(skipped.values())} ({reasons})")
+    if edit_guard["denied"] or edit_guard["acknowledged"]:
+        print(f"  edit guard: {edit_guard['denied']} denied, {edit_guard['acknowledged']} acknowledged")
 PY
 }
 
@@ -3221,7 +3341,8 @@ tier_synopsis() {
     "tier retry --task <id> --run <id> --reason TEXT" \
     "tier show [--task <id>] [--pr-line]" \
     "tier list" \
-    "tier close --task <id>" \
+    "tier advance --task <id> [--to <phase>] [--reason TEXT] [--action TEXT] [--by @seat]" \
+    "tier close --task <id> [--reason TEXT]" \
     "tier stats [--since YYYY-MM-DD] [--json]"; do
     printf '%sscripts/agent-guard.sh %s\n' "$1" "$line"
   done

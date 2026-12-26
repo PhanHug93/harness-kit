@@ -129,7 +129,7 @@ agent_path_is_eligible() {
 agent_path_policy_python() {
   local root="$1"
   local path="$2"
-  AGENT_POLICY_ROOT="$root" AGENT_POLICY_PATH="$path" python3 - <<'PY'
+  AGENT_POLICY_ROOT="$root" AGENT_POLICY_PATH="$path" python3 -I -S - <<'PY'
 import os
 import pathlib
 import sys
@@ -287,7 +287,7 @@ agent_detect_flutter_android_verification() {
 }
 
 agent_posix_shell_quote() {
-  AGENT_QUOTE_VALUE="$1" python3 - <<'PY'
+  AGENT_QUOTE_VALUE="$1" python3 -I -S - <<'PY'
 import os
 import shlex
 
@@ -761,7 +761,7 @@ agent_print_summary() {
 }
 
 agent_json_escape() {
-  JSON_ESCAPE_VALUE="$1" python3 - <<'PY'
+  JSON_ESCAPE_VALUE="$1" python3 -I -S - <<'PY'
 import json
 import os
 print(json.dumps(os.environ.get("JSON_ESCAPE_VALUE", ""), ensure_ascii=False)[1:-1], end="")

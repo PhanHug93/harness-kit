@@ -272,7 +272,11 @@ has "$out" "Seats for small: @spec codex (gpt-6.3-astra) → @build codex (gpt-6
 [[ "$(field "$packet/p4/state.json" 'd["owner"]')" == codex ]] || fail "the state owner must follow the packet's @spec"
 
 # 13 tier close prints the final arrangement; a closed packet's seats no longer change.
+# p1 is large with no review passed, so the close carries the user's reason.
 run scripts/agent-guard.sh tier close --task p1
+[[ "$rc" -ne 0 ]] || fail "a large packet with no review passed must not close without a reason"
+run scripts/agent-guard.sh tier close --task p1 --reason "the user says it is done"
+[[ "$rc" -eq 0 ]] || fail "tier close with a reason (rc=$rc): $err"
 has "$out" "Seats at close: Claude: @spec @audit · Codex:" "close line"
 has "$out" "(7 changes)" "close line count"
 seats use claude --task p1 --reason late

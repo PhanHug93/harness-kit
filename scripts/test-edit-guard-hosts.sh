@@ -570,8 +570,7 @@ ls "$hooks".generated.* >/dev/null 2>&1 || fail "an update writes the kit's .cod
 ! instructions_lexical "$work/outside/notes.md" || fail "lexical: a plain outside file"
 
 # 12. A kit below the Git root: Codex runs hooks in the session directory, so
-#     each command finds its own kit from there. At the Git root the commands
-#     stay byte for byte (Codex trusts a hook by its hash).
+#     each command finds its own kit from there. Guard commands now resolve protected copies.
 outer="$work/outer"
 git init -q "$outer"
 mkdir -p "$outer/kit/sub"
@@ -582,8 +581,8 @@ rooted="$work/rooted"
 git init -q "$rooted"
 bash "$ROOT_DIR/scripts/bootstrap-multi-agent-project.sh" --target "$rooted" --workflow full >/dev/null
 root_guard="$(python3 -I -S -c 'import json, sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$rooted/.codex/hooks.json")"
-[[ "$root_guard" == "sh -c 'exec \"\$(git rev-parse --show-toplevel)/scripts/agent-hook.sh\" codex-pretool'" ]] ||
-  fail "a kit at the Git root must keep the trusted guard command byte for byte: $root_guard"
+[[ "$root_guard" == "sh -c 'exec \"\$(git rev-parse --show-toplevel)/.codex/agent-hook.sh\" codex-pretool'" ]] ||
+  fail "a kit at the Git root must use the protected guard command: $root_guard"
 guard_cmd="$(python3 -I -S -c 'import json, sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$outer/kit/.codex/hooks.json")"
 for case in "protected:$outer/kit/.github/workflows/x.yml:2" "plain:$outer/kit/src/new.txt:0"; do
   IFS=: read -r name path want <<<"$case"
@@ -614,7 +613,7 @@ has "$(cat "$work/sub-none.err")" "no kit hooks above" "a missing kit is reporte
 # missing the edit is blocked; it never falls through to the outer kit.
 mkdir -p "$outer/kit/inner"
 bash "$ROOT_DIR/scripts/bootstrap-multi-agent-project.sh" --target "$outer/kit/inner" --workflow full >/dev/null
-# Equal JSON with escaped slashes ("scripts\/agent-hook.sh") marks the same boundary.
+# Equal JSON with escaped slashes (".codex\/agent-hook.sh") marks the same boundary.
 python3 -I -S - "$outer/kit/inner/.codex/hooks.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1]))
@@ -622,24 +621,24 @@ text = json.dumps(doc).replace("/", "\\/")
 assert json.loads(text) == doc
 open(sys.argv[1], "w").write(text)
 PY
-chmod -x "$outer/kit/inner/scripts/agent-hook.sh"
+chmod -x "$outer/kit/inner/.codex/agent-hook.sh"
 for path in "$outer/kit/inner/.github/workflows/x.yml" "$outer/kit/inner/AGENTS.md"; do
   input="$(python3 -I -S -c 'import json, sys; print(json.dumps({"session_id": "c9", "hook_event_name": "PreToolUse", "tool_name": "apply_patch", "cwd": sys.argv[2], "tool_input": {"command": "*** Begin Patch\n*** Update File: " + sys.argv[1] + "\n@@\n-a\n+b\n*** End Patch\n"}}))' "$path" "$outer/kit/inner")"
   RC=0
   (cd "$outer/kit/inner" && printf '%s' "$input" | env CLAUDE_CONFIG_DIR="$claude_home" CODEX_HOME="$codex_home" \
     sh -c "$guard_cmd" >/dev/null 2>"$work/inner.err") || RC=$?
   [[ "$RC" -eq 2 ]] || fail "a nested kit without its hook must block $path: rc=$RC err=$(cat "$work/inner.err")"
-  has "$(cat "$work/inner.err")" "inner/scripts/agent-hook.sh is missing or not executable" "the nested kit's missing hook is reported"
+  has "$(cat "$work/inner.err")" "inner/.codex/agent-hook.sh is missing or not executable" "the nested kit's missing hook is reported"
 done
-chmod +x "$outer/kit/inner/scripts/agent-hook.sh"
+chmod +x "$outer/kit/inner/.codex/agent-hook.sh"
 # A folder in place of the hook blocks too (exit 2, not 126).
-mv "$outer/kit/inner/scripts/agent-hook.sh" "$work/inner-hook"
-mkdir "$outer/kit/inner/scripts/agent-hook.sh"
+mv "$outer/kit/inner/.codex/agent-hook.sh" "$work/inner-hook"
+mkdir "$outer/kit/inner/.codex/agent-hook.sh"
 RC=0
 (cd "$outer/kit/inner" && printf '%s' "$input" | sh -c "$guard_cmd" >/dev/null 2>"$work/inner.err") || RC=$?
 [[ "$RC" -eq 2 ]] || fail "a folder in place of the nested hook must block: rc=$RC err=$(cat "$work/inner.err")"
-rmdir "$outer/kit/inner/scripts/agent-hook.sh"
-mv "$work/inner-hook" "$outer/kit/inner/scripts/agent-hook.sh"
+rmdir "$outer/kit/inner/.codex/agent-hook.sh"
+mv "$work/inner-hook" "$outer/kit/inner/.codex/agent-hook.sh"
 # A nested kit without its own Codex hooks is still the boundary: its lock
 # marks it, and its guard protects its files.
 mv "$outer/kit/inner/.codex/hooks.json" "$work/inner-hooks.json"

@@ -675,10 +675,18 @@ json.dump(d, open(sys.argv[1], "w"), indent=2)
 PY
 expect_rc 0 set large --task fix-logout
 state_assert fix-logout "s['requested_action'] == 'custom next step'"
-expect_rc 0 close --task fix-logout
+# A large packet with no passing review closes only with the reason the user
+# gave; the refusal changes nothing.
+expect_rc 1 close --task fix-logout
+grep -qF '@gate, @verify and @audit reviews have no passing latest attempt (large tier)' "$TMP_ROOT/tier.err" \
+  || fail "close must name the reviews still to come: $(cat "$TMP_ROOT/tier.err")"
+tier_assert fix-logout "d['status'] == 'open' and len(d['history']) == 3"
+expect_rc 0 close --task fix-logout --reason "the user says it is done"
 tier_assert fix-logout \
   "d['status'] == 'closed' and d['closed_by'] == 'user' and d['closed_at'] is not None" \
-  "d['history'][-1]['event'] == 'close' and len(d['history']) == 4"
+  "d['history'][-1]['event'] == 'close' and len(d['history']) == 4" \
+  "d['history'][-1]['reason'] == 'the user says it is done'" \
+  "d['history'][-1]['overrode'] == ['@gate', '@verify', '@audit']"
 state_assert fix-logout \
   "s['phase'] == 'closed' and s['status'] == 'closed' and s['closed_by'] == 'user'" \
   "s['seat'] == '@owner' and s['owner'] == 'claude'" \
@@ -739,15 +747,18 @@ state_assert t2 "s['requested_action'] == env['ACTION_SMALL']"
 expect_rc 0 show --task t2 --pr-line
 [[ "$TIER_OUT" == "Tier: small (suggested medium: hotfix, prod down) · 0 files, 0 lines" ]] || fail "pr-line: $TIER_OUT"
 expect_rc 0 show --task t3 --pr-line
-[[ "$TIER_OUT" == "Tier: medium · 0 files, 0 lines" ]] || fail "pr-line without a lower suggestion: $TIER_OUT"
+[[ "$TIER_OUT" == "Tier: medium · 0 files, 0 lines · @verify review not passed yet" ]] || fail "pr-line without a lower suggestion: $TIER_OUT"
 expect_rc 0 show
 for want in 'task: t2' 'declared: small' 'suggested: medium' 'reason: hotfix, prod down' \
   'status: open' 'history: 6 entries' 'measured: small (0 files, 0 lines)'; do
   grep -qxF "$want" <<<"$TIER_OUT" || fail "tier show lacks '$want': $TIER_OUT"
 done
 
-# Closing task A while ACTIVE names task B leaves ACTIVE at B.
-expect_rc 0 close --task t3
+# Closing task A while ACTIVE names task B leaves ACTIVE at B. t3 is medium
+# with no review yet, so its close needs the user's reason.
+expect_rc 0 close --task t3 --reason "the user says it is done"
+expect_rc 0 show --task t3 --pr-line
+[[ "$TIER_OUT" == "Tier: medium · "*" · closed without @verify review" ]] || fail "pr-line of a packet closed without its review: $TIER_OUT"
 active_is t2
 expect_rc 0 close --task t2
 [[ ! -s "$packets/ACTIVE" ]] || fail "close t2 did not clear ACTIVE"
@@ -2407,7 +2418,7 @@ report_assert "d['status'] == 'fail' and d['tier']['status'] == 'exceeded'"
 pf_tier set large --task pf-wide
 printf 'pf-big\n' >"$packets/ACTIVE"
 pf_expect 0 --task pf-wide
-last_is 'TIER: large ok (measured medium, 6 files)'
+last_is 'TIER: large ok (measured medium, 6 files); @gate, @verify and @audit reviews to come'
 event_assert "d['tier']['task'] == 'pf-wide' and d['tier']['status'] == 'ok'"
 # 5 and 14. Strict without --run-verify: exit 0, the event has the tier, and
 # the older report is neither read nor changed.
@@ -2998,7 +3009,8 @@ pf_tier set large --task rv-early
 tier_assert rv-early "d['coding_started_tier'] is None"
 printf 'export const a = 9;\n' >"$pf/src/app.ts"
 pf_expect 0 --task rv-early
-last_is 'TIER: large ok (measured small, 1 file)'
+# Not asked for by a raise; the tier's own reviews are named as still to come.
+last_is 'TIER: large ok (measured small, 1 file); @gate, @verify and @audit reviews to come'
 tier_assert rv-early "d['coding_started_tier'] == 'large'"
 rv_measure rv-early "m['raised_after_coding'] is False and m['missing_reviews'] == []"
 pg checkout -q -f main

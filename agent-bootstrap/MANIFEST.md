@@ -1,6 +1,6 @@
 # Agent Bootstrap Manifest
 
-Version: `2026.12.23.1`
+Version: `2026.12.23.2`
 Channel: `stable`
 
 This manifest defines the portable `agent-bootstrap/` bundle layout. Keep this
@@ -40,6 +40,7 @@ tag or source branch to complete a feature PR.
 | `agent-hook.sh` | Runtime hook for generated full-workflow projects. | Must match `--workflow full` generated `scripts/agent-hook.sh`. |
 | `agent-guard.sh` | Agent Guard Lite runtime for generated projects. | Must match `--workflow full` generated `scripts/agent-guard.sh`. |
 | `agent-resources.py` | Shared verification evidence and resource budgets. | Must match home export and generated `scripts/agent-resources.py`. |
+| `seat-host.py` | Session-scoped Codex coordinator and protected runtime checks. | Must match home export and generated full preset `.codex/seat-host.py`. All eight files listed in `.codex/host-runtime.json` must match bundle bytes. |
 | `agent-tier.py` | Change tiers, packet modes, coordinator runs, reports and context decisions. Only this program writes `.agents/tasks/<id>/tier.json`. | Must match canonical home export and generated target `scripts/agent-tier.py`. |
 | `agent-seats.sh` | Runtime seat assignment, migration, validation, roster rendering and council previews and independent journals for full projects. | Must match `--workflow full` generated `scripts/agent-seats.sh`. |
 | `agent-onboarding.sh` | Runtime onboarding readiness helper for generated full-workflow projects. | Must match `--workflow full` generated `scripts/agent-onboarding.sh`. |

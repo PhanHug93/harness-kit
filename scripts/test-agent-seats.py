@@ -805,7 +805,8 @@ write_agents(base)
 # injected only into disposable test children; the production writer is intact.
 lock_probe_dir = tempfile.mkdtemp(prefix="seats-lock-probe-")
 lock_probe_marker = os.path.join(lock_probe_dir, "waiting")
-with open(os.path.join(lock_probe_dir, "sitecustomize.py"), "w", encoding="utf-8") as fh:
+lock_probe_hook = os.path.join(lock_probe_dir, "observe.py")
+with open(lock_probe_hook, "w", encoding="utf-8") as fh:
     fh.write("import fcntl, os\n"
              "original_flock = fcntl.flock\n"
              "def observed_flock(fd, operation):\n"
@@ -817,6 +818,18 @@ with open(os.path.join(lock_probe_dir, "sitecustomize.py"), "w", encoding="utf-8
              "        raise\n"
              "fcntl.flock = observed_flock\n")
 
+# The writer runs isolated Python. Load the observer explicitly in the
+# disposable child, keeping the production flags, program and arguments.
+lock_probe_python = os.path.join(lock_probe_dir, "python3")
+with open(lock_probe_python, "w", encoding="utf-8") as fh:
+    fh.write("""#!/bin/bash
+[[ "$1" == -I && "$2" == -S && "$3" == -c ]] || exit 64
+exec "$SEATS_TEST_PYTHON" "$1" "$2" "$3" 'import runpy, sys
+runpy.run_path(sys.argv.pop(1))
+exec(compile(sys.argv.pop(1), "<string>", "exec"))' "$SEATS_LOCK_HOOK" "${@:4}"
+""")
+os.chmod(lock_probe_python, 0o700)
+
 
 def begin_blocked_write(argv):
     if os.path.exists(lock_probe_marker):
@@ -824,7 +837,8 @@ def begin_blocked_write(argv):
     fd = os.open(CFG, os.O_RDONLY)
     fcntl.flock(fd, fcntl.LOCK_EX)
     env = dict(os.environ, SEATS_LOCK_PROBE=lock_probe_marker,
-               PYTHONPATH=lock_probe_dir + os.pathsep + os.environ.get("PYTHONPATH", ""))
+               SEATS_TEST_PYTHON=sys.executable, SEATS_LOCK_HOOK=lock_probe_hook,
+               PATH=lock_probe_dir + os.pathsep + os.environ.get("PATH", os.defpath))
     proc = None
     try:
         proc = subprocess.Popen([BASH, SCRIPT, *argv], cwd=TARGET, env=env,

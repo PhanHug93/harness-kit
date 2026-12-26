@@ -216,9 +216,9 @@ for seat in ("spec", "gate", "build", "verify", "audit"):
     text = path.read_text(encoding="utf-8")
     effort = "medium" if seat == "build" else "xhigh"
     if not re.match(r"---\ndescription: .+\nargument-hint: <task-id>\n"
-                    rf"model: claude-opus-5-5\neffort: {effort}\n"
+                    rf"model: claude-opus-5-6\neffort: {effort}\n"
                     r"allowed-tools: Bash\(scripts/agent-seats.sh check:\*\)\n---\n", text):
-        problems.append(f"{seat}.md: expected Opus 5.5 at {effort} and the seat command headers")
+        problems.append(f"{seat}.md: expected Opus 5.6 at {effort} and the seat command headers")
     if f'!`scripts/agent-seats.sh check {seat} --host claude --task "$ARGUMENTS"`' not in text:
         problems.append(f"{seat}.md does not check the packet's host for @{seat}")
     if f"section `@{seat}` of `docs/agent-configs/agent-mode-contracts.md`" not in " ".join(text.split()):
@@ -248,22 +248,185 @@ done
 # words exit 2 with the new name and never launch.
 stubbin="$TMP_ROOT/bin"
 codex_args="$TMP_ROOT/codex.args"
+codex_asked="$TMP_ROOT/codex.asked"
 mkdir -p "$stubbin"
+# The stand-in answers the CLI questions the seat host asks and records them.
+cat >"$stubbin/stand-in.py" <<'PY'
+import json
+import os
+import sys
+
+record, args = sys.argv[1], sys.argv[2:]
+root = os.getcwd()
+
+
+def note(entry):
+    with open(record, "a") as log:
+        log.write(json.dumps(entry) + "\n")
+
+
+note(args)
+if args[0] == "app-server":
+    sys.stdin.readline()
+    print('{"id":0,"result":{}}', flush=True)
+    method = json.loads(sys.stdin.readline())["method"]
+    note(method)
+    if method == "thread/resume":
+        custom = json.loads(os.environ.get("KIT_TEST_THREAD", "{}"))
+        if custom is None:
+            print(json.dumps(dict(id=1, error=dict(code=-32600, message="no rollout found"))))
+            sys.exit()
+        answer = dict(cwd=root, activePermissionProfile=None, runtimeWorkspaceRoots=[root, "/kit-test-old-root"],
+                      sandbox=dict(type="workspaceWrite", networkAccess=False, excludeTmpdirEnvVar=False,
+                                   excludeSlashTmp=True,
+                                   writableRoots=[root + "/.agents/tasks", root + "/.agents/state"]))
+        answer["sandbox"].update(custom.pop("sandbox", {}))
+        answer.update(custom)
+    else:
+        layer = dict(name=dict(type="project", dotCodexFolder=os.path.join(root, ".codex")))
+        servers = {"memo": {}, "not a name": {}}
+        answer = dict(config=dict(model_provider=None, model_providers={}, mcp_servers=servers), layers=[layer])
+    print(json.dumps(dict(id=1, result=answer)))
+else:
+    old = "--resume-probe" in args
+    if os.environ.get("KIT_TEST_BAD_PROBE") or (old and os.environ.get("KIT_TEST_BAD_OLD_PROBE")):
+        print("protected")
+        sys.exit()
+    first = args.index("--resume-probe") + 3 if old else args.index("--sandbox-probe") + 2
+    unsafe = os.environ.get("KIT_TEST_OLD_UNSAFE") if old else None
+    print(json.dumps([directory != unsafe for directory in args[first:]]))
+PY
 cat >"$stubbin/codex" <<STUB
 #!/usr/bin/env bash
+if [[ "\$1" == app-server || "\$1" == sandbox ]]; then
+  exec python3 -I -S "$stubbin/stand-in.py" "$codex_asked" "\$@"
+fi
 printf '%s\n' "\$@" >"$codex_args"
 STUB
 chmod +x "$stubbin/codex"
 launch() {  # launch <codex-mode args...>; sets rc
   rc=0
-  rm -f "$codex_args"
+  rm -f "$codex_args" "$codex_asked"
   (cd "$full" && env -u CODEX_HARNESS_SESSION -u AGENT_WORKSPACE_CONTEXT -u AGENT_HOST_SESSION_ID \
     -u CODEX_MODEL_OVERRIDE -u CODEX_USE_FALLBACK -u CODEX_REASONING_EFFORT CODEX_SKIP_CLOSEOUT=1 \
     PATH="$stubbin:$PATH" .codex/codex-mode.sh "$@") \
     >"$TMP_ROOT/launch.out" 2>"$TMP_ROOT/launch.err" </dev/null || rc=$?
 }
 # Simulate a user terminal first, then inject host markers explicitly.
-unset CODEX_THREAD_ID
+unset CODEX_THREAD_ID CODEX_SANDBOX
+[[ ! -e "$TMP_ROOT/infra/.codex/seat-host.py" ]] || fail "infra must not install a seat host"
+[[ -f "$full/.codex/seat-host.py" ]] || fail "missing coordinator host"
+grep -qF 'dispatch_seat' "$full/AGENTS.md" || fail "the coordinator must know about the scoped tool"
+! grep -qF 'mcp_servers.harness_kit' "$full/.codex/config.toml" || fail "the seat host must be opt-in"
+launch coordinate --task reuse --resume 01234567-89ab-cdef-0123-456789abcdef
+if [[ "$rc" != 0 ]] || ! grep -qxF 'resume' "$codex_args" || ! grep -qxF 'workspace-write' "$codex_args" ||
+  ! grep -qxF 'mcp_servers.harness_kit.tools.dispatch_seat.approval_mode="approve"' "$codex_args" ||
+  ! grep -qxF 'mcp_servers.harness_kit.enabled_tools=["dispatch_seat"]' "$codex_args"; then
+  fail "resume must bind just the seat tool: $(cat "$TMP_ROOT/launch.err")"
+fi
+! grep -Eq '^(approval_policy|--dangerously|--trust|shell_environment_policy.include_only)' "$codex_args" ||
+  fail "coordinate must leave trust, sandbox approvals and environment filters in place"
+! grep -qxF -- '--add-dir' "$codex_args" || fail "a resumed CLI cannot confirm new writable folders"
+# A resumed conversation keeps the folders it was created with. The host asks
+# the CLI for them and repeats the PATH probe under exactly those rights.
+python3 -I -B - "$codex_asked" "$full" <<'PY' || fail "resume must test the host PATH against the restored rights"
+import json, sys
+from pathlib import Path
+
+asked = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+root = str(Path(sys.argv[2]).resolve())
+question = next(asked[i - 1] for i, entry in enumerate(asked) if entry == "thread/resume")
+assert "mcp_servers.memo.enabled=false" in question and not any("not a name" in part for part in question), question
+probes = [entry for entry in asked if isinstance(entry, list) and entry[0] == "sandbox"]
+assert len(probes) == 2 and "--resume-probe" not in probes[0] and "--resume-probe" in probes[1], probes
+old = probes[1]
+roots = sorted([root + "/.agents/state", root + "/.agents/tasks", "/kit-test-old-root"])
+assert not any(part.startswith("sandbox_workspace_write.") for part in probes[0]), probes[0]
+options = {part.split("=", 1)[0]: part.split("=", 1)[1] for index, part in enumerate(old[:old.index("--")])
+           if part.startswith("sandbox_workspace_write.") and old[index - 1] == "-c"}
+assert sorted(json.loads(options.pop("sandbox_workspace_write.writable_roots"))) == roots, old
+assert options == {"sandbox_workspace_write.exclude_tmpdir_env_var": "false",
+                   "sandbox_workspace_write.exclude_slash_tmp": "true"}, old
+# Folders this terminal can write must be writable in that probe. A missing one proves nothing.
+proved = json.loads(old[old.index("--resume-probe") + 1])
+assert set(proved) >= {r for r in roots if Path(r).is_dir()} >= {root + "/.agents/tasks"}, old
+assert "/kit-test-old-root" not in proved and "/tmp" not in proved and all(Path(f).is_dir() for f in proved), old
+PY
+oldbin="$TMP_ROOT/old bin"
+mkdir -p "$oldbin"
+oldbin="$(cd "$oldbin" && pwd -P)"
+bound() { grep -F 'mcp_servers.harness_kit.args=' "$codex_args" | grep -cF "$oldbin" || true; }
+PATH="$oldbin:$PATH" KIT_TEST_OLD_UNSAFE="$oldbin" launch coordinate --task reuse --resume 01234567-89ab-cdef-0123-456789abcdef
+[[ "$rc" == 0 && "$(bound)" == 0 ]] ||
+  fail "a folder the resumed conversation can write stayed on the host PATH: $(cat "$TMP_ROOT/launch.err")"
+PATH="$oldbin:$PATH" KIT_TEST_OLD_UNSAFE="$oldbin" launch coordinate --task reuse
+[[ "$rc" == 0 && "$(bound)" == 1 ]] || fail "a fresh coordinator lost a protected PATH folder"
+if grep -qF 'thread/resume' "$codex_asked" || [[ "$(grep -cF '"sandbox"' "$codex_asked")" != 1 ]]; then
+  fail "a fresh coordinator must not ask about an older conversation"
+fi
+for answer in null '{"cwd":"/elsewhere"}' '{"sandbox":{"type":"dangerFullAccess"}}' \
+  '{"activePermissionProfile":{"id":"custom"}}' '{"sandbox":{"writableRoots":"/one"}}' \
+  '{"sandbox":{"writableRoots":["relative"]}}' '{"sandbox":{"excludeSlashTmp":"no"}}' \
+  '{"runtimeWorkspaceRoots":null}'; do
+  KIT_TEST_THREAD="$answer" launch coordinate --task reuse --resume 01234567-89ab-cdef-0123-456789abcdef
+  [[ "$rc" != 0 && ! -e "$codex_args" ]] || fail "resume accepted an unconfirmed conversation: $answer"
+  if ! grep -qF 'tier mode standalone --task reuse' "$TMP_ROOT/launch.err" ||
+    ! grep -qF 'without --resume' "$TMP_ROOT/launch.err"; then
+    fail "a refused resume must say how to continue: $answer"
+  fi
+done
+KIT_TEST_BAD_OLD_PROBE=1 launch coordinate --task reuse --resume 01234567-89ab-cdef-0123-456789abcdef
+if [[ "$rc" == 0 || -e "$codex_args" ]] || ! grep -qF 'without --resume' "$TMP_ROOT/launch.err"; then
+  fail "resume accepted a probe that did not reproduce the restored rights"
+fi
+launch coordinate --task reuse
+[[ "$rc" == 0 && "$(grep -cxF -- '--add-dir' "$codex_args")" == 2 ]] ||
+  fail "a fresh coordinator needs writable packet and state directories"
+KIT_TEST_BAD_PROBE=1 launch coordinate --task reuse
+[[ "$rc" != 0 && ! -e "$codex_args" ]] || fail "coordinate accepted a probe without PATH decisions"
+for arg in '../other' active ''; do
+  launch coordinate --task "$arg"
+  [[ "$rc" != 0 && ! -e "$codex_args" ]] || fail "invalid coordinator task: $arg"
+done
+launch coordinate --task reuse --task another
+[[ "$rc" != 0 && ! -e "$codex_args" ]] || fail "multiple tasks must be refused"
+for flag in --serve --codex --trust; do
+  launch coordinate --task reuse "$flag"
+  [[ "$rc" == 2 && ! -e "$codex_args" ]] || fail "unexpected coordinator option: $flag"
+done
+launch coordinate --task reuse --resume 0123456789abcdef0123456789abcdef0123
+[[ "$rc" == 2 && ! -e "$codex_args" ]] || fail "malformed thread UUID"
+CODEX_SANDBOX=seatbelt launch coordinate --task reuse
+[[ "$rc" != 0 && ! -e "$codex_args" ]] || fail "a sandbox cannot start a coordinator"
+CODEX_THREAD_ID=direct launch coordinate --task reuse
+[[ "$rc" != 0 && ! -e "$codex_args" ]] || fail "a nested shell cannot start a coordinator"
+python3 -I -B - "$full" <<'PY' || fail "invalid dispatch accepted"
+import json, os, subprocess, sys
+from pathlib import Path
+
+project = Path(sys.argv[1]).resolve()
+thread = "01234567-89ab-cdef-0123-456789abcdef"
+turn = dict(thread_id=thread, workspaces={str(project): {}}, thread_source="user", sandbox_mode="workspace-write")
+meta = {"threadId": thread, "x-codex-turn-metadata": turn}
+args = dict(seat="@build", task="reuse")
+calls = [({}, args), (dict(meta, threadId="other"), args),
+         ({"threadId": "bad", "x-codex-turn-metadata": dict(turn, thread_id="bad")}, args),
+         (meta, dict(args, task="another")), (meta, dict(args, prompt="extra")),
+         (meta, dict(args, seat="@owner")), (meta, dict(args, seat="--exec"))]
+for override in (dict(workspaces={"/wrong": {}}), dict(workspaces=None), dict(thread_source="subagent"),
+                 dict(sandbox_mode="read-only")):
+    calls.append((dict(meta, **{"x-codex-turn-metadata": dict(turn, **override)}), args))
+lines = [json.dumps(dict(jsonrpc="2.0", id=i, method="tools/call",
+                         params=dict(name="dispatch_seat", _meta=metadata, arguments=arguments)))
+         for i, (metadata, arguments) in enumerate(calls)]
+proc = subprocess.run([sys.executable, "-I", "-S", str(project / ".codex/seat-host.py"), "--serve", "reuse"],
+                      cwd=project, env={"HOME": os.environ["HOME"], "PATH": os.environ["PATH"]},
+                      input="\n".join(lines)+"\n", capture_output=True, text=True, check=True)
+answers = [json.loads(line) for line in proc.stdout.splitlines()]
+assert len(answers) == len(lines)
+for i, reply in enumerate(answers):
+    assert reply["id"] == i and reply["result"]["isError"] and "Seat stopped" not in str(reply), reply
+PY
 for seat in gate build verify; do
   launch "@$seat" x
   [[ "$rc" -eq 0 && -s "$codex_args" ]] || fail "@$seat launch (rc=$rc): $(cat "$TMP_ROOT/launch.err")"

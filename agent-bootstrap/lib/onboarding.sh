@@ -217,8 +217,7 @@ spec to `docs/superpowers/specs/<topic>/` in the first commit that implements it
 
 `<topic>/journal.md` keeps concise, dated, append-only entries that survive
 packet loss and context compaction. The committing seat adds one
-with each commit that changes tracked files; the seat recording closure adds
-the final `## Outcome` entry. See `docs/agent-configs/task-journal.md`; journals
-do not select the active task.
+in each commit that changes tracked files; closure and merges add none.
+See `docs/agent-configs/task-journal.md`; journals do not select the active task.
 EOF_PLANS
 }

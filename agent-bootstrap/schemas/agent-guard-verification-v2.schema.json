@@ -58,6 +58,7 @@
         "coding_started_tier": { "enum": ["small", "medium", "large", null] },
         "raised_after_coding": { "type": "boolean", "description": "The declared tier is above coding_started_tier (the tier when a change other than *.md or *.mdx was first seen)." },
         "missing_reviews": { "type": "array", "items": { "enum": ["@gate", "@verify", "@audit"] }, "description": "After a raise: the reviews the new tier needs whose latest attempt does not pass. Also listed on a stale result; it makes the status exceeded only when the result is not stale." },
+        "pending_reviews": { "type": "array", "items": { "enum": ["@gate", "@verify", "@audit"] }, "description": "Every review the declared tier still needs (latest attempt not passed), raised or not. It ends the summary and changes no status: a build runs before its review. Absent in older records." },
         "committed": { "type": "boolean", "description": "True when pre-final ran with --committed (the pre-push hook): the commits alone were measured. Absent in older records." }
       }
     },
@@ -87,7 +88,7 @@
           "log_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "status": { "enum": ["pass", "fail", "timeout", "error", "skipped"] },
           "reason": {
-            "enum": ["placeholder_or_non_runnable", "discovery", "scope_fast", "unaffected", "budget_exhausted", "unparseable_command", "failed_to_start"]
+            "enum": ["placeholder_or_non_runnable", "discovery", "scope_fast", "unaffected", "budget_exhausted", "unparseable_command", "failed_to_start", "command_not_found"]
           },
           "exit_code": { "type": "integer" },
           "duration_ms": { "type": "integer", "minimum": 0 },

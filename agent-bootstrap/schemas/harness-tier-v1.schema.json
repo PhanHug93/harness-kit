@@ -32,10 +32,11 @@
         "additionalProperties": false,
         "properties": {
           "at": { "type": "string" },
-          "event": { "enum": ["suggest", "set", "checkpoint", "close", "mode", "retry"] },
+          "event": { "enum": ["suggest", "set", "checkpoint", "close", "mode", "retry", "advance"] },
           "tier": { "$ref": "#/$defs/tierOrNull" },
           "printed_by": { "type": "string" },
           "recorded_by": { "type": "string" },
+          "host": { "enum": ["claude", "codex", "terminal"], "description": "Where the command ran. printed_by is who decided. Absent in older records." },
           "host_session": { "type": ["string", "null"] },
           "answer": { "type": ["string", "null"] },
           "reason": { "type": ["string", "null"] },
@@ -44,8 +45,11 @@
           "overrode": {
             "type": "array",
             "items": { "type": "string" },
-            "description": "The seats whose negative latest review this lowering or explicit repair reason overrode."
-          }
+            "description": "The seats whose review this entry went past: a negative one for a lowering or an explicit repair reason, one that has not passed for an advance or a close."
+          },
+          "from": { "type": ["string", "null"], "description": "advance: the phase the packet left; a phase set by hand is kept as written." },
+          "to": { "enum": ["analysis", "technical_review", "implementation", "verification", "cross_review", "resolution"], "description": "advance: the phase the packet moved to." },
+          "applied": { "type": "boolean", "const": false, "description": "advance: present, and false, only while state.json does not have this move: the write of state.json failed, or the move was replaced by another request. Such a move is not a revision round. Absent on every move that took place." }
         }
       }
     }
