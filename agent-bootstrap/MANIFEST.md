@@ -1,6 +1,6 @@
 # Agent Bootstrap Manifest
 
-Version: `2026.12.23.2`
+Version: `2026.12.29.1`
 Channel: `stable`
 
 This manifest defines the portable `agent-bootstrap/` bundle layout. Keep this

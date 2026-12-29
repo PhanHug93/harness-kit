@@ -1851,6 +1851,9 @@ SEATS_SCRIPT="$RUNTIME_DIR/agent-seats.sh"
 SEATS_FILE="$PROJECT_ROOT/docs/agent-configs/seats.json"
 LEGACY_PROFILES="$PROJECT_ROOT/docs/agent-configs/model-profiles.json"
 AGENTS_MD="$PROJECT_ROOT/AGENTS.md"
+# Every seat-script call below reads this project's packets, whatever project
+# root the caller's environment names for another tool.
+export AGENT_SEATS_PROJECT_ROOT="$PROJECT_ROOT"
 
 # With no lock file, `run` and `status` use @gate (route gating), as before.
 DEFAULT_MODE="gating"
@@ -1875,6 +1878,13 @@ MODEL_OVERLAP=""
 PACKET_TASK=""
 # The packet a launch named with --task; only that one goes into the lock.
 LOCK_TASK=""
+# The saved start, as load_saved_start read it.
+SAVED_STATE=""
+SAVED_MODE=""
+SAVED_FLOW=""
+SAVED_SEAT=""
+SAVED_TASK=""
+SAVED_WHY=""
 LAUNCH_FLOW=""
 LAUNCH_REST=()
 # --exec: run the seat with `codex exec` (no terminal, no questions mid-run).
@@ -1986,73 +1996,138 @@ seat_tag() {
   esac
 }
 
-read_mode() {
-  local mode
-  if [[ -f "$MODE_FILE" ]]; then
-    mode="$(sed -n 's/^mode=//p' "$MODE_FILE" | tail -n1)"
-    if is_valid_mode "$mode"; then
-      printf '%s' "$mode"
-      return 0
-    fi
+# The saved start: the mode, flow, seat and packet the last @seat start wrote
+# to .codex-mode-lock. The seat script reads the file once, so every field is
+# of the same moment, and it tells a file that is not there from one that
+# cannot be read. Sets SAVED_STATE: none (no file: the defaults), ok, or
+# broken (a file is there and cannot be used; SAVED_WHY says why, and the
+# fields hold the defaults for display only). A broken saved start is never
+# taken for none: run stops on it.
+load_saved_start() {
+  local out line key value saved="" mode="" flow="" seat="" task=""
+  SAVED_STATE="broken"
+  SAVED_MODE="$DEFAULT_MODE"
+  SAVED_FLOW="$DEFAULT_FLOW"
+  SAVED_SEAT="gate"
+  SAVED_TASK=""
+  SAVED_WHY="the seat script could not read it"
+  if ! out="$(AGENT_SEATS_FILE="$SEATS_FILE" AGENT_SEATS_LEGACY_PROFILES="$LEGACY_PROFILES" \
+    AGENT_SEATS_AGENTS_MD="$AGENTS_MD" "$SEATS_SCRIPT" saved-start)"; then
+    return 0
   fi
-  printf '%s' "$DEFAULT_MODE"
+  while IFS= read -r line; do
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in
+      saved) saved="$value" ;;
+      mode) mode="$value" ;;
+      flow) flow="$value" ;;
+      seat) seat="$value" ;;
+      task) task="$value" ;;
+    esac
+  done <<<"$out"
+  if [[ "$saved" == "no" ]]; then
+    SAVED_STATE="none"
+    SAVED_WHY=""
+    return 0
+  fi
+  if [[ "$saved" != "yes" ]]; then
+    SAVED_WHY="the seat script gave no answer"
+    return 0
+  fi
+  if [[ -n "$mode" ]] && ! is_valid_mode "$mode"; then
+    SAVED_WHY="it names a mode this launcher does not write"
+    return 0
+  fi
+  if [[ -n "$flow" ]] && ! is_valid_flow "$flow"; then
+    SAVED_WHY="it names a flow this launcher does not write"
+    return 0
+  fi
+  if [[ -n "$seat" ]] && ! is_valid_seat "$seat"; then
+    SAVED_WHY="it names a seat this launcher does not write"
+    return 0
+  fi
+  if [[ "$seat" == "owner" ]]; then
+    SAVED_WHY="it names the user's own seat, which this launcher never starts"
+    return 0
+  fi
+  if [[ -z "$seat" ]]; then
+    # A saved start without seat= predates seats: its mode=planning meant @gate.
+    case "$mode" in
+      planning|gating) seat="gate" ;;
+      coding) seat="build" ;;
+      reviewing) seat="verify" ;;
+      *)
+        SAVED_WHY="it names neither a seat nor a mode"
+        return 0
+        ;;
+    esac
+  fi
+  SAVED_STATE="ok"
+  SAVED_WHY=""
+  SAVED_MODE="${mode:-$DEFAULT_MODE}"
+  SAVED_FLOW="${flow:-$DEFAULT_FLOW}"
+  SAVED_SEAT="$seat"
+  SAVED_TASK="$task"
 }
 
-read_flow() {
-  local flow
-  if [[ -f "$MODE_FILE" ]]; then
-    flow="$(sed -n 's/^flow=//p' "$MODE_FILE" | tail -n1)"
-    if is_valid_flow "$flow"; then
-      printf '%s' "$flow"
-      return 0
+# Prints the file a saved start stands for: the path itself, or for a link
+# the file its chain of links leads to (a relative target counts from the
+# folder of its link). Fails on a link that cannot be read and on a chain of
+# more than 40 links.
+mode_target() {
+  local path="$1" target hops=0
+  while [[ -L "$path" ]]; do
+    hops=$((hops + 1))
+    [[ "$hops" -le 40 ]] || return 1
+    target="$(readlink "$path")" || return 1
+    [[ -n "$target" ]] || return 1
+    if [[ "$target" == /* ]]; then
+      path="$target"
+    else
+      path="$(dirname "$path")/$target"
     fi
-  fi
-  printf '%s' "$DEFAULT_FLOW"
+  done
+  printf '%s\n' "$path"
 }
 
-read_locked_seat() {
-  local seat mode
-  if [[ -f "$MODE_FILE" ]]; then
-    seat="$(sed -n 's/^seat=//p' "$MODE_FILE" | tail -n1)"
-    if is_valid_seat "$seat"; then
-      printf '%s' "$seat"
-      return 0
-    fi
-  fi
-  # A lock without seat= predates seats: its mode=planning meant @gate.
-  mode="$(read_mode)"
-  case "$mode" in
-    planning|gating) printf '%s' "gate" ;;
-    coding) printf '%s' "build" ;;
-    reviewing) printf '%s' "verify" ;;
-    *) return 1 ;;
-  esac
-}
-
+# Saves the start in one step: the whole text goes to a temporary file beside
+# the saved start in one write, and one rename puts it in place. A reader
+# sees the old saved start or the new one, never a part, and a write that
+# fails leaves the old one and stops the start. The text is never written
+# into the saved start itself: a write cut short there would leave a start
+# that reads whole and names no task. So a folder that takes no new file
+# refuses the start. A saved start that is a link stays a link: the
+# temporary file is made beside the file the link leads to and replaces that
+# file. The temporary name ends like the kit's other local files (*.bak.*),
+# which the project's .gitignore already leaves out.
 write_mode() {
   local mode="$1"
   local flow="$2"
   local seat="$3"
-  cat > "$MODE_FILE" <<LOCK
-mode=$mode
-flow=$flow
-seat=$seat
-updated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-LOCK
+  local content tmp="" target=""
+  content="mode=$mode"$'\n'"flow=$flow"$'\n'"seat=$seat"$'\n'"updated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [[ -n "$LOCK_TASK" ]]; then
-    printf 'task=%s\n' "$LOCK_TASK" >> "$MODE_FILE"
+    content+=$'\n'"task=$LOCK_TASK"
   fi
-}
-
-# The lock's packet while its folder still exists.
-read_locked_task() {
-  local task=""
-  if [[ -f "$MODE_FILE" ]]; then
-    task="$(sed -n 's/^task=//p' "$MODE_FILE" | tail -n1)"
+  if [[ -d "$MODE_FILE" ]]; then
+    echo "ERROR: cannot save the start: $MODE_FILE is a folder." >&2
+    return 1
   fi
-  if [[ -n "$task" && -d "$PROJECT_ROOT/.agents/tasks/$task" ]]; then
-    printf '%s' "$task"
+  if target="$(mode_target "$MODE_FILE")" && [[ -n "$target" && ! -d "$target" ]] &&
+    tmp="$(mktemp "$target.bak.XXXXXX" 2>/dev/null)"; then
+    TEMP_FILES+=("$tmp")
+    # The new file gets the mode bits the shell gives a file it makes, not
+    # the private ones of mktemp. After the rename a link must lead to the
+    # file that was written.
+    if printf '%s\n' "$content" > "$tmp" && chmod "$(printf '%o' "$((0666 & ~$(umask)))")" "$tmp" &&
+      mv -f "$tmp" "$target" && { [[ ! -L "$MODE_FILE" ]] || [[ "$MODE_FILE" -ef "$target" ]]; }; then
+      return 0
+    fi
+    rm -f "$tmp"
   fi
+  echo "ERROR: cannot save the start in $MODE_FILE." >&2
+  return 1
 }
 
 # Leading launch options, in any order: --task <id> and one flow flag. Sets
@@ -2083,12 +2158,22 @@ parse_launch_options() {
   fi
 }
 
-# Without --task, the only open packet decides (agent-seats.sh prints a note
-# and nothing when there are several); none means the project roster.
+# Without --task the seat script chooses: the packet the saved start names
+# while its folder exists ($2, for run), else the only open packet (it prints a
+# note and nothing when there are several); none means the project roster. It gets the
+# seat ($1) because it stops a start of @build when it cannot tell which
+# packet is open.
 select_packet() {
+  local -a choice=(open-packet)
   if [[ -z "$PACKET_TASK" ]]; then
+    if [[ -n "${1:-}" ]]; then
+      choice+=(--seat "$1")
+    fi
+    if [[ -n "${2:-}" ]]; then
+      choice+=(--locked "$2")
+    fi
     PACKET_TASK="$(AGENT_SEATS_FILE="$SEATS_FILE" AGENT_SEATS_LEGACY_PROFILES="$LEGACY_PROFILES" \
-      AGENT_SEATS_AGENTS_MD="$AGENTS_MD" "$SEATS_SCRIPT" open-packet)" || return 1
+      AGENT_SEATS_AGENTS_MD="$AGENTS_MD" "$SEATS_SCRIPT" "${choice[@]}")" || return 1
   fi
 }
 
@@ -2517,9 +2602,13 @@ run_doctor() {
   fi
   echo "Codex helper doctor..."
   profile_warning
-  doctor_mode="$(read_mode)"
-  doctor_flow="$(read_flow)"
-  doctor_seat="$(read_locked_seat)"
+  load_saved_start
+  if [[ "$SAVED_STATE" == "broken" ]]; then
+    doctor_warn "the saved start in .codex-mode-lock cannot be used ($SAVED_WHY); start a seat again with @<seat>"
+  fi
+  doctor_mode="$SAVED_MODE"
+  doctor_flow="$SAVED_FLOW"
+  doctor_seat="$SAVED_SEAT"
   doctor_route="$(route_for_seat "$doctor_seat" || true)"
 
   if [[ ! -e "$SEATS_FILE" ]]; then
@@ -2776,10 +2865,18 @@ doctor_agentmemory() {
 run_status() {
   local current_mode current_flow current_seat
   profile_warning
-  current_mode="$(read_mode)"
-  current_flow="$(read_flow)"
-  current_seat="$(read_locked_seat)"
-  PACKET_TASK="$(read_locked_task)"
+  load_saved_start
+  if [[ "$SAVED_STATE" == "broken" ]]; then
+    echo "WARN: the saved start in .codex-mode-lock cannot be used ($SAVED_WHY); the defaults are shown. Start a seat again with @<seat>." >&2
+  fi
+  current_mode="$SAVED_MODE"
+  current_flow="$SAVED_FLOW"
+  current_seat="$SAVED_SEAT"
+  # The saved packet is shown while its folder still exists.
+  PACKET_TASK=""
+  if [[ -n "$SAVED_TASK" && -d "$PROJECT_ROOT/.agents/tasks/$SAVED_TASK" ]]; then
+    PACKET_TASK="$SAVED_TASK"
+  fi
   echo "Current mode: $current_mode"
   echo "Current flow: $current_flow"
   echo "Locked seat: $(seat_tag "$current_seat")"
@@ -3005,7 +3102,7 @@ run_launch() {
     fi
     seed="$seed Complete this seat once. Update the packet state and stop. Cite prior evidence. Never coordinate another seat."
   elif [[ "$persist" == "true" ]]; then
-    write_mode "$route" "$flow" "$requested_seat"
+    write_mode "$route" "$flow" "$requested_seat" || return 1
   fi
   if [[ "$requested_seat" == "build" ]]; then
     seed="$seed Mark scheduled launcher checks pending until their reports arrive."
@@ -3330,7 +3427,7 @@ case "$cmd" in
     parse_launch_options "$@" || exit 2
     flow="${LAUNCH_FLOW:-$DEFAULT_FLOW}"
     LOCK_TASK="$PACKET_TASK"
-    select_packet || exit 1
+    select_packet "$requested_seat" || exit 1
     run_launch "$requested_seat" "$route" "$flow" true ${LAUNCH_REST[@]+"${LAUNCH_REST[@]}"}
     ;;
   @owner|owner)
@@ -3338,14 +3435,19 @@ case "$cmd" in
     exit 2
     ;;
   run)
-    stored_flow="$(read_flow)"
-    stored_seat="$(read_locked_seat)"
+    # The saved seat, flow and packet come from one read of the saved start.
+    # A saved start that cannot be used stops here: it is never replaced by
+    # the default seat or by a packet the seat script would choose.
+    load_saved_start
+    if [[ "$SAVED_STATE" == "broken" ]]; then
+      echo "ERROR: the saved start in .codex-mode-lock cannot be used ($SAVED_WHY). Start the seat again: .codex/codex-mode.sh @<seat> [--task <id>]" >&2
+      exit 1
+    fi
+    stored_flow="$SAVED_FLOW"
+    stored_seat="$SAVED_SEAT"
     parse_launch_options "$@" || exit 2
     flow="${LAUNCH_FLOW:-$stored_flow}"
-    if [[ -z "$PACKET_TASK" ]]; then
-      PACKET_TASK="$(read_locked_task)"
-    fi
-    select_packet || exit 1
+    select_packet "$stored_seat" "$SAVED_TASK" || exit 1
     route="$(route_for_seat "$stored_seat")"
     run_launch "$stored_seat" "$route" "$flow" false ${LAUNCH_REST[@]+"${LAUNCH_REST[@]}"}
     ;;

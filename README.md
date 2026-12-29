@@ -4,7 +4,7 @@ Use this multi-agent harness kit to coordinate Claude Code and Codex in
 an existing Git project. It adds local instructions, task records and
 verification commands and leaves your application code unchanged.
 
-Current release: [`2026.12.23.2`](agent-bootstrap/VERSION)
+Current release: [`2026.12.29.1`](agent-bootstrap/VERSION)
 
 > The installer below works once the matching tag is published. See the
 > [release notes](CHANGELOG.md) for changes. To try a checkout before tagging,
@@ -47,11 +47,11 @@ Both run the same commands.
 ## Set up by hand
 
 **1. Install the kit** from the project root.
-This installs release `2026.12.23.2`:
+This installs release `2026.12.29.1`:
 
 ```bash
 cd /path/to/project
-curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.23.2/agent-bootstrap/harness-kit-one-shot.sh | bash
+curl -fsSL https://raw.githubusercontent.com/PhanHug93/harness-kit/v2026.12.29.1/agent-bootstrap/harness-kit-one-shot.sh | bash
 ```
 
 Options go after `| bash -s --`: `--to latest` installs the newest release,
@@ -368,6 +368,25 @@ review that has not passed, or closing a medium or large packet without
 its reviews, needs `--reason` with your words and is recorded. A seat the
 coordinator started hands its packet on when its turn ends complete.
 
+A review approves with one verdict line that holds the word alone, such as
+`verdict: pass`; notes go on other lines. After a packet goes back, the
+reviews from that phase on are due again: each counts once `tier advance`
+has brought the packet back into its phase and the reviewer has added a
+new attempt. `@build` of a large packet starts only on a `@gate` review
+that counts, and `--reason` does not replace it. A packet record that a
+start of `@build`, a move or a close needs and cannot read stops that
+command; it is never taken for a missing one, and lists count it as
+skipped. A command that decides on a packet or writes its records takes
+the packet's lock first: `tier set`, `tier advance`, `tier close`, and the
+gate question that a start of `@build` asks for an open large packet. When
+the lock cannot be taken it decides nothing and writes nothing. That holds
+on a file system without file locks as well (some network shares): keep
+the project on a disk that has them. Commands that only read or report
+still work there. `tier report` then says that the resource figures are
+not available, since it reads them under a lock of their own
+(`.agents/state`), and still prints the reviews.
+`tier report` says why a review reads `unclear` or `outdated`.
+
 ```bash
 scripts/agent-guard.sh tier show --task settings-screen --pr-line  # copy into the PR
 scripts/agent-guard.sh tier list                                   # open packets
@@ -448,8 +467,9 @@ Start with `state.json`, owner decisions and the latest relevant attempts.
 The handoff command points to files and lines. Reuse the approved plan and
 unchanged evidence. Check the actual diff and form your own verdict.
 For coordinated `@gate`, `@verify` and `@audit` calls, the launcher requires
-a fresh review attempt with a verdict. A completed review can still report
-blocking findings.
+a fresh review attempt with a verdict. An approval is one verdict line with
+the word alone; a veto, with or without a note, completes the turn as well:
+a completed review can still report blocking findings.
 
 ## Ask for a council
 

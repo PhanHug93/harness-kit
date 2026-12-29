@@ -182,7 +182,7 @@ Writes are atomic: a sibling temporary file, `fsync`, then `os.replace` onto
 the real path (symlinks are written through). A failed write leaves the old
 bytes. Writers take a non-blocking `flock` on the configuration directory with
 a 10 s bounded wait (rc 1 `another agent-seats write is in progress`); readers
-never block; filesystems without `flock` degrade to a warning. Malformed or
+never block; on a filesystem without `flock` a write is refused. Malformed or
 mis-shaped documents produce an `ERROR:` line and rc 1, never a traceback.
 Duplicate catalog efforts are a warning; a UTF-8 BOM is accepted.
 
