@@ -49,7 +49,18 @@
           },
           "from": { "type": ["string", "null"], "description": "advance: the phase the packet left; a phase set by hand is kept as written." },
           "to": { "enum": ["analysis", "technical_review", "implementation", "verification", "cross_review", "resolution"], "description": "advance: the phase the packet moved to." },
-          "applied": { "type": "boolean", "const": false, "description": "advance: present, and false, only while state.json does not have this move: the write of state.json failed, or the move was replaced by another request. Such a move is not a revision round. Absent on every move that took place." }
+          "applied": { "type": "boolean", "const": false, "description": "advance: present, and false, only while the move is not complete: the write of state.json failed, the move was replaced by another request, or state.json has the phase and the last write of this record is missing (an unfinished move, which the next tier advance, tier close or start of a coordinated seat finishes). A move that state.json does not have is not a revision round. Absent on every finished move." },
+          "reached": { "type": "boolean", "const": true, "description": "advance: present, and true, only on a move that still carries \"applied\": false when tier close takes the packet out of the move's phase: state.json held that phase, so the move took place, and the review of its phase does not count. Finishing the move removes it together with \"applied\"." },
+          "reviews_seen": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "advance: for a move into the phase of a review that a move back made due, the fingerprint of every attempt the seat's two review files held when the move was made. Only an attempt that no entry holds counts as a new review. Absent on every other move.",
+            "properties": {
+              "@gate": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" } },
+              "@verify": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" } },
+              "@audit": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" } }
+            }
+          }
         }
       }
     }

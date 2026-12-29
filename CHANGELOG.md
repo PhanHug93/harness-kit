@@ -1,5 +1,222 @@
 # Changelog
 
+## 2026.12.29.1 — Strict review verdicts, reviews due again after a move back and packet commands under the packet's lock
+
+- A review approves with one verdict line that holds the word alone:
+  `sufficient_for_coding_model: yes` for `@gate`, `verdict: pass` for
+  `@verify` and `@audit`. Case, spaces and paired `*` or backticks around
+  the word do not matter. An approval with anything else on that line
+  (`verdict: pass (two nits)`, `yes/no`, `pass / changes_required`), or
+  with a second verdict line beside it that is no veto (a second approval,
+  a template line left in), now reads `unclear`: it passes no gate and it
+  is no veto. The refusal names the lines, and the reviewer adds a new
+  attempt with the note on a line of its own. A veto may still carry a
+  note, and an approval and a veto in one attempt read as the veto. A
+  template line alone (`verdict: pass | changes_required`) is no verdict:
+  the review stays `pending`. Before, the first word decided, so `yes/no`
+  and `pass / changes_required` counted as approvals. Upgrade note: an open
+  packet whose latest approval carries a note needs one new attempt before
+  its next move or close.
+- A review is due again after a packet goes back. A move to an earlier
+  phase, or a repair of the phase, makes due every review of that phase
+  and of the phases after it, also when no code changed. Such a review
+  reads `outdated` until `tier advance` brings the packet into the review's
+  phase and the reviewer adds an attempt after that move. The move records
+  what the review files hold (`reviews_seen` in `tier.json`), so an attempt
+  it recorded, a copy of one or an old file put back does not count.
+  `tier close`, a skipped phase or a reason given to another command does
+  not renew a review. `--reason` still moves on or closes without the
+  review, for that one command, and the history names the seats it went
+  past. A packet that never goes back behaves as before. Upgrade note:
+  2026.12.23.2 kept the moves in the history, but not what the review
+  files held. A packet it moved back and forward again has a review that
+  reads `outdated`; the refusal names the way (to `resolution` and back
+  with your reason, then a new attempt).
+- `@build` of a large packet starts only on a `@gate` review that counts.
+  `tier advance` lets a large packet into `implementation` only then,
+  wherever the move starts, and `--reason` does not replace that review.
+  The launcher started by hand, `agent-seats.sh check build` and the
+  session hint stop with one fixed line, so a change of mode no longer
+  starts `@build` on a gate review that is negative, missing, unclear or
+  outdated. The session hint tries the packet's lock once: while another
+  command holds the packet it says that the gate review was not checked,
+  which is no approval, and goes on to its other lines; a real start
+  waits for the lock and checks. Upgrade note: a large packet that sits in `implementation`
+  without a gate review that counts gets that line at its next `@build`
+  start.
+- Whether a seat may start is decided on the packets of the project the
+  script is installed in. `agent-seats.sh check`, `resolve` and
+  `open-packet` no longer follow an `AGENT_SEATS_PROJECT_ROOT` inherited
+  from the environment, and the Codex launcher sets it to its own project
+  for every seat-script call it makes. Before, that variable could point
+  the gate check at another project's packet while `@build` started here.
+- A packet record that cannot be looked up, listed or read is no longer
+  taken for a missing one. Only "nothing at that path" means absent. A
+  link whose target is gone is an error, and so is a file where the task
+  folder or a packet named with `--task` belongs; neither reads as "no
+  packet". (A plain file inside the task folder is not a packet, as
+  before.) Any other failure stops a command that decides (a seat start,
+  `tier set`, `tier advance`, `tier close`) before it writes, and the
+  message names the path; lists and reports count such a record as
+  skipped. Before, a failed lookup of `state.json` made `tier set` or
+  `tier advance` write a new state over the old one. A `tier.json` or
+  `state.json` that holds `null`, a tier, status or mode that the tier
+  script does not write, and, after a cut-off move, a `state.json` that
+  is gone or whose phase is none the kit writes (no phase, an empty or
+  blank text, another word, other letter case) no longer read as
+  "nothing to check". A link whose
+  target is gone, and a file nested too deep to parse, are files that
+  cannot be read, not missing ones. `tier set` reads `state.json` before it
+  writes anything and is refused when the state cannot be used. A roster
+  that is there and cannot be read (also one that is a link whose target
+  is gone) stops `tier set` and `tier advance` before they write; before,
+  they wrote Claude as the owner of the phase.
+  `agent-seats.sh use project --task <id> --reason` repairs a roster whose
+  content is wrong; one that it could not read stays where it is, and the
+  command stops.
+- A start without `--task` says when it cannot tell which packet is open.
+  When a packet's `state.json` cannot be read and at most one other packet
+  is open, `@build` stops and names the packet and the two ways on
+  (`--task <id>`, or restore the packet's records); another seat goes on
+  with a note. Before, such a packet was skipped without a word and
+  `@build` could start on the project roster. A packet whose `state.json`
+  is gone counts the same when its tier record does not say whether the
+  packet is open or holds a history that cannot be read, or is open and
+  marks its last move as cut off: that packet was under way. A folder
+  that holds only a tier record and never moved is passed over as before.
+  Where only the `state.json` is gone, `tier set <tier> --task <id>`
+  writes a new one.
+  `agent-seats.sh open-packet` takes
+  `--seat <seat>` and `--locked <id>` for the Codex launcher, which no
+  longer looks up the packet of its lock file by itself.
+- The Codex launcher reads its saved start (`.codex-mode-lock`) once and
+  whole, through `agent-seats.sh saved-start`, and writes it in one step:
+  a new file renamed into place, and for a saved start that is a link a
+  new file beside the file the link leads to, so the link stays. The text
+  is never written into the saved start itself. Limit: a folder that
+  takes no new file now refuses the start; before, the text was written
+  in place there and through a link, and a write cut short could leave a
+  saved start that read whole and named no packet. `run` stops when the saved start cannot be read or holds a
+  value the launcher never writes; it names the file and says how to
+  start the seat again. `status` and `doctor` say so and show the
+  defaults. A start whose choice cannot be saved stops and opens no seat.
+  Before, `run` read the seat and the packet separately: a failed read of
+  the packet, or another start between the two reads, could start
+  `@build` on the project roster or on the packet of the other start.
+- A command that decides on a packet or writes its records takes the
+  packet's lock first: the gate question that a `@build` start asks for an
+  open large packet, `tier set`, `tier advance` and `tier close`. A
+  `tier advance` in another terminal
+  then cannot change the packet between the reads of the gate question.
+  When the lock is not obtained, the command decides nothing and writes
+  nothing, whatever kept the lock away: the packet folder cannot be
+  opened, the lock request fails, another command keeps the lock for the
+  whole wait, or the file system has no file locks. The message says
+  which one it was, and a start says that the gate review could not be
+  checked. Before, every case but a busy lock warned and ran unlocked.
+  `agent-seats.sh` does the same where it writes a packet's seats, the
+  project roster or a council journal, and before `use project` puts
+  seats that are no JSON aside; showing a council journal takes no lock.
+  Limit: on a file system without file locks (some network shares) these
+  commands are refused, so keep the project on a disk that has them.
+  Commands that only read or report still work there.
+- `tier report` reads the resource figures under the file lock of the
+  resource ledger's own folder (`.agents/state`), which is not the
+  packet's lock. On a file system without file locks its budget line now
+  says that the figures are not available and gives none, no ledger is
+  made or written, and the rest of the report is printed with exit 0, the
+  reviews among them. Before, the report ended there with an error ahead
+  of its review part, so the reason a gate held `@build` back could not be
+  read. Any other failure of that lock request and a damaged ledger are
+  errors as before, and `tier budget` and `tier usage`, which write the
+  ledger, keep needing its lock.
+- A command that holds a packet's lock works on the folder it locked. It
+  reads and writes the packet's files through that folder, not through
+  the path a second time. When another folder takes the place of the
+  packet folder while the command runs (a restore from a copy, a rename),
+  the command stops with a message: it gives no answer made of the old
+  folder's history and the new folder's state or review, it writes
+  nothing into the new folder, and it reports no success for what it
+  wrote into the old one. Run the command again. Two limits: a command
+  that only adds a note (next entry) checks the folder before its write
+  and not after it, so a folder replaced in that moment gets no note and
+  no message; and a command that finds nothing to do (a close of a closed
+  packet, a seat change that changes nothing) answers before its last
+  check.
+- `tier suggest --task` and the first `tier measure` or `tier show` after
+  a code change write their note (the suggestion, the coding start) only
+  while they hold the packet's lock. Without it they print their result
+  and exit 0, and one line on standard error says that the note is left
+  out. That line starts with `tier <command>: not recorded (` for all
+  three commands; a script that needs the note on record looks for it.
+  Nothing writes the note later on its own: the result is calculated and
+  stands, and the record is as it was. Before, a note written
+  without the lock could remove a move that another command had just
+  recorded, and a busy lock failed the command. A read-only packet (a
+  sandbox that keeps `.agents` read-only) gives the same line: before,
+  `tier measure` and `tier show` left the coding start out there without
+  a word, and only `tier suggest` said so. No line is given when no note
+  is owed: no code changed yet, or the coding start is on record.
+  `tier suggest --task`
+  without facts no longer replaces a suggestion that was recorded while
+  it ran, neither with the facts of the suggestion before it nor with none.
+- `agent-seats.sh check` prints `ok:` only after it has gathered its
+  hints, and the push check says how many open packets its list could not
+  read. `tier list`, `tier stats` and the push check count an older packet
+  (a `state.json` and no tier record) whose state cannot be read as
+  skipped; before, it was left out without a word.
+- A reason that a seat gives inside its own coordinated turn no longer
+  moves the packet past that seat's review to the next seat. The seat can
+  still hand the decision to the user with `--to resolution --reason`,
+  and the refusal names that way whether the seat gave a reason or not.
+- A move into the phase of a review that is due is written in steps: the
+  history entry, then the phase in `state.json`, then a second read of the
+  review files, which the entry records. A move whose last step failed is
+  unfinished: the packet is in the phase, and the review of that phase
+  does not count until `tier advance`, `tier close` or the start of a
+  coordinated seat finishes the move. `tier advance --to <the current
+  phase>` does only that. `tier close --reason` can close a packet whose
+  unfinished move it cannot finish (a review file that cannot be read);
+  the history then keeps that the packet was in that phase (`reached`), so
+  the review still reads `outdated` after the close and a second try of
+  the close needs the reason again. The same mark is written when a move,
+  a repair (`tier advance --to <phase> --reason`), a close with a reason
+  or a `tier set` that writes a new state takes a packet on whose
+  `state.json` is gone or names no phase the kit writes after a cut-off
+  move: the move may have taken place, so the review it made due stays
+  due, and a return to `implementation` kept that way counts as a
+  revision round. The revision rounds are given again once for each
+  decision of the user to leave `resolution`, which is a move out of it
+  that carries their reason; a decision that was cut off and finished
+  later, or asked for a second time, gives no second set. A move kept that way is finished only while the packet
+  is in its phase; elsewhere its review waits for a new move into that
+  phase.
+- To decide, one command reads each review file once, the older file
+  before the seat's own, and it reads the packet's history and state once
+  and hands them to every check. A read that fails stays failed for the
+  whole command: a second try can no longer give one part of the command
+  another answer, and a history or state that cannot be read never counts
+  as "no move back". A review file that changes while a command runs can
+  no longer give one part of that command an approval and another part a
+  veto. A seat start is more than one command (the launcher, the seat
+  check, the gate question); the gate question alone decides on the
+  review, in one command and under the packet's lock. The lock keeps other
+  tier commands out, not a reviewer who edits a review file. This holds
+  for review files that are appended to, as the seat
+  contracts ask; a file replaced by a version without its earlier attempts
+  is outside it. (A move that records reads the review files a second
+  time, as above; the push check also lists every open packet.)
+- The end of a coordinated review turn reads the file the packet check
+  decides on, also when the seat wrote its attempt to the older review
+  file, and ends `blocked` with `review=unclear` or `review=outdated` when
+  that attempt does not count. The `already attempted` refusal names the
+  retry command.
+- `tier report` and the refusals of `tier advance` and `tier close` say why
+  a review is `unclear` or `outdated` and what to do next. `tier close`
+  lists every review that is not passed with its state and names the phase
+  to start in. The hand-off lines of `@gate`, `@verify` and `@audit` end
+  with "One verdict line, the word alone."
+
 ## 2026.12.23.2 — Tier advance, review check at close, visible Stop skips and no pause on background notices
 
 - Claude Code: a notice that a background command or agent ended no longer

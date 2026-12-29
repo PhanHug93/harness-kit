@@ -47,7 +47,7 @@ usage() {
     "  scripts/agent-seats.sh basis --task <id> --recipe TEXT --environment ID [--against DIGEST] -- FILE..." \
     "        # one check's non-secret inputs (root-relative). A match never establishes a pass." \
     "  scripts/agent-seats.sh check <seat> --host claude|codex [--task <id>]   # ok: (0) or STOP: (1)" \
-    "  scripts/agent-seats.sh resolve <seat> --task <id> | open-packet | tier-line --task <id> --tier <t> | close-line --task <id>" \
+    "  scripts/agent-seats.sh resolve <seat> --task <id> | open-packet [--seat <seat>] [--locked <id>] | saved-start | tier-line --task <id> --tier <t> | close-line --task <id>" \
     "        # for the launchers and agent-tier.py; without --task, check uses the only open packet" \
     "" \
     "Seats: @spec @gate @build @verify @audit @owner. Route aliases: planning=@spec coding=@build reviewing=@verify." \
@@ -67,6 +67,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import sys
 
 SEATS_FILE = pathlib.Path(os.environ["SEATS_FILE"])
@@ -158,6 +159,17 @@ class SeatsError(Exception):
         self.code = code
 
 
+class Unread(SeatsError):
+    """A record that could not be looked up, listed or read. It says nothing
+    about what the record holds, so it is never a reason to write the record
+    anew or to go on as if the record were missing."""
+
+
+class NoAccess(str):
+    """The error text of a read that the system refused. The file may be
+    sound, unlike one whose content is not valid JSON."""
+
+
 def out(message=""):
     print(message)
 
@@ -191,6 +203,65 @@ def escaped_path(path):
     return "".join(result)
 
 
+def lookup(path, follow=True):
+    """The system's answer for a path: its stat result, or None when the
+    system says that nothing is there (no such file, or a part of the path
+    is not a folder). Every other failure is a SeatsError: something that
+    cannot be looked up must never read as something that is missing. That
+    holds for a link whose target is gone as well: with follow, the system
+    reports it like a missing file, but something sits at the path and what
+    it stands for cannot be reached. A file in a folder whose lock this
+    command holds is looked up below the folder's descriptor (see held_in)."""
+    fd, name = held_in(path)
+    try:
+        if fd is None:
+            return os.stat(path) if follow else os.lstat(path)
+        return os.stat(name, dir_fd=fd, follow_symlinks=follow)
+    except (FileNotFoundError, NotADirectoryError):
+        if follow:
+            link = lookup(path, follow=False)
+            if link is not None and stat.S_ISLNK(link.st_mode):
+                raise Unread(f"cannot look up {escaped_path(path)}: it is a link that leads nowhere")
+        return None
+    except (OSError, ValueError) as exc:
+        raise Unread(f"cannot look up {escaped_path(path)}: {getattr(exc, 'strerror', None) or exc}")
+
+
+def kind_of(path, follow=True):
+    """What sits at a path: None when nothing is there, else "dir", "file",
+    "link" (only when follow is false) or "other". See lookup()."""
+    found = lookup(path, follow)
+    if found is None:
+        return None
+    if stat.S_ISDIR(found.st_mode):
+        return "dir"
+    if stat.S_ISREG(found.st_mode):
+        return "file"
+    return "link" if stat.S_ISLNK(found.st_mode) else "other"
+
+
+def folders_there(*paths):
+    """True when every path, given from the outermost one inward, is a
+    folder; False at the first one where nothing is. Something else there (a
+    file, a link that leads nowhere) is a SeatsError: it says nothing about
+    what the folder would hold, and must never read as "no such packet",
+    which is the answer that lets a seat start on the project roster."""
+    for path in paths:
+        kind = kind_of(path)
+        if kind is None:
+            return False
+        if kind != "dir":
+            raise SeatsError(f"{escaped_path(path)} is not a folder, so the packets cannot be looked up")
+    return True
+
+
+def packet_there(folder):
+    """True when the packet folder is there, False when the task has no
+    packet yet. See folders_there() for anything else at its path, at the
+    task folder or at the folder above it."""
+    return folders_there(folder.parent.parent, folder.parent, folder)
+
+
 def configured_root():
     """Return the canonical project root selected for this invocation.
 
@@ -208,7 +279,7 @@ def configured_root():
         root = root.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise SeatsError(f"AGENT_SEATS_PROJECT_ROOT is not a usable directory: {escaped_path(exc)}")
-    if not root.is_dir():
+    if kind_of(root) != "dir":
         raise SeatsError(f"AGENT_SEATS_PROJECT_ROOT is not a directory: {escaped_path(root)}")
     return root
 
@@ -254,16 +325,82 @@ def default_document():
     }
 
 
-def read_json(path):
-    """Return (document, error). error is None when the file parsed."""
+# The folders whose lock this command holds (a packet folder, the folder of
+# the council journals), by absolute path, each with the descriptor the lock
+# is on. See lock_packet().
+HELD = {}
+# The descriptors among them through which this command has changed a file.
+WROTE = set()
+
+
+def held_in(path):
+    """(descriptor, name) for a file directly in a folder whose lock this
+    command holds, else (None, None). The command reaches such a file
+    through the descriptor: it is the file of the folder that is locked,
+    whatever sits at the folder's path by now."""
+    if HELD:
+        folder, name = os.path.split(os.path.abspath(str(path)))
+        if folder in HELD:
+            return HELD[folder], name
+    return None, None
+
+
+def still_there(folder):
+    """Stops the command when the folder at the path is no longer the one
+    whose lock it holds: a copy took its place, it was moved away, or the
+    path cannot be looked up. The lock then guards a folder that no other
+    command reaches, so nothing read there decides anything and nothing more
+    is written there. No check for a folder that is not held. The error
+    says whether the command had changed a file there by then: that change
+    is in the folder it locked, and the user looks at the packet before
+    running the command again."""
+    fd = HELD.get(os.path.abspath(str(folder)))
+    if fd is None:
+        return
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig")), None
-    except FileNotFoundError:
-        return None, "missing"
-    except (OSError, UnicodeError) as exc:
+        same = os.path.samestat(os.fstat(fd), os.stat(str(folder)))
+    except OSError:
+        same = False
+    if not same:
+        done = ("what this command wrote went into the folder it locked, and nothing more is written there: look "
+                "at the packet before you run the command again" if fd in WROTE
+                else "nothing was written there. Run the command again")
+        raise SeatsError(f"{folder} is no longer the folder this command locked (it was replaced or cannot be "
+                         f"looked up); {done}")
+
+
+def read_bytes(path):
+    """The bytes of a file. One in a folder whose lock this command holds is
+    opened below the folder's descriptor (see held_in)."""
+    fd, name = held_in(path)
+    if fd is None:
+        return pathlib.Path(path).read_bytes()
+    with open(path, "rb", opener=lambda _path, flags: os.open(name, flags, dir_fd=fd)) as handle:
+        return handle.read()
+
+
+def read_json(path):
+    """Return (document, error). error is None when the file parsed, and
+    "missing" when nothing sits at the path. A read that the system refused
+    gives a NoAccess text, and so does a link whose target is gone: such a
+    file is there and cannot be read. Content that is not valid JSON, also
+    when it is nested too deep to parse, gives a plain text."""
+    try:
+        return json.loads(read_bytes(path).decode("utf-8-sig")), None
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            there = lookup(path, follow=False) is not None
+        except SeatsError as exc:
+            return None, NoAccess(str(exc))
+        return None, NoAccess(f"cannot read {path}: it is a link that leads nowhere") if there else "missing"
+    except OSError as exc:
+        return None, NoAccess(f"cannot read {path}: {exc}")
+    except UnicodeError as exc:
         return None, f"cannot read {path}: {exc}"
     except json.JSONDecodeError as exc:
         return None, f"malformed JSON in {path}: line {exc.lineno} column {exc.colno}"
+    except (ValueError, RecursionError) as exc:
+        return None, f"malformed JSON in {path}: {'nested too deep' if isinstance(exc, RecursionError) else exc}"
 
 
 def migrate_legacy(doc):
@@ -532,18 +669,25 @@ def report(errors, warnings):
         print(f"agent-seats: ERROR: {e}", file=sys.stderr)
 
 
-def write_atomic(path, data):
+def write_atomic(path, data, new_mode=0o666):
     """Write bytes via a sibling temp file + rename so readers never see a
-    truncated file and a failed write leaves the old content intact."""
+    truncated file and a failed write leaves the old content intact. A file
+    in a folder whose lock this command holds is written through the
+    folder's descriptor (see write_held). new_mode: the permission bits of a
+    file that was not there, before the umask; only for such a held file."""
     path = pathlib.Path(path)
     check_destination(path)
+    fd, name = held_in(path)
+    if fd is not None:
+        return write_held(fd, name, path, data, new_mode)
     path = pathlib.Path(os.path.realpath(path))  # write through symlinks, never replace the link
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    if path.exists() and not os.access(path, os.W_OK):
+    before = lookup(path)
+    if before is not None and not os.access(path, os.W_OK):
         # honour a read-only file instead of renaming over it
         raise PermissionError(f"[Errno 13] Permission denied (read-only): '{path}'")
     try:
-        mode = path.stat().st_mode & 0o7777 if path.exists() else None
+        mode = before.st_mode & 0o7777 if before is not None else None
         with open(tmp, "wb") as fh:
             fh.write(data)
             fh.flush()
@@ -554,6 +698,38 @@ def write_atomic(path, data):
     finally:
         try:
             os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def write_held(fd, name, path, data, new_mode):
+    """write_atomic for a file directly in a folder whose lock this command
+    holds. Every step goes through the folder's descriptor, so the file
+    lands in the folder that is locked and nowhere else. Refused once
+    another folder sits at the folder's path (the write would go where no
+    other command looks), and for a link: such a file is a plain file.
+    path: the file's path, for messages."""
+    still_there(path.parent)
+    before = lookup(path, follow=False)
+    if before is not None and stat.S_ISLNK(before.st_mode):
+        raise SeatsError(f"{path} is a link; it must be a plain file")
+    if before is not None and not os.access(name, os.W_OK, dir_fd=fd):
+        # honour a read-only file instead of renaming over it
+        raise PermissionError(f"[Errno 13] Permission denied (read-only): '{path}'")
+    tmp = f".{name}.{os.getpid()}.tmp"
+    try:
+        handle = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, new_mode, dir_fd=fd)
+        with open(handle, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            if before is not None:
+                os.fchmod(fh.fileno(), before.st_mode & 0o7777)
+            os.fsync(fh.fileno())
+        os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        WROTE.add(fd)
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=fd)
         except FileNotFoundError:
             pass
 
@@ -627,7 +803,7 @@ def proposal(repairing=False):
     if error != "missing":
         raise SeatsError(f"{error}; run scripts/agent-seats.sh reset to start over")
     doc = default_document()
-    if LEGACY.exists():
+    if kind_of(LEGACY) is not None:
         source, notes = migrate_legacy(doc)
         return doc, source, notes
     return doc, "defaults", []
@@ -642,9 +818,10 @@ def render(doc):
     """Replace exactly one balanced roster block or append one; every byte
     outside the block is preserved. Unbalanced markers -> exit 3, no write."""
     check_destination(AGENTS_MD)
-    if not AGENTS_MD.exists():
+    roster_kind = kind_of(AGENTS_MD)
+    if roster_kind is None:
         raise SeatsError(f"{AGENTS_MD} is missing; cannot render the seat roster")
-    if not AGENTS_MD.is_file():
+    if roster_kind != "file":
         raise SeatsError(f"{AGENTS_MD} is not a regular file; cannot render the seat roster")
     try:
         data = AGENTS_MD.read_bytes()
@@ -854,11 +1031,37 @@ def interactive_wizard(doc):
 LOCK_FD = None
 
 
+def no_file_locks(exc):
+    """True when the error of a lock request says that the file system has no
+    file locks: not supported, or no such call. It only chooses what the
+    refusal says (see lock_refusal), the same as in agent-tier.py: no error
+    of a lock request lets a command go on without the lock. An error with
+    other causes as well (no locks left to give, a kind of object or of
+    descriptor the request does not take, an I/O error, a stale handle) is a
+    request that failed."""
+    import errno
+    return exc.errno in tuple(getattr(errno, name) for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS")
+                              if hasattr(errno, name))
+
+
+def lock_refusal(folder, exc):
+    """The error for a lock request on a folder that failed. A command that
+    writes, or that decides on what it reads there, never goes on without
+    the lock."""
+    if no_file_locks(exc):
+        return SeatsError(f"cannot lock {folder}: this file system has no file locks ({exc.strerror}). A command "
+                          "that changes seats or a packet needs the lock; commands that only read still work. "
+                          "Keep the project on a disk that has file locks")
+    return SeatsError(f"cannot lock {folder}: the lock request failed ({exc.strerror or exc})")
+
+
 def lock_for_write(wait_seconds=10.0):
     """One writer at a time: set/wizard/init/reset/render read-modify-write
     seats.json and AGENTS.md. flock on the config directory itself (no lock
     file, so ownership never matters); bounded wait instead of blocking behind
-    an interactive wizard; a filesystem without flock only costs a warning."""
+    an interactive wizard. Without the lock nothing is written, whatever
+    kept it away: a folder that cannot be opened, a lock that stays busy, a
+    request that fails or a file system without file locks."""
     global LOCK_FD
     import fcntl
     import time
@@ -878,9 +1081,8 @@ def lock_for_write(wait_seconds=10.0):
             if time.monotonic() >= deadline:
                 raise SeatsError(f"another agent-seats write is in progress on {SEATS_FILE.parent} (waited {wait_seconds:.0f}s); retry")
             time.sleep(0.05)
-        except OSError as exc:  # e.g. ENOLCK/EOPNOTSUPP on a network filesystem
-            warn(f"cannot lock {SEATS_FILE.parent} ({exc}); continuing without a lock")
-            return
+        except OSError as exc:
+            raise lock_refusal(SEATS_FILE.parent, exc)
 
 
 def occupant_for(doc, seat, opts):
@@ -926,7 +1128,7 @@ PRESETS = ("project", "claude", "codex")
 TIER_SEATS = {"small": ("spec", "build"), "medium": ("spec", "build", "verify"),
               "large": ("spec", "gate", "build", "verify", "audit")}
 HOST_NAMES = {"claude": "Claude", "codex": "Codex", "human": "You"}
-PACKET_COMMANDS = ("use", "history", "check", "handoff", "open-packet", "tier-line", "close-line")
+PACKET_COMMANDS = ("use", "history", "check", "handoff", "open-packet", "saved-start", "tier-line", "close-line")
 
 
 def take_opts(tokens, names):
@@ -963,39 +1165,139 @@ def utc_now():
 
 
 def packet_closed(folder):
+    """Whether the packet's tier record or its state says closed. A file of
+    the two that exists and cannot be read as a JSON object is a SeatsError:
+    it may be the one that says closed."""
     for name in ("tier.json", "state.json"):
         doc, error = read_json(folder / name)
-        if error is None and isinstance(doc, dict) and doc.get("status") == "closed":
+        if error == "missing":
+            continue
+        if error or not isinstance(doc, dict):
+            raise SeatsError(f"cannot tell whether the packet is closed: {error or name + ' is not a JSON object'}")
+        if doc.get("status") == "closed":
             return True
     return False
 
 
-def open_states(strict=False):
-    """The launcher skips unreadable state. Direct sessions must never guess."""
+def packet_names(root):
+    """The names below the task root that are task ids, sorted; none when
+    there is no task root. A root that cannot be looked up or listed is a
+    SeatsError, and so is something that is no folder where the root or the
+    folder above it belongs."""
+    if not folders_there(root.parent, root):
+        return []
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return []  # gone since the lookup: there are no packets
+    except OSError as exc:
+        raise SeatsError(f"cannot list {escaped_path(root)}: {exc.strerror or exc}")
+    return sorted(name for name in names if TASK_ID.fullmatch(name))
+
+
+def open_states():
+    """(task, state) of every open packet, for a session that starts: it
+    never guesses. A linked task root, packet or state file, a state that
+    is not a small plain file holding a JSON object and a lookup that fails
+    are each a SeatsError."""
     root = tasks_dir()
-    if strict and (root.is_symlink() or root.parent.is_symlink()):
+    if any(kind_of(p, follow=False) == "link" for p in (root, root.parent)):
         raise SeatsError("linked task root")
-    if not root.is_dir():
-        return
-    for folder in sorted(p for p in root.iterdir() if TASK_ID.fullmatch(p.name)):
+    for name in packet_names(root):
+        folder = root / name
         path = folder / "state.json"
-        if strict and (folder.is_symlink() or path.is_symlink()):
+        if any(kind_of(p, follow=False) == "link" for p in (folder, path)):
             raise SeatsError("linked packet state")
-        if not folder.is_dir() or not path.exists():
+        found = lookup(path) if kind_of(folder) == "dir" else None
+        if found is None:
             continue
-        if strict and (not path.is_file() or path.stat().st_size > 1024 * 1024):
+        if not stat.S_ISREG(found.st_mode) or found.st_size > 1024 * 1024:
             raise SeatsError("invalid packet state")
         doc, error = read_json(path)
         if error or not isinstance(doc, dict):
-            if strict:
-                raise SeatsError("invalid packet state")
+            raise SeatsError("invalid packet state")
+        if doc.get("status") != "closed":
+            yield name, doc
+
+
+def lost_its_state(folder):
+    """True when a packet folder without a state.json may still hold the open
+    packet: its tier record is there and does not say what this rule reads
+    (it is no JSON object, its status is neither open nor closed, or its
+    history is no list of objects), or the record is open and the last move
+    it holds is marked as cut off. That move wrote the phase to a state.json
+    that is gone since, so the packet was under way. A folder with no tier
+    record, with a closed one, or with an open one whose last move is whole
+    (or that holds no move) is passed over, as before: it is no started
+    packet."""
+    record, problem = read_json(folder / "tier.json")
+    if problem == "missing":
+        return False
+    if problem or not isinstance(record, dict):
+        return True
+    status, history = record.get("status"), record.get("history")
+    if status == "closed":
+        return False
+    if status != "open" or not isinstance(history, list) or not all(isinstance(entry, dict) for entry in history):
+        return True
+    moves = [entry for entry in history if entry.get("event") == "advance"]
+    return bool(moves) and moves[-1].get("applied") is False
+
+
+def packet_survey():
+    """The project's packets as a start without --task sees them: (open,
+    unknown). open: the ids whose state.json reads as a JSON object that is
+    not closed. unknown: the ids whose folder cannot be looked up, or whose
+    state.json exists and cannot be read as a JSON object, unless the tier
+    record shows the packet closed; and the ids without a state.json whose
+    record shows a packet that was under way (see lost_its_state). Such a
+    packet may be the open one, so it is never left out silently. Any other
+    packet folder without a state.json is not a started packet."""
+    root = tasks_dir()
+    found, unknown = [], []
+    for name in packet_names(root):
+        folder = root / name
+        try:
+            if kind_of(folder) != "dir":
+                continue
+        except SeatsError:
+            unknown.append(name)
+            continue
+        doc, error = read_json(folder / "state.json")
+        if error == "missing":
+            if lost_its_state(folder):
+                unknown.append(name)
+            continue
+        if error or not isinstance(doc, dict):
+            record, problem = read_json(folder / "tier.json")
+            if problem or not isinstance(record, dict) or record.get("status") != "closed":
+                unknown.append(name)
             continue
         if doc.get("status") != "closed":
-            yield folder.name, doc
+            found.append(name)
+    return found, unknown
 
 
-def open_packets():
-    return [task for task, _ in open_states()]
+def packet_choice(seat):
+    """What a start without --task has to choose from: (open, left out).
+    left out: the packets of unknown state, named only while they change the
+    answer (with two or more readable open packets the project roster is
+    followed whatever they are). A start of @build does not go on past
+    them: the one it cannot read may be a large packet whose gate review
+    does not count."""
+    found, unknown = packet_survey()
+    left_out = unknown if len(found) <= 1 else []
+    if left_out and seat == "build":
+        raise SeatsError(f"STOP. Cannot tell which packet @build is for: the state of {', '.join(left_out)} cannot be "
+                         "read. Pass --task <id>, or restore the packet's records (where only state.json is missing, "
+                         "scripts/agent-guard.sh tier set <tier> --task <id> writes a new one)")
+    return found, left_out
+
+
+def left_out_text(names):
+    """The note for a start that goes on without the packets of unknown state."""
+    return (f"the state of {', '.join(names)} cannot be read, so {'it is' if len(names) == 1 else 'they are'} "
+            "left out; pass --task <id> to follow a packet's seats")
 
 
 def project_doc():
@@ -1018,11 +1320,13 @@ def as_roster(project, occupants):
 def read_packet(task, project):
     """(document or None when the packet has no seats file, path)."""
     path = task_folder(task) / "seats.json"
-    if path.is_symlink():
+    if kind_of(path, follow=False) == "link":
         raise SeatsError(f"{path} is a link; a packet's seats file must be a plain file")
     doc, error = read_json(path)
     if error == "missing":
         return None, path
+    if isinstance(error, NoAccess):
+        raise Unread(error)  # the file may be sound: nothing here says that it needs a repair
     repair = f"; scripts/agent-seats.sh use project --task {task} --reason TEXT rewrites it from the project roster"
     if error:
         raise SeatsError(error + repair)
@@ -1058,8 +1362,9 @@ def history_entry_ok(entry):
 
 def effective(task, project):
     """(occupants, packet document or None) for a task, or the project roster.
-    A task with no packet folder yet (a new task) follows the project roster."""
-    if task and task_folder(task).is_dir():
+    A task with no packet folder yet (a new task) follows the project roster;
+    something else at the folder's path is an error (see packet_there)."""
+    if task and packet_there(task_folder(task)):
         doc, _ = read_packet(task, project)
         if doc is not None:
             return doc["seats"], doc
@@ -1067,7 +1372,13 @@ def effective(task, project):
 
 
 def lock_packet(folder, wait_seconds=10.0):
-    """Exclusive flock on the packet folder, the lock agent-tier.py takes."""
+    """Exclusive flock on the packet folder, the lock agent-tier.py takes.
+    Without it the command stops before it reads the packet's records to
+    decide or writes them, whatever kept the lock away: a folder that cannot
+    be opened, a lock that stays busy, a request that fails or a file system
+    without file locks. From here on the command reaches the files of the
+    folder through the descriptor the lock is on (see held_in), and it stops
+    when another folder sits at the path (see still_there)."""
     import errno
     import fcntl
     import time
@@ -1079,14 +1390,16 @@ def lock_packet(folder, wait_seconds=10.0):
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
+            break
         except OSError as exc:
             if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-                warn(f"cannot lock {folder} ({exc.strerror}); continuing without a lock")
-                return fd
+                raise lock_refusal(folder, exc)
             if time.monotonic() >= deadline:
                 raise SeatsError(f"another command still holds the packet {folder.name}; try again")
             time.sleep(0.05)
+    HELD[os.path.abspath(str(folder))] = fd
+    still_there(folder)
+    return fd
 
 
 def snapshot(task, project, by, reason):
@@ -1168,7 +1481,7 @@ def change_packet(task, by, reason, describe, compute):
     """Load (or snapshot) the packet under its lock, apply compute(current, project),
     append one history entry when anything changed, and write."""
     folder = task_folder(task)
-    if not folder.is_dir():
+    if kind_of(folder) != "dir":
         raise SeatsError(f"task {task} has no packet ({folder}); start it with scripts/agent-guard.sh tier set")
     if not reason.strip():
         raise SeatsError("--reason needs the user's words")
@@ -1181,9 +1494,11 @@ def change_packet(task, by, reason, describe, compute):
     project = project_doc()
     try:
         doc, path = read_packet(task, project)
+    except Unread:
+        raise  # not a broken file: one that could not be read is never put aside and written anew
     except SeatsError:
         path = folder / "seats.json"
-        if describe != "preset project" or path.is_symlink():
+        if describe != "preset project" or kind_of(path, follow=False) == "link":
             raise
         return repair_packet(task, path, project, by, reason)
     if doc is None:
@@ -1203,6 +1518,7 @@ def change_packet(task, by, reason, describe, compute):
     doc["seats"] = new
     doc["history"].append({"at": utc_now(), "by": by, "change": describe, "from": clone(frm), "to": clone(to), "reason": reason})
     write_packet(path, doc)
+    still_there(folder)
     out(f"Packet {task} seats ({describe}):")
     for line in grouped(new):
         out(f"- {line}")
@@ -1213,13 +1529,21 @@ def change_packet(task, by, reason, describe, compute):
 def repair_packet(task, path, project, by, reason):
     """use project on a broken packet file: keep it aside and start a new trail."""
     kept = path.with_name("seats.json.broken-" + utc_now().replace(":", "").replace("-", ""))
+    # The caller holds the packet's lock: the file is put aside in the folder
+    # that is locked, and only while that folder is still the one at the path.
+    still_there(path.parent)
+    fd, name = held_in(path)
     try:
-        os.replace(path, kept)
+        if fd is None:
+            raise SeatsError(f"cannot move {path} aside: the packet's lock is not held; nothing written")
+        os.replace(name, kept.name, src_dir_fd=fd, dst_dir_fd=fd)
     except OSError as exc:
         raise SeatsError(f"cannot move {path} aside: {exc}; nothing written")
+    WROTE.add(fd)
     doc = snapshot(task, project, by, reason)
     doc["history"][0]["change"] = "repair"
     write_packet(path, doc)
+    still_there(path.parent)
     out(f"Packet {task} seats (repaired from the project roster; the broken file is {kept.name}):")
     for line in grouped(doc["seats"]):
         out(f"- {line}")
@@ -1246,10 +1570,10 @@ def history_line(entry):
 # from state or previous verdicts into a command or a model prompt.
 HANDOFF = {
     "spec": ("task gate implementation verify audit", "Amend the affected criteria and answer open gaps. Keep settled decisions."),
-    "gate": ("task gate implementation", "Check the latest spec delta and open gaps. Update affected plan steps only."),
+    "gate": ("task gate implementation", "Check the latest spec delta and open gaps. Update affected plan steps only. One verdict line, the word alone."),
     "build": ("task gate implementation verify audit", "Use the approved plan and target open findings. Own verification once."),
-    "verify": ("task gate implementation verify audit", "Review the actual diff against criteria. Inspect the build report before retesting."),
-    "audit": ("task gate implementation verify audit", "Independently check decisions, coverage, contradictions and residual risk."),
+    "verify": ("task gate implementation verify audit", "Review the actual diff against criteria. Inspect the build report before retesting. One verdict line, the word alone."),
+    "audit": ("task gate implementation verify audit", "Independently check decisions, coverage, contradictions and residual risk. One verdict line, the word alone."),
     "owner": ("task verify audit", "Resolve open questions and risks."),
 }
 ARTIFACTS = {
@@ -1262,21 +1586,29 @@ ARTIFACTS = {
 
 
 def checked_packet(task):
+    """The folder of a task's packet. Refuses when the folder or one of the two
+    folders above it is a link."""
     folder = task_folder(task)
-    if any(p.is_symlink() for p in (folder.parent.parent, folder.parent, folder)):
+    if any(kind_of(p, follow=False) == "link" for p in (folder.parent.parent, folder.parent, folder)):
         raise SeatsError("refusing a linked packet directory")
     return folder
 
 
 def latest_location(folder, kind):
+    """Where the latest entry of one of a packet's documents starts, as text
+    for a hand-off line. For the three review kinds it falls back to the
+    older shared review file when the seat's own file is absent. None when
+    there is no such file; a link is named as unsafe and is not read."""
     name, heading, old_section = ARTIFACTS[kind]
     path = folder / name
-    if path.is_symlink():
+    there = kind_of(path, follow=False)
+    if there == "link":
         return name + " (unsafe link)"
-    legacy = not path.exists() and kind in ("gate", "verify", "audit")
+    legacy = there is None and kind in ("gate", "verify", "audit")
     if legacy:
         path = folder / ("claude-review.md" if kind == "audit" else "codex-review.md")
-    if path.is_symlink() or not path.is_file():
+        there = kind_of(path, follow=False)
+    if there != "file":
         return None
     # The old combined Codex review has two independent Attempt sequences.
     active = not legacy or not old_section
@@ -1303,52 +1635,126 @@ def latest_location(folder, kind):
     return path.name if not legacy or not old_section else None
 
 
-def handoff(task, seat):
+def handoff_lines(task, seat):
+    """The lines that tell a seat what to read first. They are gathered
+    before anything is printed, so a lookup that fails stops the command
+    before it says that the seat may start."""
     folder = checked_packet(task)
     kinds, action = HANDOFF[seat]
-    if not folder.is_dir():
-        out("No packet yet. Check the request and tier before proceeding.")
-        return
+    if kind_of(folder) != "dir":
+        return ["No packet yet. Check the request and tier before proceeding."]
     refs = [latest_location(folder, k) for k in kinds.split()]
-    out("Check state.json, scope and owner decisions first. Use the latest attempts and open findings.")
+    lines = ["Check state.json, scope and owner decisions first. Use the latest attempts and open findings."]
     if any(refs):
-        out("Latest sections to inspect: " + ", ".join(filter(None, refs)) + ".")
+        lines.append("Latest sections to inspect: " + ", ".join(filter(None, refs)) + ".")
     # Keep the host prompt bounded even when a packet contains years of history.
     state = folder.parent.parent / "state"
     path = state / "evidence" / (task + ".json")
-    if not any(p.is_symlink() for p in (state, path.parent, path)) and path.is_file():
+    if not any(kind_of(p, follow=False) == "link" for p in (state, path.parent, path)) and kind_of(path) == "file":
         data, error = read_json(path)
         name = data.get("report") if not error and isinstance(data, dict) else None
         if isinstance(name, str) and re.fullmatch(r"[a-z0-9-]+-(verify|report)\.json", name):
-            out(f"Prior evidence: .agents/state/{name}. Check the packet digest and log before reuse.")
-    size = sum(p.stat().st_size for p in folder.glob("*.md") if not p.is_symlink() and p.is_file())
+            lines.append(f"Prior evidence: .agents/state/{name}. Check the packet digest and log before reuse.")
+    size = 0
+    try:
+        names = sorted(name for name in os.listdir(folder) if name.endswith(".md"))
+    except OSError as exc:
+        raise Unread(f"cannot list {escaped_path(folder)}: {exc.strerror or exc}")
+    for found in (lookup(folder / name, follow=False) for name in names):
+        if found is not None and stat.S_ISREG(found.st_mode):
+            size += found.st_size
     if size > 131072:
-        out("Long packet. Read only current sections. Offer a fresh session if context is crowded.")
-    out(action + " Cite valid evidence by attempt. Recheck changed or uncertain inputs. Never inherit a verdict.")
+        lines.append("Long packet. Read only current sections. Offer a fresh session if context is crowded.")
+    lines.append(action + " Cite valid evidence by attempt. Recheck changed or uncertain inputs. Never inherit a verdict.")
+    return lines
+
+
+def handoff(task, seat):
+    """Print the hand-off lines for a seat of a packet."""
+    for line in handoff_lines(task, seat):
+        out(line)
 
 
 def ensure_no_worker(folder):
+    """Refuse while the packet's run history shows a running worker, or cannot
+    be read. A packet without a run history has none."""
     path = folder / "orchestration.json"
-    if path.is_symlink():
+    if kind_of(path, follow=False) == "link":
         raise SeatsError("linked run history")
     runs, error = read_json(path)
     if error == "missing":
         return
-    if error or not isinstance(runs, list) or any(not isinstance(r, dict) or r.get("status") == "running" for r in runs):
+    if error:
+        kind = Unread if isinstance(error, NoAccess) else SeatsError
+        raise kind(f"STOP. The packet's run history cannot be used ({error}). Check tier report before another "
+                   "seat or roster change")
+    if not isinstance(runs, list) or any(not isinstance(r, dict) or r.get("status") == "running" for r in runs):
         raise SeatsError("STOP. Check tier report before another seat or roster change")
 
 
 def packet_mode(task):
+    """The packet's tier record as the seat checks read it; {} when the
+    packet has none. Its tier, status and mode decide whether a start is
+    asked about at all, so a record that cannot be read, or whose value for
+    one of them is none the tier script writes, is a SeatsError: it is never
+    taken for a packet that needs no check."""
     folder = checked_packet(task)
     path = folder / "tier.json"
-    if path.is_symlink():
+    if kind_of(path, follow=False) == "link":
         raise SeatsError("linked tier record")
     record, error = read_json(path)
     if error == "missing":
         return {}
-    if error or not isinstance(record, dict):
-        raise SeatsError("invalid tier record")
+    if error:
+        raise (Unread if isinstance(error, NoAccess) else SeatsError)(f"invalid tier record: {error}")
+    if not isinstance(record, dict):
+        raise SeatsError(f"invalid tier record: {escaped_path(path)} is not a JSON object")
+    if (record.get("declared") not in (None, "small", "medium", "large")
+            or record.get("status") not in ("open", "closed")
+            or record.get("mode", "standalone") not in ("standalone", "pending", "orchestrator")):
+        raise SeatsError(f"invalid tier record: {escaped_path(path)} holds a tier, a status or a mode that the "
+                         "tier script does not write")
     return record
+
+
+# The states of a gate review that is not passed, as the tier script names them.
+GATE_REVIEW_STATES = ("absent", "pending", "negative", "unclear", "outdated")
+
+
+def build_gate(task, record=None, once=False):
+    """Asks the tier script whether @build of this packet may start: None
+    when it may, else one fixed word. Only a packet whose record reads as
+    declared large and open is asked. The tier script decides, with the one
+    reader of review files; no review text is read here. unchecked: the tier
+    script could not be asked, and that stops the start as well. once (the
+    hint at the start of a session): the packet's lock is tried once, and
+    busy says that another command holds it and nothing was read."""
+    record = packet_mode(task) if record is None else record
+    if record.get("declared") != "large" or record.get("status") != "open":
+        return None
+    import subprocess
+    try:
+        done = subprocess.run([sys.executable, "-I", "-S", os.environ.get("SEATS_TIER", ""), "--root",
+                               str(configured_root()), "build-gate", "--task", task] + (["--once"] if once else []),
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unchecked"
+    word = done.stdout.decode("utf-8", "replace").strip()
+    if done.returncode == 0 and word == "ok":
+        return None
+    words = GATE_REVIEW_STATES + ("state", "phase", "unreadable") + (("busy",) if once else ())
+    return word if done.returncode == 1 and word in words else "unchecked"
+
+
+def gate_stop(task, word):
+    """The stop for a start of @build of a large packet whose gate review
+    does not count. The text is fixed; the word comes from the tier script."""
+    why = {"state": "state.json records that the spec is not sufficient",
+           "phase": "state.json is missing or names no phase, so whether the packet's last move took place is not known",
+           "unreadable": "a gate review file cannot be read",
+           "unchecked": "the gate review could not be checked"}.get(word, f"the latest gate review is {word}")
+    return (f"STOP. @build of large packet {task} starts on a @gate review that counts, and {why}. "
+            f"Read scripts/agent-guard.sh tier report --task {task}")
 
 
 def coordinating(tier, host):
@@ -1373,7 +1779,7 @@ def check_mode(task, seat=None, host=None):
 
 def direct_session(host):
     """Only validated identifiers and fixed messages go into session context."""
-    states = open_states(strict=True)
+    states = open_states()
     first = next(states, None)
     if not first:
         out("No open packet. Confirm a tier before starting substantive work.")
@@ -1419,8 +1825,21 @@ def direct_session(host):
     if assigned != host:
         out(f"If resuming {task}, STOP. @{seat} belongs to {assigned}. Give the user a manual handoff.")
         return
+    if seat == "build":
+        # A hint, not a start: it does not wait for a packet another command
+        # holds. What it could not read is said as that, never as a review
+        # that counts; a start of @build asks again and waits.
+        stop = build_gate(task, tier, once=True)
+        if stop == "busy":
+            out(f"The gate review of large packet {task} was not checked: another command holds the packet. That is "
+                f"no approval; a start of @build checks it. Read scripts/agent-guard.sh tier report --task {task}.")
+        elif stop:
+            out(gate_stop(task, stop) + ".")
+            return
+    lines = handoff_lines(task, seat)
     out(f"If resuming {task}, check @{seat} ({state['phase']}) against the live packet and seat contract.")
-    handoff(task, seat)
+    for line in lines:
+        out(line)
 
 
 def evidence_basis(tokens):
@@ -1444,7 +1863,8 @@ def evidence_basis(tokens):
     root, folder = configured_root(), checked_packet(task)
 
     def plain(path):
-        if not path.is_file() or path.resolve(strict=True) != path:
+        """Refuse anything but an existing regular file that is reached without a link."""
+        if kind_of(path) != "file" or path.resolve(strict=True) != path:
             raise SeatsError("basis needs existing regular files without links")
 
     def digest(path):
@@ -1468,7 +1888,7 @@ def evidence_basis(tokens):
         # Scope, decisions and base matter even if the working tree did not change.
         decisions = folder / "user-decision.md"
         data = ["basis-v1", task, state["base_commit"], digest(folder / "task.md"),
-                digest(decisions) if os.path.lexists(decisions) else None, opts["recipe"], opts["environment"]]
+                digest(decisions) if kind_of(decisions, follow=False) is not None else None, opts["recipe"], opts["environment"]]
         if capture("git", "rev-parse", "--show-prefix").strip():
             raise SeatsError("basis must use the repository root")
         policy = pathlib.Path(os.environ["SEATS_HOOK"])
@@ -1502,8 +1922,44 @@ def evidence_basis(tokens):
     return 0
 
 
+SAVED_KEYS = ("mode", "flow", "seat", "task")
+SAVED_WORD = re.compile(r"[a-z_]{1,32}")
+
+
+def saved_start():
+    """The Codex launcher's saved start (.codex-mode-lock in the project
+    root): {key: value} for mode, flow, seat and task, each with the last
+    value the file gives it, or None when no file is there. It is read once,
+    so every field is of the same moment. A file that is there and cannot be
+    read, is not text, or gives a field a value the launcher never writes is
+    a SeatsError: a start that was saved must never read as none."""
+    path = configured_root() / ".codex-mode-lock"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        if lookup(path, follow=False) is not None:
+            raise SeatsError(f"cannot read {escaped_path(path)}: it is a link that leads nowhere")
+        return None
+    except (OSError, UnicodeError) as exc:
+        raise SeatsError(f"cannot read {escaped_path(path)}: {getattr(exc, 'strerror', None) or exc}")
+    fields = {}
+    for line in text.splitlines():
+        key, equals, value = line.partition("=")
+        if equals and key in SAVED_KEYS:
+            fields[key] = value
+    for key, value in fields.items():
+        fine = (TASK_ID.fullmatch(value) and value != "active") if key == "task" else SAVED_WORD.fullmatch(value)
+        if not fine:
+            raise SeatsError(f"{escaped_path(path)} gives {key} a value the launcher never writes")
+    return fields
+
+
 def packet_main():
-    task_opts = ("task", "reason", "by", "tier", "host") if cmd == "check" else ("task", "reason", "by", "tier")
+    """The commands that work on a packet: hand-off text, the choice of the
+    open packet, the seat check before a start, the model-overlap check,
+    the launcher's seat lookup, and the changes of a packet's roster."""
+    task_opts = {"check": ("task", "reason", "by", "tier", "host"),
+                 "open-packet": ("seat", "locked"), "saved-start": ()}.get(cmd, ("task", "reason", "by", "tier"))
     opts, rest = take_opts(args, task_opts)
     task = opts.get("task")
     if cmd == "handoff":
@@ -1511,10 +1967,30 @@ def packet_main():
             raise SeatsError("handoff needs one seat and --task <id>")
         handoff(task, seat_from_arg(rest[0]))
         return 0
+    if cmd == "saved-start":
+        # For the Codex launcher: its saved start, read once (see saved_start).
+        if rest:
+            raise SeatsError("saved-start takes no arguments")
+        fields = saved_start()
+        out("saved=no" if fields is None else "saved=yes")
+        for key in SAVED_KEYS:
+            if fields and key in fields:
+                out(f"{key}={fields[key]}")
+        return 0
     if cmd == "open-packet":
-        if rest or opts:
-            raise SeatsError("open-packet takes no arguments")
-        found = open_packets()
+        # The packet a launch without --task is for. --locked: the packet the
+        # launcher kept from its last start, used while its folder exists. A
+        # value that is no task id, or something that is no folder at the
+        # packet's path, is an error: it never falls back to another packet.
+        if rest:
+            raise SeatsError("open-packet takes only --seat <seat> and --locked <task>")
+        locked = opts.get("locked")
+        if locked is not None and packet_there(task_folder(locked)):
+            out(locked)
+            return 0
+        found, left_out = packet_choice(seat_from_arg(opts["seat"]) if "seat" in opts else None)
+        if left_out:
+            note(left_out_text(left_out))
         if len(found) == 1:
             out(found[0])
         elif len(found) > 1:
@@ -1526,13 +2002,15 @@ def packet_main():
         seat, host = seat_from_arg(rest[0]), opts["host"]
         if not task:
             # The launcher's rule: the only open packet, else the project roster.
-            found = open_packets()
+            found, left_out = packet_choice(seat)
             task = found[0] if len(found) == 1 else None
+            if left_out:
+                out("note: " + left_out_text(left_out))
             if len(found) > 1:
                 out(f"note: several open packets ({', '.join(found)}); pass --task <id> to follow a packet's seats")
         project = project_doc()
         occupants, doc = effective(task, project)
-        has_packet = bool(task) and task_folder(task).is_dir()
+        has_packet = bool(task) and packet_there(task_folder(task))
         if has_packet:
             check_mode(task, seat, host)
         if task and not has_packet:
@@ -1541,9 +2019,15 @@ def packet_main():
             where = f"packet {task}" if task else "the project roster"
         occ = occupants[seat]
         if occ.get("host") == host:
+            if has_packet and seat == "build":
+                # Asked only once the seat is known to sit on this host.
+                stop = build_gate(task)
+                if stop:
+                    raise SeatsError(gate_stop(task, stop))
+            lines = handoff_lines(task, seat) if has_packet else []
             out(f"ok: @{seat} sits on {host} for {where}")
-            if has_packet:
-                handoff(task, seat)
+            for line in lines:
+                out(line)
             return 0
         if occ.get("host") == "codex":
             there = f"open it with .codex/codex-mode.sh @{seat}" + (f" --task {task}" if task else "")
@@ -1574,6 +2058,11 @@ def packet_main():
         seat = seat_from_arg(rest[0])
         occupants, _ = effective(task, project_doc())
         occ = occupants[seat]
+        if seat == "build" and os.environ.get("AGENT_SEAT_LAUNCH") == "manual" and occ.get("host") == "codex":
+            # The launcher, started by hand, is about to open the seat.
+            stop = build_gate(task)
+            if stop:
+                raise SeatsError(gate_stop(task, stop))
         for value in (seat, SEAT_META[seat]["tag"], SEAT_META[seat]["phase"], occ.get("host", ""), occ.get("model") or "",
                       occ.get("effort") or "", occ.get("fallback_model") or "", occ.get("fallback_effort") or ""):
             out(value)
@@ -1611,7 +2100,7 @@ def packet_main():
         if rest or opts.get("tier") not in TIER_SEATS:
             raise SeatsError("tier-line needs --task <id> --tier small|medium|large")
         folder = task_folder(task)
-        if not folder.is_dir():
+        if kind_of(folder) != "dir":
             raise SeatsError(f"task {task} has no packet ({folder})")
         by = opts.get("by", "user")
         lock_packet(folder)
@@ -1620,6 +2109,7 @@ def packet_main():
         if doc is None and not packet_closed(folder):
             doc = snapshot(task, project, by if BY_RE.fullmatch(by) else "user", "first tier set")
             write_packet(path, doc)
+        still_there(folder)
         occupants = doc["seats"] if doc else {s: project["seats"][s]["occupant"] for s in SEAT_ORDER}
         out(tier_line(opts["tier"], occupants))
         # Who codes is the user's choice per task: say how to move @build.
@@ -1664,9 +2154,13 @@ Ví dụ    1 | Kotlin Coroutines | normal | 2 | 1"""
 
 
 def council_packet(task):
+    """Check the packet a council is asked about and gather what the council
+    prompt needs from it. Refuses a state file that is missing, linked, too
+    large or not this task's."""
     folder = checked_packet(task)
     path = folder / "state.json"
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+    found = lookup(path, follow=False)
+    if found is None or not stat.S_ISREG(found.st_mode) or found.st_size > 1024 * 1024:
         raise SeatsError("missing or unsafe packet state")
     state, error = read_json(path)
     if (error or not isinstance(state, dict) or state.get("task_id") != task
@@ -1679,7 +2173,7 @@ def council_packet(task):
     refs = [latest_location(folder, k) for k in kinds]
     decisions = folder / "user-decision.md"
     sources = ["state.json"]
-    if not decisions.is_symlink() and decisions.is_file():
+    if kind_of(decisions, follow=False) == "file":
         sources.append(decisions.name)
     return dict(task=task, seat="@" + seat if seat else None, phase=state["phase"],
                 read=sources + [r for r in refs if r],
@@ -1766,13 +2260,15 @@ def council_advance(record, events):
 
 
 def council_journal(opts, plan=None):
-    """Record user-led review contributions. No launch, seat assignment or packet writes."""
+    """Record user-led review contributions. No launch, seat assignment or
+    packet writes. A journal is written only while this command holds the
+    lock of the journals' folder, so that two writers never lose an entry;
+    without the lock the write is refused. Showing a journal takes no lock."""
     import secrets
-    import tempfile
     folder = configured_root()
     for component in (".agents", "state", "councils"):
         folder = folder / component
-        if folder.is_symlink():
+        if kind_of(folder, follow=False) == "link":
             raise SeatsError("refusing a linked council directory")
     cid = secrets.token_hex(12) if plan else opts.id
     if not re.fullmatch("[a-f0-9]{24}", cid):
@@ -1780,8 +2276,11 @@ def council_journal(opts, plan=None):
     if plan:
         folder.mkdir(parents=True, exist_ok=True)
     path = folder / (cid + ".json")
-    lock_packet(folder)
-    if path.is_symlink() or (plan and path.exists()):
+    writes = bool(plan or opts.submit or opts.event or opts.conclude)
+    if writes:
+        lock_packet(folder)
+    record_kind = kind_of(path, follow=False)
+    if record_kind == "link" or (plan and record_kind is not None):
         raise SeatsError("unsafe council record")
     if plan:
         record = dict(plan, schema="council/v1", id=cid, status="review", created=utc_now(),
@@ -1803,16 +2302,12 @@ def council_journal(opts, plan=None):
                                     confidence=council_line(opts.confidence),
                                     dissent=council_line(opts.dissent),
                                     rejected=council_line(opts.rejected), at=utc_now())
-    if plan or opts.submit or opts.event or opts.conclude:
-        with tempfile.NamedTemporaryFile("w", dir=folder, delete=False) as f:
-            tmp = pathlib.Path(f.name)
-            try:
-                json.dump(record, f, ensure_ascii=False, indent=2)
-                f.close()
-                os.replace(tmp, path)
-            finally:
-                if tmp.exists():
-                    tmp.unlink()
+    if writes:
+        try:
+            write_atomic(path, json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8"), new_mode=0o600)
+        except OSError as exc:
+            raise SeatsError(f"cannot write the council journal: {exc.strerror or exc}; nothing written")
+        still_there(folder)
     if opts.json:
         out(json.dumps(record, ensure_ascii=False))
     else:
@@ -1976,6 +2471,7 @@ def council(tokens):
 
 
 def main():
+    """Run the command given on the command line."""
     if cmd == "council":
         return council(args)
     if cmd == "session":
@@ -2037,7 +2533,7 @@ def main():
             return 0
         doc = default_document()
         source, notes = "defaults", []
-        if LEGACY.exists():
+        if kind_of(LEGACY) is not None:
             source, notes = migrate_legacy(doc)
         save(doc)
         for n in notes:
@@ -2173,6 +2669,9 @@ try:
 except SeatsError as exc:
     print(f"agent-seats: ERROR: {exc}", file=sys.stderr)
     sys.exit(exc.code)
+except OSError as exc:
+    print(f"agent-seats: ERROR: {exc}", file=sys.stderr)
+    sys.exit(1)
 except KeyboardInterrupt:
     if SAVED["seats"]:
         print("\nagent-seats: ERROR: interrupted after seats.json was written; the roster may be stale: run scripts/agent-seats.sh render", file=sys.stderr)
@@ -2189,13 +2688,22 @@ case "$cmd" in
     shift
     SEATS_FILE="$PROJECT_ROOT/docs/agent-configs/seats.json" LEGACY_PROFILES="$LEGACY_PROFILES" \
       AGENTS_MD="$PROJECT_ROOT/AGENTS.md" AGENT_SEATS_PROJECT_ROOT="$PROJECT_ROOT" \
+      SEATS_TIER="$SCRIPT_DIR/agent-tier.py" \
       python3 -I -S -c "$SEATS_PY" "$cmd" "$@"
     ;;
-  show|validate|suggest|wizard|set|init|reset|render|roster-block|resolve|model-info|conflict|model-overlap|roster-check|use|history|check|handoff|basis|open-packet|tier-line|close-line)
+  show|validate|suggest|wizard|set|init|reset|render|roster-block|resolve|model-info|conflict|model-overlap|roster-check|use|history|check|handoff|basis|open-packet|saved-start|tier-line|close-line)
     python3 -I -S -c 'import sys' >/dev/null 2>&1 || fail "python3 is required (a working interpreter, not the macOS command-line-tools stub)"
     shift
+    # Whether a seat may start is decided on the packets of the project this
+    # script is installed in. A project root inherited from the environment
+    # (another tool's setting) names another project's packets, so the
+    # commands that decide a start do not follow it.
+    case "$cmd" in
+      check|resolve|open-packet|saved-start) SEATS_PROJECT_ROOT="$PROJECT_ROOT" ;;
+    esac
     SEATS_FILE="$SEATS_FILE" LEGACY_PROFILES="$LEGACY_PROFILES" AGENTS_MD="$AGENTS_MD" \
       AGENT_SEATS_PROJECT_ROOT="$SEATS_PROJECT_ROOT" SEATS_HOOK="$SCRIPT_DIR/agent-hook.sh" \
+      SEATS_TIER="$SCRIPT_DIR/agent-tier.py" \
       python3 -I -S -c "$SEATS_PY" "$cmd" "$@"
     ;;
   -h|--help|help|"")

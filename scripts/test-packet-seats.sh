@@ -185,8 +185,14 @@ launch @gate --task p1 x
 run .codex/codex-mode.sh status
 has "$out" "Locked packet: p1" "status names the locked packet"
 seats set gate --host codex --model gpt-5.6-luna --effort xhigh --task p1 --reason "different gate"
+# @build of a large packet starts on a gate review that counts.
+launch @build --task p1 x
+[[ "$rc" -eq 1 && ! -e "$codex_args" ]] || fail "@build of a large packet without a gate review must not launch (rc=$rc)"
+has "$err" "starts on a @gate review that counts, and the latest gate review is absent" "the launcher's stop names the gate review"
+printf '## Attempt 1\n\nsufficient_for_coding_model: yes\n' >"$packet/p1/gate-review.md"
 launch @build --task p1 x
 grep -qF "model_overlap=verify" "$codex_args" || fail "the overlap fact must come from the packet: $(cat "$codex_args")"
+rm -f "$packet/p1/gate-review.md"
 seats use project --task p1 --reason "the project roster"
 mkdir -p "$packet/p3"
 printf '{"status": "open"}\n' >"$packet/p3/state.json"

@@ -2849,7 +2849,7 @@ done
 review rv-verify verify-review.md 'verdict: changes_required' 'Verdict: PASS'
 rv_tier 0 set small --task rv-verify
 
-# Values with a note count by their first word; a BOM, a bullet, bold keys,
+# A veto with a note counts by its first word; a BOM, a bullet, bold keys,
 # HTML comments and an empty newer attempt do not hide a verdict.
 rv_case feature/rv-parse
 pf_tier set large --task rv-parse
@@ -2951,14 +2951,21 @@ for body in 'reviewer_model: human\npr: https://example/1' \
 done
 pf_expect 0 --task rv-human
 last_starts 'TIER: declared medium, measured small; raised after coding: @verify review still needed'
-# A note after the verdict is fine. An old pass under a newer attempt with no
-# verdict yet (a re-review under way) does not count: @verify is still needed.
+# An old pass under a newer attempt with no verdict yet (a re-review under
+# way) does not count: @verify is still needed.
 review rv-human verify-review.md 'reviewer_model: human\npr: https://example/1\n**Verdict**: pass (two nits)' \
   'reviewer_model: human'
 rv_measure rv-human "m['raised_after_coding'] is True and m['missing_reviews'] == ['@verify']"
 pf_expect 0 --task rv-human
 last_starts 'TIER: declared medium, measured small; raised after coding: @verify review still needed'
+# An approval is one verdict line with the word alone: a note on that line,
+# or a second verdict line, leaves the review open. The note goes on a line
+# of its own.
 review rv-human verify-review.md 'reviewer_model: human\npr: <https://example/1>\n**Verdict**: pass (two nits)\n- verdict: none of the nits block'
+rv_measure rv-human "m['raised_after_coding'] is True and m['missing_reviews'] == ['@verify']"
+review rv-human verify-review.md 'reviewer_model: human\npr: <https://example/1>\n**Verdict**: pass (two nits)'
+rv_measure rv-human "m['raised_after_coding'] is True and m['missing_reviews'] == ['@verify']"
+review rv-human verify-review.md 'reviewer_model: human\npr: <https://example/1>\n**Verdict**: pass\n- two nits, none of them blocks'
 rv_measure rv-human "m['raised_after_coding'] is True and m['missing_reviews'] == []"
 pf_expect 0 --task rv-human
 last_is 'TIER: medium ok (measured small, 1 file)'

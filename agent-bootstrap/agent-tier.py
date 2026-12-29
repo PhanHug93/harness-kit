@@ -32,6 +32,19 @@ class TierError(Exception):
     """Bad input, policy or file: exit 1. Anything else is a bug: exit 70."""
 
 
+class ReadFailed(TierError):
+    """A file that is there could not be read: the system refused the read
+    or failed it. It is not a file that says nothing usable, so a caller
+    that falls back to a default for such a file lets this error pass."""
+
+
+class FolderReplaced(TierError):
+    """Another folder sits at the path of the packet folder this command
+    locked, or the path can no longer be looked up. It is no review file
+    that cannot be read: a handler that goes on after one of those lets this
+    error pass."""
+
+
 _warned = set()
 
 
@@ -46,8 +59,9 @@ ROOT = TASKS_DIR = ACTIVE_PATH = SEATS_PATH = ""
 
 
 def configure(root):
+    """Point the script at a project root, which must be a folder that can be looked up."""
     global ROOT, TASKS_DIR, ACTIVE_PATH, SEATS_PATH
-    if not os.path.isdir(root):
+    if entry_kind(root) != "dir":
         raise TierError(f"--root is not a directory: {root}")
     ROOT = root
     TASKS_DIR = os.path.join(root, ".agents", "tasks")
@@ -65,21 +79,132 @@ def display(path):
     return path
 
 
+def entry_kind(path, follow=True):
+    """What sits at a path of the kit's own records: None when the system
+    says that nothing is there (no such file, or a part of the path is not a
+    folder), else "dir", "file", "link" (only when follow is false) or
+    "other". Every other failure of the lookup is a TierError: a record
+    that cannot be looked up must never read as a record that is missing.
+    That holds for a link whose target is gone as well: with follow, the
+    system reports it like a missing file, but something sits at the path
+    and what it stands for cannot be reached."""
+    fd, name = held_in(path)
+    try:
+        if fd is None:
+            mode = (os.stat(path) if follow else os.lstat(path)).st_mode
+        else:
+            mode = os.stat(name, dir_fd=fd, follow_symlinks=follow).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        if follow and entry_kind(path, follow=False) == "link":
+            raise TierError(f"cannot look up {display(path)}: it is a link that leads nowhere")
+        return None
+    except (OSError, ValueError) as exc:
+        raise TierError(f"cannot look up {display(path)}: {getattr(exc, 'strerror', None) or exc}")
+    if stat.S_ISDIR(mode):
+        return "dir"
+    if stat.S_ISREG(mode):
+        return "file"
+    return "link" if stat.S_ISLNK(mode) else "other"
+
+
+def loose_kind(path, follow=True):
+    """The same for a path that a command only measures or reports (the
+    user's working tree, the event log): a lookup that fails counts as
+    nothing there. Never for a packet's record, state, roster or reviews."""
+    try:
+        return entry_kind(path, follow)
+    except TierError:
+        return None
+
+
 _MISSING = object()
+# The records of a packet that a tier command replaces as a whole.
+RECORD_FILES = ("tier.json", "state.json", "orchestration.json")
+# The packet folders whose lock this command holds, by absolute path, each
+# with the descriptor the lock is on (see packet_lock).
+HELD = {}
+# The descriptors among them through which this command has written a file.
+WROTE = set()
+
+
+def held_in(path):
+    """(descriptor, name below it) for a path inside a packet folder whose
+    lock this command holds, else (None, path). The command reaches such a
+    file through the descriptor: it is the file of the folder that is
+    locked, whatever sits at the folder's path by now."""
+    if HELD:
+        full = os.path.abspath(path)
+        for folder, fd in HELD.items():
+            if full.startswith(folder + os.sep):
+                return fd, full[len(folder) + 1:]
+    return None, path
+
+
+def open_text(path, **how):
+    """Opens a file for reading as text. A file in a packet folder whose lock
+    this command holds is opened below the folder's descriptor (see held_in)."""
+    fd, name = held_in(path)
+    if fd is None:
+        return open(path, **how)
+    return open(path, opener=lambda _path, flags: os.open(name, flags, dir_fd=fd), **how)
+
+
+def entry_size(path):
+    """The size in bytes of the file at a path of the kit's own records (see held_in)."""
+    fd, name = held_in(path)
+    return (os.stat(path) if fd is None else os.stat(name, dir_fd=fd)).st_size
+
+
+def still_there(packet, fd):
+    """Stops the command when the folder at the packet's path is no longer
+    the one whose lock the descriptor holds: a copy took its place, it was
+    moved away, or the path cannot be looked up. The lock then guards a
+    folder that no other command reaches, so nothing this command read there
+    decides anything, and nothing more is written there. The error says
+    whether the command had written by then: what it wrote is in the folder
+    it locked, and the user looks at the packet before running it again."""
+    try:
+        same = os.path.samestat(os.fstat(fd), os.stat(packet))
+    except OSError:
+        same = False
+    if not same:
+        done = ("what this command wrote went into the folder it locked, and nothing more is written there: check "
+                "the packet with tier show before you run the command again" if fd in WROTE
+                else "nothing was written there. Run the command again")
+        raise FolderReplaced(f"{display(packet)} is no longer the folder this command locked (it was replaced or "
+                             f"cannot be looked up); {done}")
 
 
 def read_json(path, missing=_MISSING):
     """The parsed file. A missing file gives `missing` when it is passed. Any
-    other failure (unreadable, not JSON, nested too deep) is a TierError."""
+    other failure (unreadable, not JSON, nested too deep) is a TierError, and
+    so is a file that holds null: it exists and says nothing, which is not
+    the same as a file that is missing. Missing means that nothing sits at
+    the path; a link whose target is gone is there and cannot be read. A
+    read the system refused or failed is the TierError ReadFailed, and so is
+    such a link, or a path that cannot be looked up after the read found
+    nothing: the file may be there, and what it says is not known."""
     try:
-        with open(path, encoding="utf-8") as handle:
-            return json.load(handle)
-    except FileNotFoundError:
+        with open_text(path, encoding="utf-8") as handle:
+            text = handle.read()
+        data = json.loads(text)
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            there = entry_kind(path, follow=False) is not None
+        except TierError as exc:
+            raise ReadFailed(str(exc))
+        if there:
+            raise ReadFailed(f"cannot read {display(path)}: it is a link that leads nowhere")
         if missing is _MISSING:
             raise TierError(f"cannot read {display(path)}: the file is missing")
         return missing
-    except (OSError, ValueError, RecursionError) as exc:
+    except OSError as exc:
+        raise ReadFailed(f"cannot read {display(path)}: {exc}")
+    except (ValueError, RecursionError) as exc:
         raise TierError(f"cannot read {display(path)}: {exc}")
+    if data is None:
+        raise TierError(f"cannot read {display(path)}: it holds null, not a JSON object or list")
+    return data
 
 
 def plural(count, word):
@@ -100,6 +225,9 @@ def whole_number(value):
 
 # ---- rules: kit lists from the context policy, plus the project's own ----
 def load_rules(policy_path, contract_path):
+    """The rules a change is measured against: the kit's limits and lists from
+    the context policy, plus the project's own lists from its tech-stack
+    contract. A contract that is missing or is not valid JSON adds nothing."""
     policy = read_json(policy_path)
     if not isinstance(policy, dict):
         raise TierError(f"{display(policy_path)} is not a JSON object")
@@ -129,7 +257,7 @@ def load_rules(policy_path, contract_path):
         raise bad("test_patterns")
 
     project = {"risk_paths": [], "generated_files": [], "binary_asset_extensions": []}
-    if os.path.isfile(contract_path):
+    if loose_kind(contract_path) == "file":
         try:
             contract = read_json(contract_path)
         except TierError:
@@ -881,7 +1009,7 @@ def file_facts(path):
     full = os.path.join(ROOT, path)
     lines, last = 0, b""
     try:
-        if os.path.islink(full):
+        if loose_kind(full, follow=False) == "link":
             return 1, False
         with open(full, "rb") as handle:
             chunk = handle.read(SNIFF_BYTES)
@@ -948,7 +1076,7 @@ def has_nul(path):
     """A NUL byte in the first 8 KB of a working-tree file (not a symlink)."""
     full = os.path.join(ROOT, path)
     try:
-        if os.path.islink(full):
+        if loose_kind(full, follow=False) == "link":
             return False
         with open(full, "rb") as handle:
             return b"\0" in handle.read(SNIFF_BYTES)
@@ -1176,7 +1304,7 @@ def diff_files(base, committed=False, has_head=True):
     for side in ("index", "head"):
         for path, entry in found.get(side, ({}, {}))[0].items():
             if (path not in away and path not in deleted and path not in linked and entry["status"] != "D"
-                    and not entry["submodule"] and not os.path.lexists(os.path.join(ROOT, path))):
+                    and not entry["submodule"] and loose_kind(os.path.join(ROOT, path), follow=False) is None):
                 away[path] = [entry["new_sha"]]
     away.update((path, [entry["old_sha"], index_raw.get(path, {}).get("new_sha")]) for path, entry in deleted.items())
     moved = moved_files(away, [path for path in untracked if not path.endswith("/")]) if away else {}
@@ -1332,9 +1460,26 @@ def measure(record, rules):
     return judge(collect(record, branch, head), rules)
 
 
+def packet_record(path):
+    """True for the path of a record that a tier command replaces as a whole: tier.json, state.json or
+    orchestration.json directly in a packet folder."""
+    folder, name = os.path.split(os.path.abspath(path))
+    return name in RECORD_FILES and os.path.dirname(folder) == os.path.abspath(TASKS_DIR)
+
+
 def write_text(path, text):
     """Atomic: a temp file in the same directory, fsync, os.replace, then
-    fsync the directory. Our own temp files older than an hour are removed."""
+    fsync the directory. Our own temp files older than an hour are removed.
+    A packet's record is written only while this command holds the packet's
+    lock, and then through the descriptor the lock is on (see write_held):
+    a write decided without the lock would replace what another command
+    wrote meanwhile."""
+    fd, name = held_in(path)
+    if fd is not None and os.sep not in name:
+        write_held(fd, name, path, text)
+        return
+    if packet_record(path):
+        raise TierError(f"cannot write {display(path)}: this command does not hold the packet's lock")
     directory, name = os.path.split(path)
     prefix = "." + name + "."
     cutoff = time.time() - STALE_TMP_SECONDS
@@ -1370,6 +1515,44 @@ def write_text(path, text):
             os.close(dir_fd)
 
 
+def write_held(folder_fd, name, path, text):
+    """write_text for a file directly in a packet folder whose lock this
+    command holds. Every step goes through the folder's descriptor, so the
+    file lands in the folder that is locked and nowhere else. Refused once
+    another folder sits at the packet's path: the write would go where no
+    other command looks. path: the file's path, for messages."""
+    still_there(os.path.dirname(path), folder_fd)
+    prefix = "." + name + "."
+    cutoff = time.time() - STALE_TMP_SECONDS
+    with contextlib.suppress(OSError):
+        for entry in os.listdir(folder_fd):
+            if entry.startswith(prefix) and entry.endswith(".tmp"):
+                with contextlib.suppress(OSError):
+                    if os.lstat(entry, dir_fd=folder_fd).st_mtime < cutoff:
+                        os.unlink(entry, dir_fd=folder_fd)
+    tmp = prefix + secrets.token_hex(8) + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder_fd)
+    except OSError as exc:
+        raise OSError(exc.errno, exc.strerror, path) from None
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            # A replaced file keeps its mode; a new one stays private (0600).
+            with contextlib.suppress(OSError):
+                os.fchmod(handle.fileno(), stat.S_IMODE(os.stat(name, dir_fd=folder_fd).st_mode))
+            os.fsync(handle.fileno())
+        os.replace(tmp, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp, dir_fd=folder_fd)
+        raise
+    WROTE.add(folder_fd)
+    with contextlib.suppress(OSError):
+        os.fsync(folder_fd)
+
+
 def write_json(path, data):
     text = json.dumps(data, indent=2, ensure_ascii=False)
     try:
@@ -1387,48 +1570,139 @@ def lock_seconds():
     return LOCK_SECONDS
 
 
-@contextlib.contextmanager
-def packet_lock(packet, *, required=False, poll=0.05, turn_deadline=None):
-    """One tier command per packet at a time; waits up to LOCK_SECONDS. With
-    no file locks here, it warns and runs unlocked."""
-    fd = None
+# The errors of a lock request that say that the file system has no file
+# locks. They only choose what the refusal says and how to get out of it: no
+# error of a lock request lets a command go on without the lock. An error
+# that has other causes as well (no locks left to give, a kind of object or
+# of descriptor the request does not take, an I/O error, a stale handle) is
+# a request that failed, and is reported as that.
+NO_FILE_LOCKS = tuple(getattr(errno, name) for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS") if hasattr(errno, name))
+NO_LOCKS_WAY_OUT = ("a tier command that decides on a packet or writes its records needs the packet's lock; commands "
+                    "that only read or report still work. Keep the project on a disk that has file locks")
+
+
+class LockNotHeld(TierError):
+    """The packet's lock was not obtained. kind says why, and the four are
+    never taken for one another: "none" (the file system says that it has no
+    file locks, or this Python has no flock), "open" (the packet folder
+    cannot be opened), "failed" (the lock request failed with any other
+    error) and "busy" (another command held the lock for the whole wait).
+    Whatever the kind, the command that asked does not have the lock."""
+
+    def __init__(self, kind, message):
+        """Keeps the kind beside the message."""
+        super().__init__(message)
+        self.kind = kind
+
+
+def take_lock(packet, *, poll=0.05, turn_deadline=None, wait=None):
+    """Opens the packet folder and takes its exclusive lock, waiting up to
+    LOCK_SECONDS for another command (wait: that many seconds instead; 0 is
+    one try). Returns the open descriptor, which holds the lock until it is
+    closed. Raises LockNotHeld otherwise, and TurnExpired when turn_deadline
+    passes while the lock is busy."""
     try:
         import fcntl
-    except ImportError:
-        if required:
-            raise TierError("orchestration requires packet locking")
-        fcntl = None
-        warn("file locks are not available here; running without a lock")
-    if fcntl is not None:
-        try:
-            fd = os.open(packet, os.O_RDONLY)
-        except OSError as exc:
-            if required:
-                raise TierError(f"cannot lock {display(packet)}") from exc
-            warn(f"cannot lock {display(packet)} ({exc.strerror}); running without a lock")
+    except ImportError as exc:
+        raise LockNotHeld("none", f"this Python has no file locks; {NO_LOCKS_WAY_OUT}") from exc
     try:
-        if fd is not None:
+        fd = os.open(packet, os.O_RDONLY)
+    except OSError as exc:
+        raise LockNotHeld("open", f"cannot lock {display(packet)}: {exc.strerror or exc}") from exc
+    try:
+        if wait is None:
             wait = lock_seconds()
-            deadline = time.monotonic() + wait
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError as exc:
-                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-                        if required:
-                            raise TierError("cannot obtain an exclusive packet lock") from exc
-                        warn(f"this file system has no file locks ({exc.strerror}); running without a lock")
-                        break
-                    if turn_deadline is not None and turn_clock() >= turn_deadline:
-                        raise TurnExpired("turns folder stayed locked")
-                    if time.monotonic() >= deadline:
-                        raise TierError(f"another tier command still holds {display(packet)} after {wait:g} s; try again")
-                    time.sleep(poll)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except OSError as exc:
+                if exc.errno in NO_FILE_LOCKS:
+                    raise LockNotHeld("none", f"cannot lock {display(packet)}: this file system has no file locks "
+                                              f"({exc.strerror}); {NO_LOCKS_WAY_OUT}") from exc
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise LockNotHeld("failed", f"cannot lock {display(packet)}: the lock request failed "
+                                                f"({exc.strerror or exc})") from exc
+                if turn_deadline is not None and turn_clock() >= turn_deadline:
+                    raise TurnExpired("turns folder stayed locked")
+                if time.monotonic() >= deadline:
+                    raise LockNotHeld("busy", f"another tier command still holds {display(packet)} after {wait:g} s; "
+                                              "try again")
+                time.sleep(poll)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def packet_lock(packet, *, poll=0.05, turn_deadline=None, wait=None, records=True):
+    """One tier command per packet at a time, for every command that decides
+    on the packet's records or writes them. Without the lock the command
+    decides nothing and writes nothing, whatever kept the lock away: a
+    folder that cannot be opened, a lock request that fails, a lock that
+    stays busy or a file system without file locks. Each is a TierError that
+    says which one it was. While the lock is held the command reaches the
+    packet's files through the folder it locked (see held_in), and it stops
+    when another folder sits at the packet's path: right after the lock is
+    taken, before each write, and when it leaves the lock to answer. The
+    commands of a coordinator and the turn queue get the same refusals.
+    wait: see take_lock. records false: the folder is no packet folder (the
+    turn queue), and only its lock is taken."""
+    fd = take_lock(packet, poll=poll, turn_deadline=turn_deadline, wait=wait)
+    key = os.path.abspath(packet)
+    try:
+        if records:
+            HELD[key] = fd
+            still_there(packet, fd)
         yield fd
+        if records:
+            still_there(packet, fd)
     finally:
-        if fd is not None:
-            os.close(fd)
+        if records:
+            HELD.pop(key, None)
+        WROTE.discard(fd)
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def note_lock(packet):
+    """The packet's lock for a command that only adds a note to the record (a
+    suggestion, the coding start). Yields None while the lock is held, and
+    else the reason it is not: the caller then leaves its note out and says
+    so. A note is never written without the lock, whatever kept the lock
+    away: it replaces the whole record, and would take with it what a command
+    that moved the packet meanwhile wrote there. A packet folder that was
+    replaced before the lock was taken counts as a lock that is not held."""
+    try:
+        fd = take_lock(packet)
+    except LockNotHeld as exc:
+        yield str(exc)
+        return
+    key = os.path.abspath(packet)
+    HELD[key] = fd
+    try:
+        try:
+            still_there(packet, fd)
+        except FolderReplaced as exc:
+            yield str(exc)
+            return
+        yield None
+    finally:
+        HELD.pop(key, None)
+        WROTE.discard(fd)
+        os.close(fd)
+
+
+def not_recorded(command, why, what):
+    """Says on standard error that a command which prints its answer left a
+    note (what) out of the packet's record: one line that starts with
+    "tier <command>: not recorded (", the same for every such command, so
+    that a program which needs the note on record can look for it. The
+    command still exits 0: what it printed is calculated and stands. Nothing
+    writes the note later on its own."""
+    print(f"tier {command}: not recorded ({why}). The result of this command is calculated and stands; {what} is "
+          "not saved, and the packet's record is as it was", file=sys.stderr)
 
 
 def packet_paths(task):
@@ -1489,13 +1763,17 @@ def history_entry(event, tier, printed_by, recorded_by=None, answer=None, reason
 
 def seat_host(task, seat):
     """The host of a seat's occupant in the packet's seats.json, else in
-    docs/agent-configs/seats.json; None when unknown."""
+    docs/agent-configs/seats.json; None when no roster is there or the one
+    that is there names none. A roster that is there and could not be read
+    is an error (ReadFailed): who owns a phase is not written from a guess."""
     try:
         packet = read_json(os.path.join(TASKS_DIR, task, "seats.json"), missing=None)
         if packet is not None:
             host = packet["seats"][seat]["host"]
         else:
             host = read_json(SEATS_PATH)["seats"][seat]["occupant"]["host"]
+    except ReadFailed:
+        raise
     except (TierError, KeyError, TypeError):
         return None
     return host if isinstance(host, str) and host else None
@@ -1522,9 +1800,14 @@ def seats_line(*argv):
     """One line from agent-seats.sh next to this file (the packet's seats), or
     None: no script, no seats.json or a failure (both warned, never fatal)."""
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-seats.sh")
-    if not os.path.isfile(script):
-        return None  # the infra preset has no seats
-    if not os.path.isfile(SEATS_PATH):
+    try:
+        if entry_kind(script) != "file":
+            return None  # the infra preset has no seats
+        roster = entry_kind(SEATS_PATH) == "file"
+    except TierError as exc:
+        warn(f"the packet's seats are not shown ({exc})")
+        return None
+    if not roster:
         warn("docs/agent-configs/seats.json is missing, so the packet keeps no seats of its own; "
              "run scripts/agent-seats.sh init")
         return None
@@ -1544,9 +1827,17 @@ def seats_line(*argv):
     return done.stdout.strip() or None
 
 
-def minimal_state(task, tier, base_commit):
-    """The handoff schema's initial state, with base_commit = start_commit."""
-    owner, occupant = spec_owner(task)
+def minimal_state(task, tier, base_commit, closing=False):
+    """The handoff schema's initial state, with base_commit = start_commit.
+    closing: the state is made only to be closed. No seat acts on a closed
+    packet, so a roster that cannot be read does not stop the close: the
+    state then names the user, who closes the packet."""
+    try:
+        owner, occupant = spec_owner(task)
+    except ReadFailed:
+        if not closing:
+            raise
+        owner, occupant = "user", None
     state = {
         "protocol_version": "claude-codex-collaboration/v1", "task_id": task,
         "status": "open", "phase": "analysis", "seat": "@spec", "owner": owner,
@@ -1564,20 +1855,15 @@ def minimal_state(task, tier, base_commit):
     return state
 
 
-def state_for_set(state_path, task, tier, start_commit):
-    """Writes the minimal state when there is none. Otherwise fills a null
-    base_commit with start_commit (a state without the key stays as it is),
-    and refreshes requested_action while phase is analysis and the text is
-    still a kit one."""
-    if not os.path.lexists(state_path):
-        write_json(state_path, minimal_state(task, tier, start_commit))
-        return
-    try:
-        state = read_json(state_path)
-    except TierError as exc:
-        warn(f"{exc}; its requested_action is not refreshed")
-        return
-    if not isinstance(state, dict):
+def state_for_set(state_path, task, tier, start_commit, state, fresh=None):
+    """Writes the minimal state when the packet has none (state: the
+    document tier set read before it wrote the record; None when there is no
+    file; fresh: that minimal state, when the caller worked it out before it
+    wrote). Otherwise fills a null base_commit with start_commit (a state
+    without the key stays as it is), and refreshes requested_action while
+    phase is analysis and the text is still a kit one."""
+    if state is None:
+        write_json(state_path, fresh or minimal_state(task, tier, start_commit))
         return
     changed = False
     if "base_commit" in state and not state["base_commit"]:
@@ -1644,7 +1930,8 @@ COMMENT = re.compile(r"<!--.*?-->")
 # key: value, also as a list item (- * +) or with a bold key (**key:** or **key**:).
 KEY_LINE = re.compile(r"[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?([A-Za-z][A-Za-z0-9_-]*)(?:\*\*|__)?[ \t]*:"
                       r"(?:\*\*|__)?[ \t]*(.*?)[ \t]*")
-# The verdict word a value starts with; a note may follow ("no (2 blockers)").
+# The verdict word a value starts with. A note may follow a veto ("no (2
+# blockers)"); an approval is the word alone (clear_approval).
 REVIEW_WORD = re.compile(r"(pass|changes_required|blocked|yes|no)(?![a-z0-9])")
 HUMAN = re.compile(r"human(?![a-z0-9])")
 # A pr: value that names a pull request: a link anywhere in it, or a number
@@ -1654,40 +1941,107 @@ PR_NUMBER = re.compile(r"\[?(?:pr[ \t]*)?(?:[\w.-]+/[\w.-]+)?#?[1-9][0-9]*(?![0-
 CROSS_REVIEW_FILES = ("audit-review.md", "claude-review.md")
 
 
-def attempts(path, part=None):
-    """The attempt sections of a review file, oldest first, each a list of
-    (key, value) pairs with the keys in lower case; None when the file is
-    missing. audit-review.md and claude-review.md have `## Cross-review
+# One attempt's fingerprint, as a tier advance entry keeps it in reviews_seen.
+PRINT = re.compile(r"[0-9a-f]{64}")
+# The phase in which each seat writes its review.
+REVIEW_PHASE = {"@gate": "technical_review", "@verify": "verification", "@audit": "cross_review"}
+# The review files the running command has read: path -> lines, None for a
+# missing file, or the error of a read that failed. main() opens the scope, so
+# one command reads each review file once and all it decides rests on that one
+# read, a failed one included. Without a scope (the module imported by a
+# test) every call reads the file.
+_review_reads = None
+
+
+def review_lines(path, fresh=False):
+    """The lines of a review file, or None when it is missing; a link whose
+    target is gone is not missing, it is a file that cannot be read. Within
+    one command the first read is kept and given again; a read that failed is
+    kept as well and fails again for every later caller, so no second try
+    gives the same command another answer. fresh: read the file now and
+    leave what is kept alone (the second read of a move, which records what
+    the file holds once state.json has the phase)."""
+    key = os.path.abspath(path)
+    keeps = _review_reads is not None and not fresh
+    if keeps and key in _review_reads:
+        found = _review_reads[key]
+    else:
+        try:
+            with open_text(path, encoding="utf-8-sig", errors="replace") as handle:
+                found = handle.read().splitlines()
+        except (FileNotFoundError, NotADirectoryError):
+            try:
+                found = (None if entry_kind(path, follow=False) is None else
+                         TierError(f"cannot read {display(path)}: it is a link that leads nowhere"))
+            except TierError as exc:
+                found = exc
+        except OSError as exc:
+            found = TierError(f"cannot read {display(path)}: {exc.strerror or exc}")
+        if keeps:
+            _review_reads[key] = found
+    if isinstance(found, TierError):
+        raise found
+    return found
+
+
+class Attempt:
+    """One attempt section of a review file."""
+
+    def __init__(self, heading):
+        """An attempt that starts at its heading line; the lines after it
+        are added as the review file is read."""
+        self.pairs = []        # (key, value) of its key lines, the keys in lower case
+        self.at = []           # the line number of each pair, counted from 1
+        self.text = [heading]  # every line of the section, its heading first
+
+    def fingerprint(self):
+        """What tells this attempt from every other one: SHA-256 of its
+        lines, each without the white space at its end, without the blank
+        lines after the last one. The file's name is not part of it, so a
+        copy in the seat's other file is the same attempt."""
+        lines = [line.rstrip() for line in self.text]
+        while lines and not lines[-1]:
+            lines.pop()
+        return hashlib.sha256("\n".join(lines).encode("utf-8", "replace")).hexdigest()
+
+
+def attempt_sections(path, part=None, fresh=False):
+    """The attempt sections of a review file, oldest first; None when the
+    file is missing. audit-review.md and claude-review.md have `## Cross-review
     attempt <n>` sections, the others `### Attempt <n>`. A section ends at the
     next attempt or at a heading of its level or higher. part: only attempts
-    under the `## <part>` heading (any case). Code fences and HTML comments
-    are skipped."""
+    under the `## <part>` heading (any case). Key lines in code fences and
+    HTML comments are skipped; the text of a section keeps every line.
+    fresh: see review_lines."""
     header = CROSS_ATTEMPT_HEADER if os.path.basename(path) in CROSS_REVIEW_FILES else ATTEMPT_HEADER
-    in_part = part is None
-    try:
-        with open(path, encoding="utf-8-sig", errors="replace") as handle:
-            lines = handle.read().splitlines()
-    except (FileNotFoundError, NotADirectoryError):
+    lines = review_lines(path, fresh)
+    if lines is None:
         return None
-    except OSError as exc:
-        raise TierError(f"cannot read {display(path)}: {exc.strerror or exc}")
+    in_part = part is None
     sections, level, inside, fence, comment = [], 0, False, None, False
-    for line in lines:
+    for number, raw in enumerate(lines, 1):
+        line = raw
         if fence is not None:
             # A fence ends with the same character, at least as long, and nothing after it.
             mark = FENCE.fullmatch(line)
             if mark and mark.group(1)[0] == fence[0] and len(mark.group(1)) >= len(fence) and not mark.group(2).strip():
                 fence = None
+            if inside:
+                sections[-1].text.append(raw)
             continue
         if comment:
             end = line.find("-->")
             if end < 0:
+                if inside:
+                    sections[-1].text.append(raw)
                 continue
             line, comment = line[end + 3:], False
         else:
             mark = FENCE.fullmatch(line)
             if mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
                 fence = mark.group(1)
+                if inside:
+                    sections[-1].text.append(raw)
                 continue
         line = COMMENT.sub("", line)
         if "<!--" in line:
@@ -1697,14 +2051,17 @@ def attempts(path, part=None):
             if part is not None and len(heading.group(1)) <= 2:
                 in_part = " ".join(line.strip().lstrip("#").split()).lower() == part
             if in_part and header.fullmatch(line):
-                sections.append([])
+                sections.append(Attempt(raw))
                 level, inside = len(heading.group(1)), True
-            elif len(heading.group(1)) <= level:
+                continue
+            if len(heading.group(1)) <= level:
                 inside = False
-            continue
-        pair = KEY_LINE.fullmatch(line) if inside else None
-        if pair:
-            sections[-1].append((pair.group(1).lower(), pair.group(2)))
+        if inside:
+            sections[-1].text.append(raw)
+            pair = None if heading else KEY_LINE.fullmatch(line)
+            if pair:
+                sections[-1].pairs.append((pair.group(1).lower(), pair.group(2)))
+                sections[-1].at.append(number)
     return sections
 
 
@@ -1727,51 +2084,388 @@ def verify_human_ok(pairs, push=False):
                             for name, value in pairs if name == "pr")
 
 
-def file_review_state(path, part, seat, push=False, newest=False):
-    """absent, pending, negative or passed for one review file (spec rule 3).
-    absent: no file, or no attempt in it. The latest attempt with a verdict
-    for the seat's key decides: negative, or passed when it is also the
-    newest attempt; anything else is pending. A value that is not a verdict
-    word (a note in the findings, a template line) is ignored. newest: only
-    the newest attempt counts, so an attempt left without a verdict is
-    pending whatever an older one said (the review a turn just wrote)."""
+def clear_approval(values, passing):
+    """True when the decision lines of an attempt are one line that holds the
+    approving word alone. Case, spaces and emphasis marks around the word (*
+    and backticks, in pairs) do not matter; a note on the line, or a second
+    decision line, does."""
+    if len(values) != 1:
+        return False
+    value = values[0].strip(" \t")
+    return (value.strip("`* \t").lower() in passing
+            and value.count("*") % 2 == 0 and value.count("`") % 2 == 0)
+
+
+def attempts_state(sections, seat, push=False, newest=False):
+    """(state, decision lines) for the attempts of one review file: absent,
+    pending, negative, unclear or passed. absent: no file, or no attempt in
+    it. The latest attempt with a verdict for the seat's key decides:
+    negative, or an approval when it is also the newest attempt; anything
+    else is pending. A value that is not a verdict word (a note in the
+    findings, a template line) is no verdict. An approval is passed when it
+    is one decision line with the word alone, else unclear; the numbers of
+    its decision lines are then returned for the refusal. A veto may carry a
+    note. newest: only the newest attempt counts, so an attempt left without
+    a verdict is pending whatever an older one said (the review a turn just
+    wrote)."""
     _, key, negative, passing, _ = REVIEWS[seat]
-    sections = attempts(path, part)
     if not sections:
-        return "absent"
-    pairs = next((found for found in reversed(sections)
-                  if any(name == key and review_word(value) for name, value in found)), None)
-    if pairs is None or (newest and pairs is not sections[-1]):
-        return "pending"
-    words = [word for word in (review_word(value) for name, value in pairs if name == key) if word]
+        return "absent", []
+    last = sections[-1]
+    found = next((attempt for attempt in reversed(sections)
+                  if any(name == key and review_word(value) for name, value in attempt.pairs)), None)
+    if found is None or (newest and found is not last):
+        return "pending", []
+    values = [value for name, value in found.pairs if name == key]
+    words = [word for word in map(review_word, values) if word]
     if any(word in negative for word in words):
-        return "negative"
-    # A pass counts only from the very last attempt: a newer attempt with no
-    # verdict yet (a re-review under way) makes it pending.
-    if (pairs is sections[-1] and all(word in passing for word in words)
-            and (seat != "@verify" or verify_human_ok(pairs, push))):
-        return "passed"
-    return "pending"
+        return "negative", []
+    # An approval counts only from the very last attempt: a newer attempt
+    # with no verdict yet (a re-review under way) makes it pending.
+    if not (found is last and all(word in passing for word in words)
+            and (seat != "@verify" or verify_human_ok(found.pairs, push))):
+        return "pending", []
+    if clear_approval(values, passing):
+        return "passed", []
+    return "unclear", [number for (name, _), number in zip(found.pairs, found.at) if name == key]
 
 
-def review_state(packet, seat, push=False):
-    """absent, pending, negative or passed for one review (spec rule 3): the
-    seat's own file once it has an attempt, else its older file
-    (LEGACY_REVIEWS). A pending own file keeps the older file's negative for
-    lowering, and never borrows its pass."""
-    own = file_review_state(os.path.join(packet, REVIEWS[seat][0]), None, seat, push)
+def file_review_state(path, part, seat, push=False, newest=False):
+    """The state of one review file for a seat (see attempts_state)."""
+    return attempts_state(attempt_sections(path, part), seat, push, newest)[0]
+
+
+def is_print(item):
+    """True for a well-formed fingerprint of an attempt."""
+    return isinstance(item, str) and PRINT.fullmatch(item) is not None
+
+
+def seen_by(entry, seat):
+    """The fingerprints a move recorded for the seat, or None when it holds
+    no usable record: no reviews_seen at all (kit 2026.12.23.2 made the
+    move), or a value that is not a list of fingerprints only."""
+    held = entry.get("reviews_seen")
+    items = held.get(seat) if isinstance(held, dict) else None
+    return items if isinstance(items, list) and all(is_print(item) for item in items) else None
+
+
+def add_seen(entry, seat, prints):
+    """Adds fingerprints to what a tier advance entry holds for the seat. A
+    record is only added to: what an earlier try of the move recorded stays,
+    and only items that are no fingerprints are dropped."""
+    held, kept = entry.get("reviews_seen"), {}
+    if isinstance(held, dict):
+        for name, items in held.items():
+            if name in REVIEWS and isinstance(items, list):
+                kept[name] = [item for item in items if is_print(item)]
+    merged = kept.setdefault(seat, [])
+    for item in prints:
+        if item not in merged:
+            merged.append(item)
+    entry["reviews_seen"] = kept
+
+
+def known_phase(value):
+    """The phase a state document names when it is one the kit writes: a
+    phase of the large path (every tier's path is part of it) or closed.
+    Anything else is None: no text, an empty or blank text, another word,
+    other letter case. Such a state does not say where the packet is, so it
+    cannot tell whether a move that was cut off took place. Every reader of
+    the history goes through this one reading."""
+    return value if isinstance(value, str) and (value in PATHS["large"] or value == "closed") else None
+
+
+class Trail:
+    """The moves of a packet as every reader of a review sees them. A command
+    builds it once, from the record and the state it loaded; no reader loads
+    them a second time. A tier advance entry took place when it carries no
+    "applied": false. One that carries the mark took place all the same when
+    it is the last entry and state.json is at its target, or when the entry
+    says so itself ("reached": true, which a command writes before it takes
+    the packet out of that phase, or on a move in doubt, see below). Such a
+    move is not complete: the record of what the review files held is
+    missing, so the review of that phase does not count through it.
+    unfinished is the last entry when it is such a move and state.json is at
+    its target: the one the next command that may write finishes. A move
+    that is kept by "reached" while the packet is in another phase is never
+    finished: what the review files hold now says nothing about the time the
+    packet was there, and an attempt written afterwards would count as a
+    review of a phase the packet is not in. Its review counts again after a
+    new move into that phase.
+
+    unread: the error that kept state.json from being read, or the one that
+    says that it is missing or names no phase the kit writes (see
+    known_phase). Whether a last entry that carries the mark took place is
+    then not known, so no review can be said to count: wait() raises that
+    error. doubted is that entry. A command that takes the packet on from
+    there writes "reached": true on it first: a later entry must not turn
+    the open question into "never took place" and bring back a review the
+    move made due."""
+
+    def __init__(self, history, phase, unread=None):
+        """Sorts the record's moves into those that took place, the one that
+        is unfinished and the one in doubt (see the class text)."""
+        self.history = history
+        self.phase = known_phase(phase)
+        entries = [entry for entry in history if isinstance(entry, dict) and entry.get("event") == "advance"]
+        last = entries[-1] if entries else None
+
+        def at_target(entry):
+            """True when state.json holds the phase this move went to."""
+            return self.phase is not None and entry.get("to") == self.phase
+
+        def took_place(entry):
+            """True when the packet made this move (see the class text)."""
+            if entry.get("applied") is not False or entry.get("reached") is True:
+                return True
+            return entry is last and at_target(entry)
+
+        marked = last is not None and last.get("applied") is False
+        self.unfinished = last if marked and at_target(last) else None
+        self.unknown = unread if marked and not took_place(last) else None
+        self.doubted = last if self.unknown is not None else None
+        self.moves = [entry for entry in entries if took_place(entry)]
+
+    def due_since(self, seat, moves=None):
+        """The index of the last move back that made the seat's review due,
+        or None. A move back goes to an earlier phase, or starts from what is
+        no phase (a repair); it makes due every review whose phase is its
+        target or comes after it. moves: another list than the packet's own
+        (the moves with one more that is about to be made)."""
+        order = PATHS["large"]
+        mine, found = order.index(REVIEW_PHASE[seat]), None
+        for index, entry in enumerate(self.moves if moves is None else moves):
+            origin, target = entry.get("from"), entry.get("to")
+            if not isinstance(target, str) or target not in order:
+                continue
+            back = not isinstance(origin, str) or origin not in order or order.index(target) < order.index(origin)
+            if back and order.index(target) <= mine:
+                found = index
+        return found
+
+    def known(self, seat):
+        """Every well-formed fingerprint that any tier advance entry holds
+        for the seat, item by item: also beside a bad item in the same list,
+        and also in the entry of a move that never took place."""
+        found = set()
+        for entry in self.history:
+            held = entry.get("reviews_seen") if isinstance(entry, dict) and entry.get("event") == "advance" else None
+            items = held.get(seat) if isinstance(held, dict) else None
+            if isinstance(items, list):
+                found.update(item for item in items if is_print(item))
+        return found
+
+    def wait(self, seat, deciding):
+        """Why a review that reads passed or unclear does not count, or None
+        when it counts. deciding: the fingerprint of the attempt that decides
+        it. The answer is (reason, move). away and by_hand: no tier advance
+        brought the packet into the review's phase since the move back (the
+        move given); by_hand when state.json holds that phase all the same.
+        unfinished, left, closed, unrecorded and recorded speak of the move
+        that did bring it there: it is not finished; it was cut off and
+        state.json does not show the packet in that phase now, so no command
+        finishes it (closed: the packet was closed over it); it holds no
+        usable record; or its record or another one already holds the
+        attempt. A move that was cut off and is not finished, with state.json
+        in the review's phase all the same, reads by_hand. A trail whose
+        phase could not be read (unknown) gives no answer: it raises."""
+        if self.unknown is not None:
+            raise self.unknown
+        since = self.due_since(seat)
+        if since is None:
+            return None
+        phase = REVIEW_PHASE[seat]
+        entered = next((entry for entry in reversed(self.moves[since:]) if entry.get("to") == phase), None)
+        if entered is None:
+            return ("by_hand" if self.phase == phase else "away"), self.moves[since]
+        if entered.get("applied") is False:
+            if entered is self.unfinished:
+                return "unfinished", entered
+            # Kept as one that took place and finished by no command (see the
+            # class text). In the phase all the same: the state was put
+            # there another way.
+            if self.phase == phase:
+                return "by_hand", self.moves[since]
+            return ("closed" if self.phase == "closed" else "left"), entered
+        if seen_by(entered, seat) is None:
+            return "unrecorded", entered
+        if deciding in self.known(seat):
+            return "recorded", entered
+        return None
+
+
+def state_trail(record, state, state_path):
+    """The trail for a command that holds the packet's state document.
+    state: None when state.json does not exist. A state that is missing, or
+    that names no phase the kit writes (see known_phase), cannot tell
+    whether a move that was cut off took place, so the phase stays unknown,
+    as with a state that cannot be read (see Trail)."""
+    if state is None:
+        return Trail(record["history"], None, unread=TierError(
+            f"{display(state_path)} is missing, so whether the packet's last move took place is not known; "
+            "restore it, or let tier advance write a new one"))
+    phase = state.get("phase") if isinstance(state, dict) else None
+    if known_phase(phase) is None:
+        said = f" (it says {shown(phase)[:40]!r})" if isinstance(phase, str) else ""
+        return Trail(record["history"], None, unread=TierError(
+            f"{display(state_path)} names no phase the kit writes{said}, so whether the packet's last move took "
+            "place is not known; restore its phase"))
+    return Trail(record["history"], phase)
+
+
+def record_trail(record, state_path):
+    """The trail for a command that holds the packet's record and reads its
+    state for nothing else: state.json is read here, once. A state that
+    cannot be read, is missing, or names no phase the kit writes leaves the
+    phase unknown (see Trail)."""
+    try:
+        state = read_json(state_path, missing=None)
+    except TierError as exc:
+        return Trail(record["history"], None, unread=exc)
+    return state_trail(record, state, state_path)
+
+
+class Review:
+    """One seat's review as the running command read it."""
+
+    def __init__(self, seat, state="absent"):
+        """A seat's review in the given state, before anything is known
+        about its attempts."""
+        self.seat = seat
+        self.state = state              # absent, pending, negative, unclear, outdated or passed
+        self.source = REVIEWS[seat][0]  # the file that decides, as a refusal names it
+        self.lines = []                 # unclear: the numbers of the decision lines
+        self.why = None                 # outdated: (reason, move), see Trail.wait
+        self.deciding = None            # the fingerprint of the newest attempt of the file that decides
+
+
+def older_attempts(packet, seat, fresh=False):
+    """The attempts in the seat's part of its older review file."""
     name, part = LEGACY_REVIEWS[seat]
-    older = file_review_state(os.path.join(packet, name), part, seat, push)
-    if own == "absent":
-        return older
-    if own == "pending" and older == "negative":
-        return "negative"
-    return own
+    return attempt_sections(os.path.join(packet, name), part, fresh) or []
+
+
+def seat_attempts(packet, seat, fresh=False):
+    """(older, own): the attempts in the seat's part of its older file and in
+    its own file. The older file is read first. The seat's own file decides
+    once it has an attempt, so it is the later read: a state that no moment
+    held (an approval in the older file beside a veto that was already in the
+    seat's own file) cannot be put together from the two reads."""
+    older = older_attempts(packet, seat, fresh)
+    own = attempt_sections(os.path.join(packet, REVIEWS[seat][0]), None, fresh) or []
+    return older, own
+
+
+def review_prints(packet, seat, fresh=False):
+    """The fingerprint of every attempt of the seat's review, the older
+    file's first: what a move into the review's phase records."""
+    older, own = seat_attempts(packet, seat, fresh)
+    return [attempt.fingerprint() for attempt in older + own]
+
+
+def read_review(packet, seat, push=False):
+    """One seat's review as its two files read, whatever the packet's moves:
+    absent, pending, negative, unclear or passed. The seat's own file decides
+    once it has an attempt, else its older file (LEGACY_REVIEWS). A pending
+    own file keeps the older file's negative for lowering, and never borrows
+    its approval; an own file that reads unclear does not bring the older
+    veto back."""
+    older, own = seat_attempts(packet, seat)
+    review = Review(seat)
+    if own:
+        review.state, review.lines = attempts_state(own, seat, push)
+        if review.state == "pending" and attempts_state(older, seat, push)[0] == "negative":
+            review.state = "negative"
+    else:
+        review.state, review.lines = attempts_state(older, seat, push)
+        if older:
+            name, part = LEGACY_REVIEWS[seat]
+            review.source = name + (f" ({part})" if part else "")
+    if own or older:
+        review.deciding = (own or older)[-1].fingerprint()
+    return review
+
+
+def seat_review(packet, seat, trail, push=False):
+    """One seat's review for a packet: the one reader every gate uses. A
+    review that reads passed or unclear (read_review) is outdated when the
+    packet's moves say that it does not count (Trail.wait): a veto, a review
+    without a verdict and a missing one stay what they are. trail: the
+    packet's moves, from the record and the state the command loaded. A
+    reader never loads them itself: a second read could fail, or differ, and
+    give the same command another answer."""
+    review = read_review(packet, seat, push)
+    if review.state in ("passed", "unclear"):
+        review.why = trail.wait(seat, review.deciding)
+        if review.why:
+            review.state, review.lines = "outdated", []
+    return review
+
+
+def review_state(packet, seat, trail, push=False):
+    """absent, pending, negative, unclear, outdated or passed for one review
+    (see seat_review). Only passed opens a gate."""
+    return seat_review(packet, seat, trail, push).state
+
+
+def review_reason(review, task):
+    """The sentences of a refusal that say why an unclear or outdated review
+    is not passed and who does what next; "" for the other states, whose
+    word says it. No review text is quoted: a model wrote it, and it is not
+    echoed into another seat's terminal."""
+    seat, phase = review.seat, REVIEW_PHASE[review.seat]
+    if review.state == "unclear":
+        _, key, _, passing, _ = REVIEWS[seat]
+        numbers = [str(number) for number in review.lines]
+        found = (f"the verdict line of its newest attempt (line {numbers[0]}) is not the word alone"
+                 if len(numbers) == 1 else
+                 f"its newest attempt has {len(numbers)} verdict lines (lines {joined_seats(numbers)})")
+        return (f'{found}. An approval is one line, "{key}: {passing[0]}"; notes go on other lines. '
+                "The reviewer adds a new attempt written that way.")
+    if review.state != "outdated" or not review.why:
+        return ""
+    reason, move = review.why
+    at = move.get("at")
+    when = f" on {at[:10]}" if isinstance(at, str) and len(at) >= 10 else ""
+    if reason in ("away", "by_hand"):
+        went = f"the packet went back to {move.get('to')}{when} and "
+        if reason == "away":
+            return (f"{went}has not been in {phase} since. Move it there with tier advance; the reviewer then "
+                    "adds an attempt.")
+        back = "analysis" if phase == "technical_review" else "implementation"
+        return (f"{went}no tier advance has brought it to {phase} since (its phase was changed another way). "
+                f"Go back with --to {back} and forward again; the reviewer then adds an attempt.")
+    if reason == "recorded":
+        return (f"its newest attempt is one the kit already had on record when the move back to {phase}{when} "
+                "was finished. The reviewer adds a new numbered attempt after reviewing the change.")
+    brought = f"the move that brought the packet back to {phase}{when} "
+    if reason == "left":
+        return (f"{brought}was cut off before its record was complete, and state.json does not show the packet in "
+                f"{phase} now. Move it there with tier advance; the reviewer then adds an attempt.")
+    if reason == "closed":
+        return (f"{brought}was cut off before its record was complete, and the packet was closed over it, so the "
+                "review does not count.")
+    if reason == "unrecorded":
+        return (f"{brought}holds no record of the review (kit 2026.12.23.2 made it, or the record is damaged). "
+                f"Send the packet to resolution and back to {phase} with the user's reason; the reviewer then "
+                "adds an attempt.")
+    return (f"{brought}is not finished. Finish it with tier advance --task {task} --to {phase}; the reviewer "
+            "then adds an attempt.")
+
+
+def waiting(review, task, move):
+    """The start of a refusal, which tests and users know by its first
+    words: "<file> has no passing latest attempt (<state>), so <move> waits",
+    with the reason in between for a state that needs one."""
+    head = f"{review.source} has no passing latest attempt ({review.state})"
+    why = review_reason(review, task)
+    return f"{head}: {why} So {move} waits" if why else f"{head}, so {move} waits"
 
 
 def negative_reviews(packet):
-    """The seats whose latest review attempt is negative."""
-    return [seat for seat in REVIEWS if review_state(packet, seat) == "negative"]
+    """The seats whose latest review attempt is negative. A veto is a veto
+    whatever the packet's moves, so the review files alone are read."""
+    return [seat for seat in REVIEWS if read_review(packet, seat).state == "negative"]
 
 
 def joined_seats(seats):
@@ -1794,24 +2488,118 @@ def review_override(packet, action, reason):
     return negative, f"{action} although the latest {names} {review} negative (reason: {one_line(reason)})"
 
 
-def missing_reviews(packet, tier, push=False):
-    """The reviews tier needs after a raise whose latest attempt does not pass.
-    A file that cannot be read does not pass."""
-    missing = []
+def open_reviews(packet, tier, trail, push=False):
+    """The reviews the tier needs that are not passed, in the order of the
+    path, each as the command read it. A review file that cannot be read
+    does not pass, and neither does a review whose packet moves cannot be
+    told (a state.json that cannot be read)."""
+    found = []
     for seat in RAISE_NEEDS[tier]:
         try:
-            passed = review_state(packet, seat, push) == "passed"
+            review = seat_review(packet, seat, trail, push)
         except TierError as exc:
             warn(f"{exc}; it counts as not passed")
-            passed = False
-        if not passed:
-            missing.append(seat)
-    return missing
+            review = Review(seat, "unreadable")
+        if review.state != "passed":
+            found.append(review)
+    return found
 
 
-def stored_request(task):
-    """The facts of the task's last suggestion as a classify request, or None."""
-    record = load_tier(packet_paths(task)[1], task)
+def missing_reviews(packet, tier, trail, push=False):
+    """The seats of the reviews the tier needs that are not passed."""
+    return [review.seat for review in open_reviews(packet, tier, trail, push)]
+
+
+def build_gate(packet, state, trail):
+    """What stands in the way of a start of @build of a large packet, or
+    None. It is one fixed word, so that no review text reaches another seat:
+    state (state.json records that the spec is not sufficient), phase
+    (state.json names no phase, so whether the packet's last move took place
+    is not known), unreadable (a gate review file cannot be read), or the
+    state of the gate review when it is not passed. Every start of that seat
+    the kit makes asks this one condition, with the trail of the record and
+    the state it loaded."""
+    decision = state.get("spec_sufficiency", {}) if isinstance(state, dict) else None
+    if not isinstance(decision, dict) or decision.get("sufficient_for_coding_model") == "no":
+        return "state"
+    if trail.unknown is not None:
+        return "phase"
+    try:
+        verdict = review_state(packet, "@gate", trail)
+    except TierError:
+        return "unreadable"
+    return None if verdict == "passed" else verdict
+
+
+def finish_move(task, record, phase):
+    """Finishes the packet's last move when it was cut off after state.json
+    got its phase: adds what the review files of that phase hold now to the
+    move's record (when the review is due), clears the mark and writes the
+    record. Every attempt written until now so counts as written before the
+    move. Returns what to say, or None when no move was unfinished. A review
+    file that cannot be read (TierError) or a record that cannot be written
+    (OSError) leaves the move as it was."""
+    packet, tier_path, _ = packet_paths(task)
+    trail = Trail(record["history"], phase)
+    entry = trail.unfinished
+    if entry is None:
+        return None
+    # The move's own target, which state.json holds (see Trail).
+    target = entry.get("to")
+    seat = PHASE_REVIEW.get(target)
+    due = seat is not None and trail.due_since(seat) is not None
+    if due:
+        add_seen(entry, seat, review_prints(packet, seat))
+    marks = {name: entry.pop(name) for name in ("applied", "reached") if name in entry}
+    try:
+        write_json(tier_path, record)
+    except (OSError, TierError):
+        entry.update(marks)
+        raise
+    said = f"finished the move into {target} that the history recorded at {entry.get('at')} (its last write was missing)"
+    if due:
+        said += (f"; every {seat} attempt written until now counts as written before the move, so the review "
+                 "needs a new attempt")
+    return said
+
+
+def turn_review(packet, seat, run, trail):
+    """The review a coordinated turn left behind, as its run records it. The
+    file the packet's own check decides on is read: the seat's own file once
+    it has an attempt, else the seat's part of its older file. absent: no
+    attempt there. stale: the turn added none, by the counts the run took
+    when it started (a run that kit 2026.12.23.2 started has no count for
+    the older file, and only the seat's own file is read for it). Else the
+    state of the newest attempt, the one this turn added, and outdated when
+    the packet's moves say that it does not count."""
+    try:
+        older, unread = older_attempts(packet, seat), None
+    except TierError as exc:
+        older, unread = [], exc
+    own = attempt_sections(os.path.join(packet, REVIEWS[seat][0])) or []
+    if own:
+        # The seat wrote its own file: an older file that cannot be read
+        # does not change the result of its run. The packet check reads both.
+        sections, before = own, run["prior_attempts"]
+    elif unread:
+        raise unread
+    elif older and type(run.get("prior_older")) is int:
+        sections, before = older, run["prior_older"]
+    else:
+        return "absent"
+    if len(sections) <= before:
+        return "stale"
+    state = attempts_state(sections, seat, newest=True)[0]
+    if state in ("passed", "unclear") and trail.wait(seat, sections[-1].fingerprint()):
+        return "outdated"
+    return state
+
+
+def stored_request(task, record=_MISSING):
+    """The facts of the task's last suggestion as a classify request, or
+    None. record: the task's record, when the caller holds it."""
+    if record is _MISSING:
+        record = load_tier(packet_paths(task)[1], task)
     inputs = (record or {}).get("suggestion_inputs")
     if not isinstance(inputs, dict):
         return None
@@ -1826,12 +2614,17 @@ def stored_request(task):
 
 
 def op_suggest(args):
+    """Suggest a tier from the facts given and, with --task, note it in the
+    task's record. The suggestion is printed first; the note is written under
+    the packet's lock and left out when the lock is not obtained. The
+    command then still exits 0 and says so in the line of not_recorded."""
     request = {"files": [{"path": path} for path in args.paths], "lines": args.lines}
     request.update({flag: getattr(args, flag) for flag in FLAG_REASONS})
-    reused = None
+    reused, without_facts = None, False
     if args.task is not None and not args.paths and args.lines is None and not any(request[f] for f in FLAG_REASONS):
         # A call with no facts (a checkpoint that forgot them) keeps the
         # facts already known instead of wiping them.
+        without_facts = True
         reused = stored_request(args.task)
         request = reused or request
     result = classify(request, load_rules(args.policy, args.tech_stack))
@@ -1846,12 +2639,22 @@ def op_suggest(args):
     packet, tier_path, _ = packet_paths(args.task)
     try:
         os.makedirs(packet, exist_ok=True)
-        with packet_lock(packet):
+        with note_lock(packet) as unheld:
+            if unheld:
+                # The suggestion above stands; only its note is left out.
+                not_recorded("suggest", unheld, "the suggestion")
+                return
             record = load_tier(tier_path, args.task)
+            if without_facts and stored_request(args.task, record) != reused:
+                # The facts on record, or that there were none, were read
+                # before the lock. Another suggestion was recorded since: its
+                # facts stay, and neither older facts nor none replace them.
+                not_recorded("suggest", "another suggestion was recorded meanwhile; run it again", "the suggestion")
+                return
             if record is None:
                 record = new_record(args.task, *repo_state())
             elif record["status"] == "closed":
-                print(f"tier suggest: not recorded (task {args.task} is closed)", file=sys.stderr)
+                not_recorded("suggest", f"task {args.task} is closed", "the suggestion")
                 return
             record["suggested"] = result["tier"]
             record["suggestion_inputs"] = {
@@ -1861,10 +2664,12 @@ def op_suggest(args):
             }
             record["history"].append(history_entry("suggest", result["tier"], args.by))
             write_json(tier_path, record)
+    except FolderReplaced as exc:
+        not_recorded("suggest", exc, "the suggestion")
     except OSError as exc:
         if exc.errno not in READ_ONLY:
             raise
-        print("tier suggest: not recorded (packet is read-only)", file=sys.stderr)
+        not_recorded("suggest", "packet is read-only", "the suggestion")
 
 
 # A prompt is never persisted. Each host gets a separate turn marker, including
@@ -1889,10 +2694,12 @@ def coordinator():
 
 
 def local_path(*parts):
+    """Join parts below the project root. A part that is a link is refused, and
+    so is a part that cannot be looked up."""
     here = ROOT
     for part in parts:
         here = os.path.join(here, part)
-        if os.path.islink(here):
+        if entry_kind(here, follow=False) == "link":
             raise TierError("refusing linked workflow path " + display(here))
     return here
 
@@ -2075,7 +2882,7 @@ class TurnTicket:
                     if current:
                         # Never wait on exit. The next hook can reap us too.
                         with contextlib.suppress(OSError, TierError):
-                            with packet_lock(self.folder, required=True, turn_deadline=0) as directory:
+                            with packet_lock(self.folder, turn_deadline=0, records=False) as directory:
                                 self.retire(directory)
         raise TurnExpired("turn queue kept rotating")
 
@@ -2122,7 +2929,8 @@ class TurnTicket:
         """Check eligibility under the same lock as the state change.
         The deadline that lets others skip us also fences us out on wakeup."""
         while True:
-            with packet_lock(self.folder, required=True, turn_deadline=self.expires, poll=TURN_POLL) as directory:
+            with packet_lock(self.folder, turn_deadline=self.expires, poll=TURN_POLL,
+                             records=False) as directory:
                 if turn_clock() >= self.expires:
                     raise TurnExpired("turn ticket expired")
                 if self.first(directory):
@@ -2151,7 +2959,7 @@ class TurnTicket:
             if self.event == "PreToolUse":
                 if not expired:
                     with contextlib.suppress(OSError, TierError):
-                        with packet_lock(self.folder, required=True, turn_deadline=0) as directory:
+                        with packet_lock(self.folder, turn_deadline=0, records=False) as directory:
                             heal_queues(directory)
                 yield False  # the original read-only check needs no lock
                 return
@@ -2162,7 +2970,7 @@ class TurnTicket:
             if self.event in ("Interrupt", "SessionEnd"):
                 budget = 2_400_000_000 if self.key.startswith(b"codex-") else 4_400_000_000
                 deadline = self.started + budget
-            with packet_lock(self.folder, required=True, turn_deadline=deadline) as directory:
+            with packet_lock(self.folder, turn_deadline=deadline, records=False) as directory:
                 heal_queues(directory)
                 yield False
 
@@ -2174,13 +2982,20 @@ def check_tool(key):
 
 
 def context_event(args, payload, event):
+    """Handle one host hook event of a session. Events of one turn are put in
+    order first; then a tool call is checked, a prompt is recorded, or the
+    turn is ended."""
     key = session_key(args.host, payload.get("session_id"))
     path = turn_path(key)
     folder = os.path.dirname(path)
     if event not in ("PreToolUse", "UserPromptSubmit", "Stop", "StopFailure", "Interrupt", "SessionEnd", "SessionStart"):
         raise TierError("unknown context event")
     if event == "PreToolUse":
-        if not os.path.exists(folder):
+        try:
+            there = entry_kind(folder) is not None
+        except TierError:
+            there = False  # as with no folder: the turn marker alone decides, and reading it still refuses
+        if not there:
             return check_tool(key)
     else:
         os.makedirs(folder, exist_ok=True)
@@ -2604,27 +3419,33 @@ def ensure_idle(runs):
 
 
 def mode_packet(task):
+    """The packet folder of a task, for the commands of a coordinated packet.
+    Refuses a linked workflow path, a review file that is not a regular file,
+    and a task that has no packet folder yet."""
     packet = local_path(".agents", "tasks", task)
     for name in ("state.json", "tier.json", "seats.json", "orchestration.json", "codex-exec"):
         local_path(".agents", "tasks", task, name)
     for name, *_ in (*REVIEWS.values(), *LEGACY_REVIEWS.values()):
         path = local_path(".agents", "tasks", task, name)
-        if os.path.exists(path) and not os.path.isfile(path):
+        if entry_kind(path) not in (None, "file"):
             raise TierError("expected a regular review file")
-    if not os.path.isdir(packet):
+    if entry_kind(packet) != "dir":
         raise TierError("run tier set first")
     return packet
 
 
 def op_mode(args):
+    """Choose how an open medium or large packet with seats is run: standalone,
+    or coordinated by the conversation that asks. A worker cannot choose, and
+    a packet with a running worker is not switched."""
     packet = mode_packet(args.task)
     _, path, state_path = packet_paths(args.task)
-    with packet_lock(packet, required=True):
+    with packet_lock(packet):
         record = load_tier(path, args.task)
         state = read_json(state_path)
         if (not record or record["status"] != "open" or record["declared"] not in ("medium", "large")
                 or not isinstance(state, dict) or state.get("status") not in ("open", "awaiting_user")
-                or state.get("task_id") != args.task or not os.path.isfile(SEATS_PATH)):
+                or state.get("task_id") != args.task or entry_kind(SEATS_PATH) != "file"):
             raise TierError("modes require an open medium or large packet with seats")
         ensure_idle(read_runs(packet))
         if os.environ.get("CODEX_HARNESS_SESSION") == "1" or os.environ.get("AGENT_ORCH_PARENT"):
@@ -2665,6 +3486,27 @@ def ledger_for(task):
             yield ledger
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise TierError(f"resource accounting: {exc}") from exc
+
+
+def ledger_line(task):
+    """The line of the resource ledger in a report. The ledger is read under
+    the file lock of its own folder, which is not the packet's lock. On a
+    file system that says that it has no file locks there, the line says
+    that the figures are not available: no figure is given, least of all a
+    zero, and no ledger is made or written. Everything else stays an error:
+    a lock request that fails for another reason, a ledger that cannot be
+    read and one that is damaged. The commands that write the ledger do not
+    come through here and keep needing its lock."""
+    try:
+        with ledger_for(task) as ledger:
+            return ledger.summary()
+    except OSError as exc:
+        if exc.errno not in NO_FILE_LOCKS:
+            raise
+        return (f"Budget {task}: not available. The resource ledger is read under the file lock of "
+                f"{display(os.path.join(ROOT, '.agents', 'state'))}, and this file system has no file locks there "
+                f"({exc.strerror}). Its figures are unknown, not zero; the rest of this report stands. Keep the "
+                "project on a disk that has file locks to get them")
 
 
 def op_resources(args):
@@ -2730,11 +3572,17 @@ def run_line(run):
 
 
 def op_report(args):
+    """Print what is recorded for a coordinated packet: tier, mode, phase, each
+    Codex run, the reported tokens, and how each review reads, with the reason
+    when one does not count. It grants nothing."""
     packet = mode_packet(args.task)
     record = load_tier(os.path.join(packet, "tier.json"), args.task)
     if not record:
         raise TierError("missing packet tier")
-    state = read_json(os.path.join(packet, "state.json"))
+    state_path = os.path.join(packet, "state.json")
+    state = read_json(state_path)
+    if not isinstance(state, dict):
+        raise TierError(f"{display(state_path)} is not a JSON object")
     runs = read_runs(packet)
     print(f"{args.task} tier={record['declared']} mode={record.get('mode', 'standalone')} "
           f"phase={state.get('phase')} status={state.get('status')} Codex calls={len(runs)}")
@@ -2744,13 +3592,23 @@ def op_report(args):
     tokens = sum(u["input_tokens"] + u["output_tokens"] for u in usages)
     print(f"Codex reported_tokens={tokens if usages else 'unknown'} coverage={len(usages)}/{len(runs)}. "
           "Cached tokens are part of input. Coordinator usage is separate.")
-    with ledger_for(args.task) as ledger:
-        print(ledger.summary())
-    print("Recorded reviews (may predate a run): " + ", ".join(f"{s} {review_state(packet, s)}" for s in REVIEWS))
+    print(ledger_line(args.task))
+    trail = state_trail(record, state, state_path)
+    reviews = [seat_review(packet, seat, trail) for seat in REVIEWS]
+    print("Recorded reviews (may predate a run): " + ", ".join(f"{r.seat} {r.state}" for r in reviews))
+    for review in reviews:
+        why = review_reason(review, args.task)
+        if why:
+            print(f"{review.source} ({review.state}): {why}")
     print("Summarize new runs, reused evidence and blockers separately. Exit 0 is not a review verdict.")
 
 
 def reserve_turn(args, packet, record, state, runs):
+    """Reserve one run of a seat for the coordinating conversation and return
+    it. Checked first: mode and scope, that seat, host, phase and tier match
+    the open packet, the packet's roster, a move that was cut off (finished
+    here), the gate review for @build of a large packet, and that the seat
+    has not already used its attempt for this revision round."""
     key = coordinator()
     turn = turn_state(key)
     if (record.get("mode") != "orchestrator" or record.get("coordinator") != key
@@ -2770,11 +3628,19 @@ def reserve_turn(args, packet, record, state, runs):
     if not isinstance(occ, dict) or (occ.get("host"), occ.get("model"), occ.get("effort")) != (
             "codex", args.model, args.effort):
         raise TierError("the launch does not match the packet's Codex assignment")
-    if record["declared"] == "large" and seat == "build":
-        decision = state.get("spec_sufficiency", {})
-        if (not isinstance(decision, dict) or decision.get("sufficient_for_coding_model") == "no"
-                or review_state(packet, "@gate") != "passed"):
-            raise TierError("large builds need the latest consistent @gate approval")
+    # A move that was cut off is finished before the seat starts, so that
+    # the attempt the seat is about to write counts.
+    try:
+        finished = finish_move(args.task, record, state.get("phase"))
+    except FolderReplaced:
+        raise
+    except TierError as exc:
+        raise TierError(f"{exc}; the move into {state.get('phase')} is not finished until it can be read")
+    if finished:
+        warn(finished)
+    if (record["declared"] == "large" and seat == "build"
+            and build_gate(packet, state, state_trail(record, state, packet_paths(args.task)[2])) is not None):
+        raise TierError("large builds need the latest consistent @gate approval")
     revision = state.get("revision_rounds", 0)
     if type(revision) is not int or revision < 0:
         raise TierError("invalid revision round")
@@ -2782,14 +3648,21 @@ def reserve_turn(args, packet, record, state, runs):
     previous = next((r for r in reversed(runs) if r["seat"] == seat), None)
     if previous and (previous["revision"] >= revision or previous["status"] != "complete"):
         if not previous.get("retry_approved"):
-            raise TierError("already attempted. Read tier report. A retry requires a user decision")
+            raise TierError("already attempted. Read tier report. A retry requires a user decision: "
+                            f"scripts/agent-guard.sh tier retry --task {args.task} --run {previous['id']} "
+                            "--reason TEXT (from the conversation that started that run)")
         previous.pop("retry_approved")
     run = dict(id=secrets.token_hex(12), seat=seat, status="running", pid=args.pid,
                revision=revision, started=now(), start_time=time.time(), model=args.model, effort=args.effort,
                generation=turn.get("generation", ""), coordinator=key)
     if "@" + seat in REVIEWS:
-        path = os.path.join(packet, REVIEWS["@" + seat][0])
-        run["prior_attempts"] = len(attempts(path) or [])
+        # How many attempts each of the seat's two files holds now: the end
+        # of the turn tells from them whether the turn added one. An older
+        # file that cannot be read gets no count, and the end of the turn
+        # then looks at the seat's own file only.
+        with contextlib.suppress(TierError):
+            run["prior_older"] = len(older_attempts(packet, "@" + seat))
+        run["prior_attempts"] = len(attempt_sections(os.path.join(packet, REVIEWS["@" + seat][0])) or [])
     with ledger_for(args.task) as ledger:
         ledger.charge("dispatches", retry=bool(previous and (
             previous["revision"] >= revision or previous["status"] != "complete")))
@@ -2798,9 +3671,12 @@ def reserve_turn(args, packet, record, state, runs):
 
 
 def op_turn(args):
+    """The commands around one coordinated seat run: start it, end it with its
+    result and hand-off, mark it interrupted, or record the user's one retry.
+    Each runs under the packet's lock."""
     packet = mode_packet(args.task)
     _, path, state_path = packet_paths(args.task)
-    with packet_lock(packet, required=True):
+    with packet_lock(packet):
         record = load_tier(path, args.task)
         runs = read_runs(packet)
         if args.command == "turn-interrupt":
@@ -2847,7 +3723,10 @@ def op_turn(args):
                 if run["status"] != "running" or run["pid"] != args.pid:
                     raise TierError("run already ended or launcher changed")
                 answer = local_path(".agents", "tasks", args.task, "codex-exec", run["id"] + ".md")
-                present = os.path.isfile(answer) and os.path.getsize(answer) > 0
+                try:
+                    present = entry_kind(answer) == "file" and entry_size(answer) > 0
+                except TierError:
+                    present = False  # an answer that cannot be looked up is no answer: the run ends blocked
                 turn = turn_state(run["coordinator"])
                 run["context"] = ("paused" if turn.get("paused") else
                                   "changed" if run["generation"] != turn.get("generation", "") else "unchanged")
@@ -2855,13 +3734,9 @@ def op_turn(args):
                       and (run["seat"] != "build" or args.verification == "pass"))
                 tag = "@" + run["seat"]
                 if tag in REVIEWS:
-                    review_path = os.path.join(packet, REVIEWS[tag][0])
                     try:
-                        count = len(attempts(review_path) or [])
-                        run["review"] = ("absent" if not count else
-                                         "stale" if count <= run["prior_attempts"] else
-                                         # The attempt this turn added must hold the verdict.
-                                         file_review_state(review_path, None, tag, newest=True))
+                        # The attempt this turn added must hold the verdict, and must count.
+                        run["review"] = turn_review(packet, tag, run, record_trail(record, state_path))
                     except TierError:
                         run["review"] = "unreadable"
                     ok = ok and run["review"] in ("passed", "negative")
@@ -2898,7 +3773,8 @@ def op_turn(args):
                 output += "\nHandoff not applied: the request kept with the run is damaged. Run tier advance."
             else:
                 try:
-                    _, _, _, lines, notes = advance_packet(args.task, *wanted[:4], runs, host=wanted[4])
+                    _, _, _, lines, notes = advance_packet(args.task, *wanted[:4], runs, host=wanted[4],
+                                                           own=True)
                     output += "\n" + "\n".join(lines)
                     for note in notes:
                         warn(note)
@@ -2910,6 +3786,8 @@ def op_turn(args):
 
 
 def op_set(args):
+    """Declare or change a task's tier. The first set starts the task: it makes
+    the tier record and, when the packet has none, its state file."""
     task, tier = args.task, args.tier
     branch, head = repo_state()
     base = check_base(args.base, branch) if args.base is not None else None
@@ -2919,6 +3797,12 @@ def op_set(args):
         record = load_tier(tier_path, task)
         if record is not None and record["status"] == "closed":
             raise TierError(f"task {task} is closed; use a new task id for new work")
+        # Read before anything is written: a state file that is there and
+        # cannot be read, or is no JSON object, refuses the set. It is never
+        # written anew, and the record is not changed beside it.
+        state = read_json(state_path, missing=None)
+        if state is not None and not isinstance(state, dict):
+            raise TierError(f"{display(state_path)} is not a JSON object; fix it, then set the tier again")
         if record is None:
             record = new_record(task, branch, head)
         first = record["declared"] is None
@@ -2983,8 +3867,8 @@ def op_set(args):
                 ensure_idle(read_runs(mode_packet(task)))
             record.pop("coordinator", None)
             record.pop("scope_id", None)
-            record["mode"] = ("pending" if tier != "small" and os.path.isfile(os.path.join(ROOT, "scripts", "agent-seats.sh"))
-                              else "standalone")
+            record["mode"] = ("pending" if tier != "small"
+                              and entry_kind(os.path.join(ROOT, "scripts", "agent-seats.sh")) == "file" else "standalone")
         record["declared"] = tier
         event = "checkpoint" if args.answer is not None else "set"
         entry = history_entry(event, tier, args.by, args.recorded_by, args.answer, args.reason,
@@ -2992,9 +3876,23 @@ def op_set(args):
         if repair:
             entry["moved_from"] = moved
         record["history"].append(entry)
+        # The first state is worked out before anything is written: a roster
+        # that cannot be read stops the set here, with no record made.
+        fresh = minimal_state(task, tier, record["start_commit"]) if state is None and not repair else None
+        if fresh is not None:
+            # The new state starts at analysis. A last move that was cut off
+            # would then read as one that never took place, and a review it
+            # made due would count again. The record keeps that the move may
+            # have taken place, as tier advance does before it writes a new
+            # state.
+            doubted = state_trail(record, None, state_path).doubted
+            if doubted is not None and doubted.get("reached") is not True:
+                doubted["reached"] = True
+                notes.append(f"the move the history recorded at {doubted.get('at')} may have taken place (state.json "
+                             "was missing); it is kept as one that did, so the reviews it made due stay due")
         write_json(tier_path, record)
         if not repair:
-            state_for_set(state_path, task, tier, record["start_commit"])
+            state_for_set(state_path, task, tier, record["start_commit"], state, fresh)
         write_text(ACTIVE_PATH, task + "\n")
     for note in notes:  # only once the set is written
         warn(note)
@@ -3027,11 +3925,12 @@ def one_line(text):
     return " ".join(text.split())
 
 
-def tier_outcome(record, result, packet):
+def tier_outcome(record, result, needed):
     """(over, missing) for the PR line, as pre-final judges them: the measure
     above the allowed tier (the declared one, or the suggestion a reason
     covers), and the reviews a raise after coding still needs. A stale
-    result has neither."""
+    result has neither. needed: the seats whose review the declared tier
+    needs and that are not passed, as the command read them once."""
     declared = record["declared"]
     if declared not in TIERS or result["status"] != "open":
         return False, []
@@ -3039,7 +3938,7 @@ def tier_outcome(record, result, packet):
     allowed = covers if covers and record.get("reason") and TIERS.index(declared) < TIERS.index(covers) else declared
     started = record.get("coding_started_tier")
     raised = started in TIERS and TIERS.index(declared) > TIERS.index(started)
-    return TIERS.index(result["tier"]) > TIERS.index(allowed), missing_reviews(packet, declared) if raised else []
+    return TIERS.index(result["tier"]) > TIERS.index(allowed), list(needed) if raised else []
 
 
 def override_note(record, packet):
@@ -3057,7 +3956,7 @@ def override_note(record, packet):
         if seat not in REVIEWS:
             continue
         try:
-            negative = review_state(packet, seat) == "negative"
+            negative = read_review(packet, seat).state == "negative"
         except TierError:
             negative = True  # a review file that cannot be read does not clear the note
         if negative:
@@ -3075,6 +3974,10 @@ def override_note(record, packet):
 
 
 def op_show(args):
+    """Show a task's tier record beside what the working tree measures;
+    with --pr-line, as one line for a pull request. The first run after code
+    changed notes the coding start in the record, under the packet's lock or
+    not at all."""
     task = args.task
     if task is None:
         task = read_active()
@@ -3089,7 +3992,7 @@ def op_show(args):
     found = result = None
     try:
         found = collect(record, *repo_state())
-        note_coding_start(record, found)
+        note_coding_start(record, found, "show")
         result, problem = judge(found, load_rules(args.policy, args.tech_stack)), None
     except TierError as exc:
         problem = str(exc)
@@ -3110,17 +4013,19 @@ def op_show(args):
             line += f" · {measured_size(result)}" + (f" ({', '.join(notes)})" if notes else "")
         else:
             line += f" · measured: n/a ({problem})"
+        # One read of the reviews the tier needs serves both parts of the line.
+        packet, _, state_path = packet_paths(task)
+        needed = missing_reviews(packet, declared, record_trail(record, state_path)) if declared in TIERS else []
         if result:
-            over, missing = tier_outcome(record, result, packet_paths(task)[0])
+            over, missing = tier_outcome(record, result, needed)
             if over:
                 line += f" · measured {result['tier']}, above the tier"
             if missing:
                 line += f" · {joined_seats(missing)} review{'s' if len(missing) > 1 else ''} still needed"
         else:
             missing = []
-        packet = packet_paths(task)[0]
         if record["status"] == "open" and declared in TIERS:
-            pending = [name for name in missing_reviews(packet, declared) if name not in missing]
+            pending = [name for name in needed if name not in missing]
             if pending:
                 line += f" · {joined_seats(pending)} review{'s' if len(pending) > 1 else ''} not passed yet"
         else:
@@ -3173,17 +4078,25 @@ def has_code(found):
     return any(not path.lower().endswith(DOC_SUFFIXES) for item in found["files"] for path in item_paths(item))
 
 
-def note_coding_start(record, found):
+def note_coding_start(record, found, command):
     """The first time an open task has a change that is not docs only (see
     has_code), records the declared tier as coding_started_tier, with the
-    time. Never changed later. A read-only packet skips it. Returns the
-    coding_started_tier now on record."""
+    time. Never changed later. A command that owes this note and cannot
+    write it says so in the line of not_recorded (command: its name there)
+    and goes on with its result: when it does not get the packet's lock,
+    and when the packet is read-only. Nothing is said when no note is owed.
+    Nothing notes the start later on its own; a later measure or show that
+    can write records the tier declared then, with the time of that run.
+    Returns the coding_started_tier now on record."""
     if record["coding_started_tier"] is not None or found["status"] != "open" or not has_code(found):
         return record["coding_started_tier"]
     task = record["task_id"]
     packet, tier_path, _ = packet_paths(task)
     try:
-        with packet_lock(packet):
+        with note_lock(packet) as unheld:
+            if unheld:
+                not_recorded(command, unheld, f"the coding start of task {task}")
+                return None
             record = load_tier(tier_path, task)
             if (record is None or record["status"] != "open" or record["declared"] is None
                     or record["coding_started_tier"] is not None):
@@ -3192,16 +4105,35 @@ def note_coding_start(record, found):
             record["coding_started_at"] = now()
             write_json(tier_path, record)
             return record["coding_started_tier"]
+    except FolderReplaced as exc:
+        not_recorded(command, exc, f"the coding start of task {task}")
     except OSError as exc:
         if exc.errno not in READ_ONLY:
             raise
+        not_recorded(command, "packet is read-only", f"the coding start of task {task}")
     return None
 
 
+def close_refusal(reviews, tier, task):
+    """The refusal of a close before the tier's reviews pass: every seat that
+    is not passed, in the order of the path, with its state; why the first
+    one is not passed, when its state needs a sentence; and the phase of the
+    first one, since a pass that starts there renews the later reviews too."""
+    many, first = len(reviews) > 1, reviews[0]
+    why = review_reason(first, task)
+    return (f"{joined_seats([review.seat for review in reviews])} review{'s have' if many else ' has'} no passing "
+            f"latest attempt ({tier} tier): " + ", ".join(f"{review.seat} {review.state}" for review in reviews)
+            + (f". {first.source}: {why}" if why else ".")
+            + f" Run {'them' if many else 'it'} first, {'starting ' if many else ''}in {REVIEW_PHASE[first.seat]}, "
+            "or close anyway with --reason TEXT (the user's words)")
+
+
 def op_close(args):
+    """Close a task. A medium or large packet closes on the reviews its tier
+    asks for, or on the user's reason, which the history keeps."""
     task = args.task
     packet, tier_path, state_path = packet_paths(task)
-    if not os.path.isdir(packet):
+    if entry_kind(packet) != "dir":
         raise TierError(f"task {task} has no tier record; nothing to close")
     with packet_lock(packet):
         record = load_tier(tier_path, task)
@@ -3235,18 +4167,44 @@ def op_close(args):
             state = read_json(state_path, missing=None)
         except TierError as exc:
             raise TierError(f"{exc}; fix it, then close again")
-        if state is None:
-            state = minimal_state(task, record["declared"] or "large", record["start_commit"])
+        absent = state is None
+        if absent:
+            state = minimal_state(task, record["declared"] or "large", record["start_commit"], closing=True)
         if not isinstance(state, dict):
             raise TierError(f"{display(state_path)} is not a JSON object; fix it, then close again")
+        # A move that was cut off is finished before the close decides. When
+        # a review file cannot be read the move stays unfinished and its
+        # review does not count. A state that is missing names no phase.
+        phase = None if absent else state.get("phase")
+        left = None
+        try:
+            finished = finish_move(task, record, phase)
+            if finished:
+                warn(finished)
+        except FolderReplaced:
+            raise
+        except TierError as exc:
+            left = Trail(record["history"], phase).unfinished
+            warn(f"{exc}; the move into {left.get('to')} is not finished, so its review does not count")
         # A close before the tier's reviews pass is the user's call: it needs
         # their words, and the record keeps the seats it went past.
-        pending = missing_reviews(packet, record["declared"]) if record["declared"] in TIERS else []
+        trail = state_trail(record, None if absent else state, state_path)
+        waiting_for = open_reviews(packet, record["declared"], trail) if record["declared"] in TIERS else []
+        pending = [review.seat for review in waiting_for]
         if pending and args.reason is None:
-            many = len(pending) > 1
-            raise TierError(f"{joined_seats(pending)} review{'s have' if many else ' has'} no passing latest attempt "
-                            f"({record['declared']} tier). Run {'them' if many else 'it'} first, or close anyway with "
-                            "--reason TEXT (the user's words)")
+            raise TierError(close_refusal(waiting_for, record["declared"], task))
+        if left is None:
+            left = trail.doubted  # a move that may have taken place: the state is missing or names no phase
+        if left is not None and left.get("reached") is not True:
+            # The close takes the packet out of the phase of a move that is
+            # still unfinished, or of one that may have taken place, and
+            # state.json will no longer show that the packet was there. The
+            # record keeps it, and gets it before state.json changes: the
+            # move stays one that took place, and its review one that does
+            # not count, for a second try of this close and for every report
+            # after it.
+            left["reached"] = True
+            write_json(tier_path, record)
         at = now()
         # The state contract: closed goes with phase closed and closed_by user;
         # a seat tag, when present, follows the phase (closed -> @owner).
@@ -3335,7 +4293,7 @@ def next_line(task, target, mode):
 def roster_gap(task, seat):
     """The packet roster, when it exists and names no host for the seat."""
     path = os.path.join(TASKS_DIR, task, "seats.json")
-    if not os.path.lexists(path):
+    if entry_kind(path, follow=False) is None:
         return None
     try:
         host = read_json(path)["seats"][seat]["host"]
@@ -3344,14 +4302,19 @@ def roster_gap(task, seat):
     return None if isinstance(host, str) and host else path
 
 
-def recorded_rounds(history):
-    """Returns to implementation the history shows since the user last let
-    the packet leave resolution. A move state.json never got is not one."""
+def recorded_rounds(moves):
+    """Returns to implementation among the given moves since the user last
+    decided that the packet leaves resolution: a move out of resolution that
+    carries their reason. Each such move gives the rounds again once, however
+    often the request for it was repeated or finished after it was cut off:
+    it is one entry of the history. moves: the moves that took place, as
+    every reader of the history sees them (see Trail). A move state.json
+    never got is not among them; one that was cut off and is kept as one
+    that took place is."""
     count = 0
-    for entry in history:
-        if not isinstance(entry, dict) or entry.get("event") != "advance" or entry.get("applied") is False:
-            continue
-        if entry.get("from") == "resolution":
+    for entry in moves:
+        reason = entry.get("reason")
+        if entry.get("from") == "resolution" and isinstance(reason, str) and reason.strip():
             count = 0
         elif entry.get("to") == "implementation" and entry.get("from") in ("verification", "cross_review"):
             count += 1
@@ -3374,11 +4337,14 @@ def own_turn(run, task):
             and env.get("AGENT_ORCH_GENERATION", "") == run["generation"])
 
 
-def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None):
+def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None, own=False):
     """Checks one move under the packet lock and, unless dry, writes what
     follows from it: phase, seat, owner, status, revision_rounds,
     requested_action. Returns (the phase state.json held, the target, who
-    moved it, the lines to print, the notes to warn about)."""
+    moved it, the lines to print, the notes to warn about). Unless dry, a
+    move that was cut off after state.json got its phase is finished first.
+    own: the request comes from inside a seat's own coordinated turn, where
+    a reason opens no review toward another seat's phase."""
     packet, tier_path, state_path = packet_paths(task)
     notes, counted = [], False
     record = load_tier(tier_path, task)
@@ -3387,16 +4353,19 @@ def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None):
     if record["status"] == "closed":
         raise TierError(f"task {task} is closed; use a new task id for new work")
     tier = record["declared"]
-    if not os.path.lexists(state_path):
+    # One read says whether a state is there and what it holds. A missing one
+    # is remembered as missing: this command writes the first state only
+    # while none is there.
+    try:
+        state = read_json(state_path, missing=None)
+    except TierError as exc:
+        raise TierError(f"{exc}; fix it, then advance again")
+    absent = state is None
+    if absent:
         state = minimal_state(task, tier, record["start_commit"])
-    else:
-        try:
-            state = read_json(state_path)
-        except TierError as exc:
-            raise TierError(f"{exc}; fix it, then advance again")
-        if not isinstance(state, dict):
-            raise TierError(f"{display(state_path)} is not a JSON object; restore it, or delete it so that "
-                            "the next advance writes a new one at analysis")
+    elif not isinstance(state, dict):
+        raise TierError(f"{display(state_path)} is not a JSON object; restore it, or delete it so that "
+                        "the next advance writes a new one at analysis")
     if state.get("task_id") not in (None, task):
         raise TierError(f"{display(state_path)} belongs to task {shown(str(state.get('task_id')))}, "
                         f"not {task}; fix task_id, then advance again")
@@ -3406,6 +4375,22 @@ def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None):
     if phase == "closed" or state.get("status") == "closed":
         raise TierError(f"task {task} is closed in state.json; use a new task id for new work")
     was = phase
+    history = record["history"]
+    finished = None
+    if not dry:
+        # Before it decides anything: a move that was cut off after
+        # state.json got its phase is finished, and says so at once.
+        try:
+            finished = finish_move(task, record, None if absent else phase)
+        except FolderReplaced:
+            raise
+        except TierError as exc:
+            raise TierError(f"{exc}; the move into {phase} is not finished until it can be read")
+        if finished:
+            warn(finished)
+    # A state that is missing names no phase: the one this command is about
+    # to write says nothing about a move that was cut off before.
+    trail = state_trail(record, None if absent else state, state_path)
     here = path.index(phase) if phase in path else None
     route = " -> ".join(path)
     if target is None:
@@ -3417,6 +4402,8 @@ def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None):
                             "or go back with --to <phase> --reason TEXT")
         target = path[here + 1]
     if target == phase:
+        if finished:
+            return found, target, by, [f"Phase: {phase} (task {task}); the move into it is finished"], notes
         raise TierError(f"task {task} is already in {phase}")
     if target not in path:
         raise TierError(f"{target} is not on the {tier} path ({route})")
@@ -3443,21 +4430,23 @@ def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None):
             raise TierError(f"{display(gap)} names no host for @{PHASE_SEAT[target]}; repair it with "
                             f"scripts/agent-seats.sh use project --task {task} --reason TEXT, then advance again")
     # The history is written before state.json, with "applied": false until
-    # state.json has the move. The last move that still carries the mark
-    # either reached state.json after all (only the mark is cleared), or is
-    # finished below by the same request, or stays as a move that never
-    # took place. Entries without the mark are moves that happened.
-    history = record["history"]
+    # the move is complete. The last move that still carries the mark either
+    # reached state.json (an unfinished move: finished above, or left to the
+    # next command that may write), or is kept as one that took place while
+    # the packet is in another phase (never finished, see Trail), or is
+    # finished below by the same request, or stays as a move that never took
+    # place. Entries without the mark are moves that happened.
     last = next((entry for entry in reversed(history) if entry.get("event") == "advance"), None)
     stalled = None
-    if last is not None and last.get("applied") is False:
-        if phase is not None and last.get("to") == phase:
-            del last["applied"]
-        elif last.get("from") == was:
-            stalled = last
+    if (last is not None and last.get("applied") is False and all(last is not move for move in trail.moves)
+            and last.get("from") == was):
+        stalled = last
+    # A move in doubt is kept below as one that took place, so it counts
+    # here already: as a revision round, and for the review it made due.
+    made = trail.moves + ([trail.doubted] if trail.doubted is not None else [])
     # The count never falls below what the history shows.
     rounds = state.get("revision_rounds", 0)
-    recorded = recorded_rounds(history)
+    recorded = recorded_rounds(made)
     if type(rounds) is not int or rounds < 0:
         notes.append(f"revision_rounds was not a count; the history shows {recorded}")
         rounds = recorded
@@ -3475,21 +4464,52 @@ def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None):
                                 f"a retry (scripts/agent-guard.sh tier retry --task {task} --run {prior['id']} "
                                 "--reason TEXT), or this move with --reason TEXT")
             notes.append(f"moving on although the last @{prior['seat']} run {ended} (reason: {one_line(reason)})")
+    checked = {}
+
+    def read(seat):
+        """The seat's review as this command read it. A file that cannot be
+        read is a state of its own, with the error in it."""
+        if seat not in checked:
+            try:
+                checked[seat] = seat_review(packet, seat, trail)
+            except TierError as exc:
+                checked[seat] = Review(seat, f"unreadable: {exc}")
+        return checked[seat]
+
+    if tier == "large" and target == "implementation":
+        # @build of a large packet starts on a gate review that counts, so a
+        # large packet enters implementation only on one, whatever the kind
+        # of move, and no reason stands in for it.
+        gate = read("@gate")
+        if gate.state != "passed":
+            if phase == "technical_review":
+                way = ("Or go" if review_reason(gate, task) else "Add a new attempt, or go") + " back with --to analysis"
+            elif kind in ("decision", "repair"):
+                way = f"Go there first: tier advance --task {task} --to technical_review --reason TEXT"
+            else:
+                way = (f"Go there through the user: tier advance --task {task} --to resolution --reason TEXT, "
+                       "then --to technical_review --reason TEXT")
+            move = f"{shown(str(found))} -> {target}"
+            raise TierError(f"{waiting(gate, task, move)}: @build of a large packet starts on a @gate review that "
+                            f"counts, and --reason does not replace it. {way}")
     overrode = []
     if kind == "forward" and phase in PHASE_REVIEW:
-        review = PHASE_REVIEW[phase]
-        try:
-            verdict = review_state(packet, review)
-        except TierError as exc:
-            verdict = f"unreadable: {exc}"
-        if verdict != "passed":
+        review = read(PHASE_REVIEW[phase])
+        if review.state != "passed":
+            back = "analysis" if phase == "technical_review" else "implementation"
+            waits = waiting(review, task, f"{phase} -> {target}")
+            if own and target != "resolution":
+                # Inside a seat's own turn no reason opens the way past its
+                # review, so the seat is told the two ways that do exist,
+                # whether it gave a reason or not.
+                lead = ": a reason given inside a seat's own turn does not replace a review." if reason is not None else "."
+                raise TierError(f"{waits}{lead} Go back with --to {back}, or hand the decision to the user with "
+                                "--to resolution --reason TEXT")
             if reason is None:
-                back = "analysis" if phase == "technical_review" else "implementation"
-                raise TierError(f"{REVIEWS[review][0]} has no passing latest attempt ({verdict}), so {phase} -> "
-                                f"{target} waits. Go back with --to {back}, or move on without it with "
-                                "--reason TEXT")
-            overrode = [review]
-            notes.append(f"moving on although the latest {review} review is {verdict} (reason: {one_line(reason)})")
+                raise TierError(f"{waits}. Go back with --to {back}, or move on without it with --reason TEXT")
+            overrode = [review.seat]
+            notes.append(f"moving on although the latest {review.seat} review is {review.state} "
+                         f"(reason: {one_line(reason)})")
     if kind == "return" and target == "implementation" and phase in ("verification", "cross_review"):
         # The seat contracts: only returns to implementation count, and
         # after the second one the user decides on another pass.
@@ -3533,8 +4553,30 @@ def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None):
     extra = f", revision round {rounds} of {MAX_ROUNDS}" if counted else ""
     lines = [f"Phase: {shown(str(found))} -> {target} (task {task}{extra})",
              next_line(task, target, record.get("mode"))]
+    # A move into the phase of a review that is due records what the seat's
+    # two files hold: here, before anything is written, and again once
+    # state.json has the phase. Afterwards only an attempt that no record
+    # holds counts as a new review.
+    # A move in doubt counts here already (made, above): the review it made
+    # due is recorded by this move, and an attempt written after it is a new
+    # review.
+    entering, seen = PHASE_REVIEW.get(target), None
+    if entering and trail.due_since(entering, made + [{"from": was, "to": target}]) is not None:
+        try:
+            seen = review_prints(packet, entering)
+        except TierError as exc:
+            raise TierError(f"{exc}; the move into {target} records that review, so it waits until the file "
+                            "can be read")
     if dry:
         return found, target, by, lines, notes
+    if trail.doubted is not None and trail.doubted.get("reached") is not True:
+        # The state is missing or names no phase, so whether the last recorded move took
+        # place cannot be told. This move would settle that as "never": the
+        # entry would no longer be the last one. The record keeps the
+        # cautious reading instead, and the reviews that move made due stay due.
+        trail.doubted["reached"] = True
+        notes.append(f"the move the history recorded at {trail.doubted.get('at')} may have taken place (state.json "
+                     "was missing or named no phase); it is kept as one that did, so the reviews it made due stay due")
     if finishing:
         entry = stalled
     else:
@@ -3543,16 +4585,26 @@ def advance_packet(task, to, reason, action, by, runs, *, dry=False, host=None):
         if host:
             entry["host"] = host  # where the seat that asked ran
         history.append(entry)
+    if seen is not None:
+        add_seen(entry, entering, seen)
+    if seen is not None or not finishing:
         # The history first: a failed write here changes nothing, and a
         # failed write of state.json after it is finished by the next call.
         write_json(tier_path, record)
     write_json(state_path, state)
-    del entry["applied"]
     try:
+        if seen is not None:
+            add_seen(entry, entering, review_prints(packet, entering, fresh=True))
+        del entry["applied"]
         write_json(tier_path, record)
-    except OSError as exc:
-        notes.append(f"the move is done, but {display(tier_path)} still marks it as not applied "
-                     f"({exc.strerror or exc}); the next tier advance clears the mark")
+    except (OSError, TierError) as exc:
+        # The packet is in the phase and the record is not complete: the
+        # move stays unfinished until a command that may write finishes it.
+        entry["applied"] = False
+        error = (exc.strerror or exc) if isinstance(exc, OSError) else exc
+        notes.append(f"the move is done, but its record in {display(tier_path)} is not finished ({error}). "
+                     f"Finish it: scripts/agent-guard.sh tier advance --task {task} --to {target}."
+                     + (f" Until then a {entering} review does not count." if seen is not None else ""))
     return found, target, by, lines, notes
 
 
@@ -3565,7 +4617,7 @@ def op_advance(args):
     another task) moves nothing."""
     task = args.task
     packet = packet_paths(task)[0]
-    if not os.path.isdir(packet):
+    if entry_kind(packet) != "dir":
         raise TierError(f"task {task} has no tier record; run tier set first")
     with packet_lock(packet):
         runs = read_runs(packet)
@@ -3580,7 +4632,7 @@ def op_advance(args):
                             "started for another task), so it moves nothing: the coordinator or the user moves "
                             "the packet")
         found, target, by, lines, notes = advance_packet(task, args.to, args.reason, args.action, args.by, runs,
-                                                         dry=running is not None)
+                                                         dry=running is not None, own=running is not None)
         if running is not None:
             running["handoff"] = {"at": now(), "from": found if isinstance(found, str) else None, "to": target,
                                   "reason": args.reason, "action": args.action, "by": by, "host": host_name()}
@@ -3591,6 +4643,59 @@ def op_advance(args):
         warn(note)
     for line in lines:
         print(line)
+
+
+def packet_folder(packet):
+    """True when the packet's folder is there, False when nothing is at its
+    path. Something else at the path, or where the task folder or the folder
+    above it belongs (a file, a link that leads nowhere), is a TierError: it
+    says nothing about the packet, and must never read as "there is no
+    packet", which is the one answer that asks for no review."""
+    for folder in (os.path.dirname(TASKS_DIR), TASKS_DIR, packet):
+        kind = entry_kind(folder)
+        if kind is None:
+            return False
+        if kind != "dir":
+            raise TierError(f"{display(folder)} is not a folder, so the packet cannot be looked up")
+    return True
+
+
+def op_build_gate(args):
+    """Read-only, for the seat script: may @build of this packet start? Prints
+    ok, or the one word of build_gate with exit 1. A packet that is not
+    declared large and open is not asked. The record, the state and the
+    review files are read while this command holds the packet's lock, the one
+    every tier command that writes them takes, and through the folder that
+    is locked: the answer is the one of a single moment and of a single
+    folder, never the history from before a move with the phase and the
+    review from after it. It is printed after the lock is left, and only
+    when the folder at the packet's path is still the one that was read. A
+    record or a state file that cannot be read, a lock that is not obtained
+    (the folder cannot be opened, the request fails, the file system has no
+    file locks, another tier command keeps it), a folder that was replaced
+    meanwhile, or something that is no folder where the packet is looked up,
+    ends in an error without a word, which the seat script takes as "could
+    not be checked". With --once (the hint at the start of a session) the
+    lock is tried once: while another command holds it, the word is busy
+    with exit 1, and nothing was read."""
+    packet, tier_path, state_path = packet_paths(args.task)
+    if not packet_folder(packet):
+        print("ok")  # no packet folder: there is no packet to ask about
+        return
+    word = None
+    try:
+        with packet_lock(packet, wait=0 if args.once else None):
+            record = load_tier(tier_path, args.task)
+            if record and record["declared"] == "large" and record["status"] == "open":
+                state = read_json(state_path, missing=None)
+                word = build_gate(packet, {} if state is None else state, state_trail(record, state, state_path))
+    except LockNotHeld as exc:
+        if not args.once or exc.kind != "busy":
+            raise
+        word = "busy"
+    print(word or "ok")
+    if word:
+        sys.exit(1)
 
 
 def parse_time(text):
@@ -3617,7 +4722,11 @@ def since_date(value):
 
 
 def task_records():
-    """Read the two records independently, including packets with legacy names."""
+    """Read the two records independently, including packets with legacy
+    names: (tier records, states, skipped). skipped counts what the figures
+    leave out: a packet that cannot be looked up, a tier record that cannot
+    be read, and an older packet whose state, its only document, cannot be
+    read."""
     tiers, states, skipped = {}, {}, 0
     tree = os.path.realpath(TASKS_DIR)
     root = os.path.realpath(ROOT)
@@ -3629,22 +4738,29 @@ def task_records():
         return tiers, states, skipped
 
     def readable_path(path):
-        return os.path.isfile(path) and os.path.commonpath([tree, os.path.realpath(path)]) == tree
+        """True for a regular file that stays inside the task folder once links are resolved."""
+        return entry_kind(path) == "file" and os.path.commonpath([tree, os.path.realpath(path)]) == tree
 
     for name in names:
         packet, tier_path, state_path = packet_paths(name)
         if name.startswith(".") or name.endswith(".tmp") or name.lower() in RESERVED_IDS:
             continue
-        if os.path.islink(packet) or not os.path.isdir(packet):
+        try:
+            if entry_kind(packet, follow=False) != "dir":
+                continue
+            has_state, has_record = readable_path(state_path), readable_path(tier_path)
+        except TierError:
+            skipped += 1  # a packet that cannot be looked up is counted as skipped, not left out silently
             continue
-        if readable_path(state_path):
+        unread = False
+        if has_state:
             try:
                 state = read_json(state_path)
             except TierError:
-                state = None
+                state, unread = None, True
             if isinstance(state, dict):
                 states[name] = state
-        if readable_path(tier_path):
+        if has_record:
             try:
                 record = load_tier(tier_path, name)
             except TierError:
@@ -3653,6 +4769,8 @@ def task_records():
                 skipped += 1
             else:
                 tiers[name] = record
+        elif unread:
+            skipped += 1  # an older packet: its state is its only document, and it cannot be read
     return tiers, states, skipped
 
 
@@ -3768,7 +4886,10 @@ def packet_stats(states, tiers, first, since):
 
 
 def stats_events(path):
-    if not path or not os.path.isfile(path):
+    """Yield the events of the session event log, one for each well-formed
+    line. A log that is missing or cannot be read yields nothing; it is
+    measured, never decided on."""
+    if not path or loose_kind(path) != "file":
         return
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -4021,7 +5142,9 @@ def op_measure(args):
     if args.committed:
         # The push check names the packets still open on the pushed branches
         # and counts the other ones that are not closed.
-        here, elsewhere, _ = open_packets(pushed_branches(branch))
+        here, elsewhere, skipped = open_packets(pushed_branches(branch))
+        if skipped:
+            warn(f"tier measure: {plural(skipped, 'record')} skipped (not readable) in the list of open packets")
         packets = {"open_related": [{key: item[key] for key in ("task", "tier", "phase", "branch", "last")}
                                     for item in here],
                    "open_other": len(elsewhere)}
@@ -4035,19 +5158,25 @@ def op_measure(args):
             return
     rules = load_rules(args.policy, args.tech_stack)
     found = collect(record, branch, head, committed=args.committed)
-    started = note_coding_start(record, found) if record is not None else None
+    started = note_coding_start(record, found, "measure") if record is not None else None
     result = judge(found, rules)
     record = record or {}
     declared = record.get("declared")
     raised = started in TIERS and declared in TIERS and TIERS.index(declared) > TIERS.index(started)
+    # Every review the declared tier needs and that is not passed. It is
+    # read once, and both lists are taken from that one answer.
+    still_open = task and declared in TIERS and record.get("status") == "open"
+    needed = []
+    if raised or still_open:
+        packet, _, state_path = packet_paths(task)
+        needed = missing_reviews(packet, declared, record_trail(record, state_path), args.committed)
     result.update(declared=declared, suggested=record.get("suggested"), reason=record.get("reason"),
                   reason_covers=reason_covers(record) if record else None,
                   suggested_after_set=suggested_after_set(record) if record else False,
                   coding_started_tier=started, raised_after_coding=raised,
-                  missing_reviews=missing_reviews(packet_paths(task)[0], declared, args.committed) if raised else [],
+                  missing_reviews=needed if raised else [],
                   # Every review the declared tier still needs, raised or not.
-                  pending_reviews=(missing_reviews(packet_paths(task)[0], declared, args.committed)
-                                   if task and declared in TIERS and record.get("status") == "open" else []),
+                  pending_reviews=needed if still_open else [],
                   base_ref=record.get("base_ref"), branch=branch, base_hint=needs_base_hint(record, branch))
     result.update(packets)
     print(json.dumps(result, ensure_ascii=False))
@@ -4105,8 +5234,10 @@ def open_packets(branches):
     id. here: the open tier records whose branch is one of `branches`.
     elsewhere: the other open tier records, and older packets with a
     state.json whose status is not closed and no tier record (their folder
-    may have any name). skipped: tier records that cannot be read. It only
-    reads, so it also runs where .agents/ is read-only."""
+    may have any name). skipped: tier records that cannot be read, and
+    older packets whose state cannot be read. A packet whose record reads and
+    whose state does not is listed without its phase. It only reads, so it
+    also runs where .agents/ is read-only."""
     here, elsewhere, skipped = [], [], 0
     try:
         names = sorted(os.listdir(TASKS_DIR))
@@ -4114,15 +5245,23 @@ def open_packets(branches):
         return here, elsewhere, skipped
     for name in names:
         packet, tier_path, state_path = packet_paths(name)
-        if name.startswith(".") or name.lower() in RESERVED_IDS or not os.path.isdir(packet):
+        if name.startswith(".") or name.lower() in RESERVED_IDS:
             continue
+        try:
+            if entry_kind(packet) != "dir":
+                continue
+            has_record = entry_kind(tier_path) == "file"
+        except TierError:
+            skipped += 1  # a packet that cannot be looked up is counted as skipped, not left out silently
+            continue
+        unread = False
         try:
             state = read_json(state_path, missing=None)
         except TierError:
-            state = None
+            state, unread = None, True
         state = state if isinstance(state, dict) else {}
         phase = state.get("phase") if isinstance(state.get("phase"), str) and state.get("phase") else None
-        if TASK_ID.fullmatch(name) and os.path.isfile(tier_path):
+        if TASK_ID.fullmatch(name) and has_record:
             try:
                 record = load_tier(tier_path, name)
             except (TierError, OSError, UnicodeDecodeError):
@@ -4138,6 +5277,8 @@ def open_packets(branches):
         elif isinstance(state.get("status"), str) and state["status"] != "closed":
             elsewhere.append({"task": name, "tier": None, "record": False, "phase": phase, "branch": None,
                               "last": day(state.get("updated_at"))})
+        elif unread:
+            skipped += 1  # the state is this packet's only document here, and it cannot be read
     return here, elsewhere, skipped
 
 
@@ -4281,6 +5422,8 @@ def line_count(value):
 
 
 def command_parsers():
+    """The argument parser and the function of each tier command, by
+    command name."""
     def parser(name):
         return TierParser(prog=f"scripts/agent-guard.sh tier {name}", allow_abbrev=False)
 
@@ -4366,11 +5509,15 @@ def command_parsers():
     measure_.add_argument("--task", type=task_id)
     measure_.add_argument("--committed", action="store_true")
 
+    build_gate_ = parser("build-gate")  # hidden: the seat script asks it before a start of @build
+    build_gate_.add_argument("--task", type=task_id, required=True)
+    build_gate_.add_argument("--once", action="store_true")
+
     return {
         "suggest": (suggest, op_suggest), "set": (set_, op_set), "show": (show, op_show), "list": (list_, op_list),
         "close": (close, op_close), "advance": (advance, op_advance),
         "stats": (stats_, op_stats), "classify": (classify_, op_classify),
-        "measure": (measure_, op_measure),
+        "measure": (measure_, op_measure), "build-gate": (build_gate_, op_build_gate),
         "budget": (budget, op_resources), "usage": (usage, op_resources),
         "mode": (mode, op_mode), "report": (report, op_report), "context": (context, op_context),
         "turn-interrupt": (interrupt, op_turn),
@@ -4379,6 +5526,11 @@ def command_parsers():
 
 
 def main(argv):
+    """Run one tier command: read the common options, find the command's
+    parser and function, and call it. Errors are left to the caller, which
+    prints them and sets the exit code."""
+    global _review_reads
+    _review_reads = {}  # one command: each review file is read once
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="surrogateescape")

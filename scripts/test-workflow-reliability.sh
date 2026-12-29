@@ -145,6 +145,9 @@ tier advance --task l1 >/dev/null || fail "large: technical_review -> implementa
 at l1 implementation @build codex open
 tier advance --task l1 --to technical_review >/dev/null || fail "plan gap goes back to @gate"
 is "$(field l1 state.json revision_rounds)" 0 "a plan gap is not a revision round"
+# The move back recorded the gate attempt it found: only a new one counts.
+refused "an old gate approval after a plan gap" "outdated" advance --task l1
+printf '\n## Attempt 2\n\nsufficient_for_coding_model: yes\n' >>"$target/.agents/tasks/l1/gate-review.md"
 tier advance --task l1 >/dev/null || fail "gate -> build again"
 tier advance --task l1 >/dev/null || fail "large: implementation -> verification"
 review l1 verify-review.md verdict pass
@@ -740,6 +743,15 @@ if sys.argv[3] == "without":
 space = {"json": json, "re": re}
 exec(block, space)
 both = lambda verdict: {"with": verdict, "without": verdict}
+# TOML 1.1 allows a comma after the last pair of an inline table and TOML 1.0
+# does not. Python 3.15 reads TOML 1.1, so with tomllib that sample follows
+# the reader of the Python that runs it.
+try:
+    import tomllib
+    tomllib.loads("a = { b = 1, }")
+    trailing_comma = True
+except Exception:
+    trailing_comma = None
 samples = [
     # The spellings of round 1.
     ('[features]\nhooks = false\n', both(True)),
@@ -785,7 +797,7 @@ samples = [
     ('[features]\nhooks = false\nthis line is not TOML\n', both(None)),
     ('[features]\nhooks = False\n', both(None)),
     ('[features\nhooks = false\n', both(None)),
-    ('features = { hooks = false, }\n', both(None)),
+    ('features = { hooks = false, }\n', {"with": trailing_comma, "without": None}),
     ('s = "no end\n[features]\nhooks = false\n', both(None)),
     ('[features]\nhooks = true\n[features]\nhooks = false\n', both(None)),
     # The limits of the reader for old Pythons: an escaped key is not

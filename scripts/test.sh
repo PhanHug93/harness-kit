@@ -66,6 +66,7 @@ orchestration          fast ci-4     par    bash scripts/test-orchestration.sh
 council                fast ci-4     par    bash scripts/test-council.sh
 packet-seats           fast ci-4     par    bash scripts/test-packet-seats.sh
 workflow-reliability   fast ci-4     par    bash scripts/test-workflow-reliability.sh
+review-freshness       fast ci-4     par    python3 -B scripts/test-review-freshness.py
 guard-race             fast ci-4     serial bash scripts/test-guard-concurrency.sh
 shellcheck             fast lint     par    bash scripts/test-shellcheck.sh
 ci-groups              fast lint     par    bash scripts/test.sh --check-ci
